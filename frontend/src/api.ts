@@ -101,12 +101,38 @@ export interface BatteryControlAction {
   source_run_id: string | null;
   interval_start: string | null;
   authorization_allowed: boolean;
+  intent: Record<string, unknown> | null;
   blockers: string[] | null;
   requested_state: string | null;
   observed_state: string | null;
   result: string;
   error_code: string | null;
   latency_ms: number | null;
+  physical_verification: Record<string, unknown> | null;
+}
+
+export interface ReentryBaseline {
+  ready: boolean;
+  reason_codes: string[];
+  observed_seconds: number;
+  sample_count: number;
+  soc_pct: number | null;
+  spans_kw: Record<string, number | null>;
+  headroom_kw: Record<string, number>;
+  suggested_direction: string | null;
+  suggested_power_kw: number;
+}
+
+export interface SupervisedReentryStatus {
+  kind: "supervised_reentry";
+  request_id: string;
+  phase: string;
+  final_result: string | null;
+  primary_failure_reason: string | null;
+  baseline: ReentryBaseline;
+  fallback?: Record<string, unknown>;
+  completion_policy?: string[];
+  expires_at?: string;
 }
 
 export interface BatteryControlStatus {
@@ -128,6 +154,7 @@ export interface BatteryControlStatus {
   heartbeat_age_seconds: number | null;
   heartbeat_expiry_seconds: number;
   current_intent: Record<string, unknown> | null;
+  supervised_reentry: SupervisedReentryStatus | null;
   last_action: BatteryControlAction | null;
   last_verified_action: BatteryControlAction | null;
   last_fallback_at: string | null;
@@ -321,6 +348,19 @@ export const api = {
       "/api/control/lockout/clear",
       {},
     ),
+  supervisedReentry: (body: {
+    direction: "CHARGE" | "DISCHARGE" | "EXPORT";
+    target_kw: number;
+    duration_seconds: number;
+    attended: true;
+  }) =>
+    postJSON<{
+      armed: boolean;
+      request_id: string;
+      completion_policy: string[];
+      phase: string;
+      baseline: ReentryBaseline;
+    }>("/api/control/reentry", body),
   backtest: async (body: {
     start: string;
     end: string;

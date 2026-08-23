@@ -1,4 +1,5 @@
 import ReactECharts from "echarts-for-react";
+import { useState } from "react";
 import { api, PlanStep } from "../api";
 import { usePolling } from "../hooks";
 
@@ -168,6 +169,30 @@ const CONTROL_BADGE: Record<string, { label: string; className: string }> = {
 export default function NowView() {
   const { data, error, loading } = usePolling(api.status, 15000);
   const { data: savings } = usePolling(api.savings, 300000);
+  const [reentryDirection, setReentryDirection] = useState<"CHARGE" | "DISCHARGE" | "EXPORT">("CHARGE");
+  const [reentryPower, setReentryPower] = useState(0.5);
+  const [reentryDuration, setReentryDuration] = useState(120);
+  const [reentryAttended, setReentryAttended] = useState(false);
+  const [reentryBusy, setReentryBusy] = useState(false);
+  const [reentryError, setReentryError] = useState<string | null>(null);
+
+  async function submitReentry() {
+    setReentryBusy(true);
+    setReentryError(null);
+    try {
+      await api.supervisedReentry({
+        direction: reentryDirection,
+        target_kw: reentryPower,
+        duration_seconds: reentryDuration,
+        attended: true,
+      });
+      window.location.reload();
+    } catch (requestError) {
+      setReentryError(requestError instanceof Error ? requestError.message : String(requestError));
+    } finally {
+      setReentryBusy(false);
+    }
+  }
 
   if (loading && !data) return <div className="panel">Loading…</div>;
   if (error) return <div className="panel error">Error: {error}</div>;
@@ -221,16 +246,56 @@ export default function NowView() {
           <li><span>Lockout</span><b>{bc.lockout.active ? bc.lockout.reason ?? "active" : "none"}</b></li>
         </ul>
         {bc.lockout.active && (
-          <div style={{ marginTop: 12 }}>
-            <button
-              className="tab"
-              type="button"
-              onClick={() => {
-                void api.clearLockout().then(() => window.location.reload());
-              }}
-            >
-              Clear lockout
-            </button>
+          <div style={{ marginTop: 16 }}>
+            <h3>Supervised re-entry</h3>
+            <p className="reason">
+              Primary failure: {bc.supervised_reentry?.primary_failure_reason ?? bc.lockout.reason ?? "unknown"}
+            </p>
+            <ul className="metrics">
+              <li><span>Phase</span><b>{bc.supervised_reentry?.phase ?? "A_BASELINE_PENDING"}</b></li>
+              <li><span>Final result</span><b>{bc.supervised_reentry?.final_result ?? "pending"}</b></li>
+              <li><span>Baseline</span><b>{bc.supervised_reentry?.baseline.ready ? "ready" : "not ready"}</b></li>
+              <li><span>Observed</span><b>{fmt(bc.supervised_reentry?.baseline.observed_seconds, " s", 0)}</b></li>
+              <li><span>Import headroom</span><b>{fmt(bc.supervised_reentry?.baseline.headroom_kw.import, " kW")}</b></li>
+              <li><span>Export headroom</span><b>{fmt(bc.supervised_reentry?.baseline.headroom_kw.export, " kW")}</b></li>
+            </ul>
+            {bc.supervised_reentry?.baseline.reason_codes.length ? (
+              <p className="reason">Baseline blockers: {bc.supervised_reentry.baseline.reason_codes.join(", ")}</p>
+            ) : null}
+            {bc.supervised_reentry?.fallback && (
+              <p className="muted">Fallback evidence: {JSON.stringify(bc.supervised_reentry.fallback)}</p>
+            )}
+            <div className="controls" style={{ marginTop: 12 }}>
+              <label>
+                Direction
+                <select value={reentryDirection} onChange={(event) => setReentryDirection(event.target.value as typeof reentryDirection)}>
+                  <option value="CHARGE">Charge</option>
+                  <option value="DISCHARGE">Discharge to load</option>
+                  <option value="EXPORT">Export</option>
+                </select>
+              </label>
+              <label>
+                Target kW
+                <input type="number" min="0.1" step="0.1" value={reentryPower} onChange={(event) => setReentryPower(Number(event.target.value))} />
+              </label>
+              <label>
+                Duration seconds
+                <input type="number" min="1" max="1800" step="1" value={reentryDuration} onChange={(event) => setReentryDuration(Number(event.target.value))} />
+              </label>
+              <label>
+                <input type="checkbox" checked={reentryAttended} onChange={(event) => setReentryAttended(event.target.checked)} />
+                I will remain present through verified fallback
+              </label>
+              <button
+                className="btn"
+                type="button"
+                disabled={reentryBusy || !reentryAttended || reentryPower <= 0 || reentryDuration <= 0 || reentryDuration > 1800}
+                onClick={() => void submitReentry()}
+              >
+                {reentryBusy ? "Evaluating 30-second baseline…" : "Start supervised re-entry"}
+              </button>
+            </div>
+            {reentryError && <p className="reason">{reentryError}</p>}
           </div>
         )}
         {bc.last_action?.blockers && bc.last_action.blockers.length > 0 && (
