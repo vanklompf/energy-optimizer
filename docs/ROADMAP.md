@@ -44,11 +44,9 @@ These drive the plan. Correct any that are wrong.
    self-consume when expensive. Import is billed via Pstryk settled buy prices.
 5. **Single site, single operator.** No multi-tenant, no concurrent operators.
 6. **Battery operating reserve** (`battery_soc_min_pct`), distinct from the
-   BMS hard floor (`battery_hard_soc_min_pct`, default 0%). The code default is 15%, but
-   the HpeNas site deploys a **2%** operating reserve as normal policy (relying on the BMS
-   for equipment safety per assumption 1). The control-side reserve written to the inverter
-   discharge cut-off (`battery_control_min_soc_pct`) matches that 2%. Do not raise it
-   as a precondition for unattended operation.
+   BMS hard floor (`battery_hard_soc_min_pct`). HpeNas currently deploys a **15%**
+   operating and control-side reserve with a **10%** hard floor. The 2% values in
+   dated Stage 1 notes are historical commissioning evidence.
 7. **EV and battery control should share one simple gating scheme:** an enable
    flag per actuator plus `EO_MODE`. No arm tokens, no evidence IDs.
 8. **OIDC stays optional**; production runs behind the operator's reverse proxy.

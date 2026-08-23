@@ -60,8 +60,9 @@ Both discharge modes are characterized.
 
 During a discharge command PvOpti also writes the operating reserve
 (`EO_BATTERY_CONTROL_MIN_SOC_PCT`) into the inverter's discharge cut-off register.
-HpeNas runs this at **2%**, matching the site operating reserve. That is policy,
-not a temporary commissioning relaxation. Cut-off enforcement is itself
+HpeNas currently runs this at **15%**, matching the deployed site operating
+reserve, with a 10% hard floor. The dated 2% observations below are historical
+Stage 1 settings. Cut-off enforcement is itself
 uncharacterized, so software verification still rejects any sample within
 `EO_BATTERY_CONTROL_DISCHARGE_CUTOFF_MARGIN_PCT` of the floor.
 
@@ -97,7 +98,7 @@ Confirm all of these before each window, not once per day.
    are on, and `input_boolean.pvopti_battery_control_emergency_off` and the fallback
    latch are both off. `/api/status` must report `watchdog_healthy`.
 4. **Headroom.** SoC gives the checkpoint room to run without crossing the control reserve
-   (`EO_BATTERY_CONTROL_MIN_SOC_PCT`, relaxed to 2% for commissioning) or 98%.
+   (`EO_BATTERY_CONTROL_MIN_SOC_PCT`, historically relaxed to 2% for Stage 1) or 98%.
 5. **Plan status is `ok`.** `plan_not_ok` blocks every economic command. Since the
    `optimise_min_price_hours` fix (see [`../ROADMAP.md`](../ROADMAP.md) "Prerequisites cleared
    on 2026-08-17"), the plan reaches `ok` whenever Pstryk's published coverage clears the 8 h
@@ -117,10 +118,27 @@ Confirm all of these before each window, not once per day.
 
 ## Abort at any point
 
-Turn Remote EMS off in HA. Then set `input_boolean.pvopti_battery_control_emergency_off`
-so a fresh heartbeat cannot clear the fault, disable actuation via
-`POST /api/control/actuation {"enabled": false}`, and restore state A by hand before
-recording the attempt as failed. A failed attempt still gets a note.
+Stop the `energy-optimizer` container. Graceful shutdown performs fallback; the
+independent HA watchdog is the override if the process is hung. Set
+`input_boolean.pvopti_battery_control_emergency_off` when needed so a fresh
+heartbeat cannot clear the fault, verify Remote EMS is off, and restore state A
+before recording the attempt as failed. The obsolete
+`POST /api/control/actuation` endpoint does not exist.
+
+When recovering from an application lockout, do not clear it and then use the
+manual-command endpoint. Use one atomic supervised request instead:
+
+```bash
+curl -X POST http://<host>:8320/api/control/reentry \
+  -H 'content-type: application/json' \
+  -d '{"direction":"DISCHARGE","target_kw":0.5,"duration_seconds":120,"attended":true}'
+```
+
+The local state-A baseline may include stable non-zero battery flow. The ±0.12 kW
+neutral requirement applies only to Remote-EMS Standby verification. Re-entry
+expiry performs verified fallback and holds lockout; inspect `/api/status` and
+`/api/control/actions` for the request's baseline, primary failure, fallback
+evidence, and A/B/A result before accepting the recovery.
 
 ## Checkpoint 1 — full-rate grid-import charge
 
@@ -191,7 +209,8 @@ curl -X POST http://<host>:8320/api/control/manual-command \
    at least half the commanded limit, grid export stays under the 0.12 kW deadband, grid
    import falls by roughly the discharged power.
 4. Read the discharge cut-off register raw and confirm it holds the configured control
-   reserve (`EO_BATTERY_CONTROL_MIN_SOC_PCT`, 2% on HpeNas), not 0%.
+   reserve (`EO_BATTERY_CONTROL_MIN_SOC_PCT`; 2% during this historical Stage 1
+   checkpoint), not 0%.
 5. Step up to roughly house load. Do not exceed it in this checkpoint.
 6. Release to state A.
 

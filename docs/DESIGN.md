@@ -206,6 +206,7 @@ GET  /api/status /api/prices /api/plan /api/runs /api/reports/daily
 GET  /api/savings /api/comparison/hourly
 GET  /api/control/actions /api/control/shadow-observations
 POST /api/control/lockout/clear
+POST /api/control/reentry
 POST /api/backtest
 GET  /healthz
 ```
