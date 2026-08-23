@@ -17,6 +17,10 @@ Sigenergy documents **Maximum Self-Consumption** as:
 
 At a genuinely full battery, step 2 has no usable headroom, so this mode should already leave the battery approximately neutral and export the remaining PV. This is also proven on the installed system: with Remote EMS off, plant mode `Maximum Self Consumption`, and SoC 100%, the 2026-08-17 A baseline recorded battery power −0.001 kW, PV 2.212 kW, load 0.367 kW, and grid export 1.904 kW. The restored A state similarly exported 1.845 kW with battery power −0.02 kW.
 
+Sigenergy separately defines **Charge Cut-Off SoC** as the capacity at which the
+battery stops charging. Reaching that boundary therefore has a native meaning; it
+does not require PvOpti to synthesize a zero-power charge command.
+
 Therefore, **no mode switch is needed for the normal full-battery case unless measured history shows meaningful cycling rather than measurement noise or brief balancing behavior.**
 
 ## Modes that do not match the goal
@@ -28,6 +32,15 @@ Do not use this as a battery-neutral hold mode. Sigenergy documents it as maximi
 ### Remote EMS Maximum Self-Consumption
 
 The Modbus control surface exposes `Maximum self-consumption` as Remote EMS mode `0x02`, but it has the same self-consumption priority and does not create a documented "PV export before battery charging" policy. Entering Remote EMS only to select it adds ownership and failure risk without a demonstrated benefit.
+
+### Custom / Solar Priority
+
+Newer users report a mySigen Custom mode with a Solar Priority ordering that may
+place grid export ahead of battery charging. Current official English documentation
+and the published Remote EMS register contract do not define its exact behavior or
+portable control mapping. Treat it as firmware/UI-specific functionality until it is
+present and empirically characterized on this installation; do not infer or write an
+undocumented mode value.
 
 ### Zero charge/discharge limits
 
@@ -102,7 +115,10 @@ These are design starting points, not live settings. A supervised A/B/A comparis
 ## Sources
 
 - Sigenergy, *SigenStor Home User Manual*: https://www.sigenergy.com/uploads/en_download/1735006360164536.pdf
+- Sigenergy, current *mySigen App* manual: https://www.sigenergy.com/uploads/en_download/1748413421183055.pdf
 - Sigenergy, *How to set operation mode on mySigen App*: https://www.sigenergy.com/au/support/files/658
-- Sigenergy Modbus Protocol (register 40031 and Appendix 6): https://pdf.tritec.info/pdf/produkte/Sigenergy_Modbus_Protocol_20240409_EN.pdf
+- Sigenergy, *Charge/Discharge Cut-Off SoC Setting Description*: https://www.sigenergy.com/en/support/files/1243
+- Sigenergy Modbus Protocol V2.7 (registers 30003, 40029, 40031–40048 and Appendix 6): https://www.sigenergy.com/uploads/us_download/1755488219226583.pdf
+- Sigenergy Local Modbus discussion of firmware-specific Custom/Solar Priority behavior: https://github.com/TypQxQ/Sigenergy-Local-Modbus/discussions/300
 - Local installed-system contract: [`sigenergy-control-contract.md`](./sigenergy-control-contract.md)
 - Full-battery A/B/A evidence: [`commissioning/2026-08-17-attended-export-ess-first-0p5.md`](./commissioning/2026-08-17-attended-export-ess-first-0p5.md)
