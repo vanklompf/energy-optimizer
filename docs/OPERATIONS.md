@@ -54,10 +54,8 @@ Once a day until it is boring, then weekly. Everything below is visible from
 the web UI and `/api/status`; none of it requires being at the site, and none
 of it is a reason to disarm.
 
-Look at the Savings view first and reconcile plan against Pstryk settled
-values. Settled data is the only accepted source for billed import and export,
-so a gap between planned and settled is either a modelling error worth fixing
-or a control failure worth reading the audit log about.
+Review the dashboard's current plan and latest settled Pstryk meter interval.
+Settled data is the only accepted source for billed import and export.
 
 Then read the control action audit log for the day. Failures will appear; what
 matters is that each one recovered on its own. Expect stale-input blocking, the

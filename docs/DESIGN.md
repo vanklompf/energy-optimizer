@@ -83,7 +83,7 @@ flowchart LR
 | `watchdog.py` | Heartbeat health for the independent HA OFF-only fallback |
 | `store.py` | SQLAlchemy SQLite persistence |
 | `mqtt_publish.py` | HA MQTT discovery + recommendation/control sensors |
-| `simulator.py` / `policies.py` / `accounting.py` | Backtests and cost accounting |
+| `simulator.py` / `policies.py` / `accounting.py` | Daily reporting and cost accounting |
 | `web/` | FastAPI REST + OIDC + SPA hosting |
 
 ## Data flows
@@ -92,7 +92,7 @@ flowchart LR
 - **Prices**: Pstryk dynamic prices (buy/sell) → `prices`; beyond the known
   horizon, prices are padded with a median-by-hour and flagged low-confidence.
 - **Billing truth**: settled Pstryk import/export is the *sole* source for billed
-  energy, savings, backtests, and historical load calibration. The app does not
+  energy, daily reports, and historical load calibration. The app does not
   substitute Sigen grid counters or zero-fill missing settled intervals; an
   incomplete hour is reported as incomplete.
 - **Forecasts**: PV from Forecast.Solar/Solcast with trailing error correction;
@@ -203,17 +203,14 @@ FastAPI serves the SPA and a read-oriented REST API:
 
 ```
 GET  /api/status /api/prices /api/plan /api/runs /api/reports/daily
-GET  /api/savings /api/comparison/hourly
 GET  /api/control/actions /api/control/shadow-observations
 POST /api/control/lockout/clear
 POST /api/control/reentry
-POST /api/backtest
 GET  /healthz
 ```
 
-SPA views: **Dashboard** (live flows, SoC, prices, plan, EV panel, battery
-control status) and **Savings** (settled actual-vs-optimiser comparison and
-interactive backtest).
+The SPA dashboard shows live flows, SoC, prices, the current plan, EV status,
+and battery control status.
 
 OIDC is **optional**. With `OIDC_ENABLED` unset the app is open (dev). In
 production it sits behind the operator's reverse proxy and can additionally use
