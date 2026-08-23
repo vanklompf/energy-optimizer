@@ -2,17 +2,8 @@ import { useEffect, useState } from "react";
 import { api, type AuthMeResponse } from "./api";
 import { usePolling } from "./hooks";
 import NowView from "./views/NowView";
-import SavingsView from "./views/SavingsView";
-
-type Tab = "now" | "savings";
-
-const TABS: { id: Tab; label: string }[] = [
-  { id: "now", label: "Dashboard" },
-  { id: "savings", label: "Savings" },
-];
 
 export default function App() {
-  const [tab, setTab] = useState<Tab>("now");
   const [auth, setAuth] = useState<AuthMeResponse | null>(null);
   const { data: status } = usePolling(api.status, 15000);
   const mode = status?.mode ?? "dry_run";
@@ -45,31 +36,17 @@ export default function App() {
           <span>Energy Optimizer</span>
           <span className={`badge ${live ? "badge-ok" : "badge-dryrun"}`}>{mode}</span>
         </div>
-        <div className="topbar-right">
-          <nav className="tabs">
-            {TABS.map((t) => (
-              <button
-                key={t.id}
-                className={t.id === tab ? "tab tab-active" : "tab"}
-                onClick={() => setTab(t.id)}
-              >
-                {t.label}
-              </button>
-            ))}
-          </nav>
-          {showLogout && (
-            <div className="auth-slot">
-              {displayName && <span className="auth-user">{displayName}</span>}
-              <a className="auth-logout" href="/auth/logout">
-                Log out
-              </a>
-            </div>
-          )}
-        </div>
+        {showLogout && (
+          <div className="auth-slot">
+            {displayName && <span className="auth-user">{displayName}</span>}
+            <a className="auth-logout" href="/auth/logout">
+              Log out
+            </a>
+          </div>
+        )}
       </header>
       <main className="content">
-        {tab === "now" && <NowView />}
-        {tab === "savings" && <SavingsView />}
+        <NowView />
       </main>
     </div>
   );

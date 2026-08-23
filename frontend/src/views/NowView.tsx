@@ -168,7 +168,6 @@ const CONTROL_BADGE: Record<string, { label: string; className: string }> = {
 
 export default function NowView() {
   const { data, error, loading } = usePolling(api.status, 15000);
-  const { data: savings } = usePolling(api.savings, 300000);
   const [reentryDirection, setReentryDirection] = useState<"CHARGE" | "DISCHARGE" | "EXPORT">("CHARGE");
   const [reentryPower, setReentryPower] = useState(0.5);
   const [reentryDuration, setReentryDuration] = useState(120);
@@ -363,7 +362,7 @@ export default function NowView() {
             <li><span>Net balance</span><b>{fmt(meter?.balance_kwh, " kWh", 3)}</b></li>
             <li><span>Source</span><b>{meter?.source ?? "waiting for settled data"}</b></li>
           </ul>
-          <p className="muted">Billing, savings, backtests, and load calibration use only settled Pstryk meter data. Inverter grid readings are retained solely for live control.</p>
+          <p className="muted">Billing and load calibration use only settled Pstryk meter data. Inverter grid readings are retained solely for live control.</p>
         </section>
 
         <section className="panel">
@@ -399,12 +398,6 @@ export default function NowView() {
                     <li><span>Deficient load buckets</span><b>{loadDiagnostics.deficient_buckets.length}</b></li>
                   </>
                 )}
-                <li title="Realised: Pstryk-settled cost minus optimiser cost over the same settled intervals">
-                  <span>Saved today</span><b>{fmt(savings?.day.savings_pln, " PLN")}</b>
-                </li>
-                <li title="Realised: Pstryk-settled cost minus optimiser cost over the same settled intervals">
-                  <span>Saved 7 days</span><b>{fmt(savings?.week.savings_pln, " PLN")}</b>
-                </li>
               </ul>
               {loadDiagnostics && loadDiagnostics.deficient_buckets.length > 0 && (
                 <p className="muted">

@@ -238,61 +238,6 @@ export interface PlanResponse {
   steps: PlanStep[];
 }
 
-export interface PolicyResult {
-  policy: string;
-  net_cost_pln: number;
-  import_kwh: number;
-  export_kwh: number;
-  battery_throughput_kwh: number;
-}
-
-export interface BacktestResponse {
-  start: string;
-  end: string;
-  settled_start: string;
-  settled_end: string;
-  intervals: number;
-  results: PolicyResult[];
-}
-
-export interface SavingsWindow {
-  actual_cost_pln: number | null;
-  optimiser_cost_pln: number | null;
-  savings_pln: number | null;
-  intervals: number;
-  settled_start: string | null;
-  settled_end: string | null;
-  data_status: string;
-}
-
-export interface SavingsResponse {
-  now: string;
-  day: SavingsWindow;
-  week: SavingsWindow;
-}
-
-export interface HourlyComparisonPoint {
-  interval_start: string;
-  buy_price: number;
-  sell_price: number;
-  actual_charge_kwh: number;
-  actual_discharge_kwh: number;
-  optimiser_charge_kwh: number | null;
-  optimiser_discharge_kwh: number | null;
-  actual_soc_pct: number | null;
-  optimiser_soc_pct: number | null;
-}
-
-export interface HourlyComparisonResponse {
-  now: string;
-  tz: string;
-  optimiser_status?: string;
-  data_status: string;
-  settled_start?: string;
-  settled_end?: string;
-  points: HourlyComparisonPoint[];
-}
-
 export interface AuthUser {
   sub: string;
   email?: string | null;
@@ -339,9 +284,6 @@ export const api = {
   plan: () => getJSON<PlanResponse>("/api/plan"),
   prices: (pastHours = 12, futureHours = 24) =>
     getJSON<PricesResponse>(`/api/prices?past_hours=${pastHours}&future_hours=${futureHours}`),
-  savings: () => getJSON<SavingsResponse>("/api/savings"),
-  hourlyComparison: (hours = 48) =>
-    getJSON<HourlyComparisonResponse>(`/api/comparison/hourly?hours=${hours}`),
   dailyReports: () => getJSON<{ reports: Record<string, unknown>[] }>("/api/reports/daily"),
   clearLockout: () =>
     postJSON<{ cleared: boolean; state: string; lockout_active: boolean }>(
@@ -361,21 +303,4 @@ export const api = {
       phase: string;
       baseline: ReentryBaseline;
     }>("/api/control/reentry", body),
-  backtest: async (body: {
-    start: string;
-    end: string;
-    policies: string[];
-  }): Promise<BacktestResponse> => {
-    const resp = await fetch("/api/backtest", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    if (resp.status === 401) redirectToLogin();
-    if (!resp.ok) {
-      const error = (await resp.json().catch(() => ({}))) as { detail?: string };
-      throw new Error(error.detail ?? `backtest -> ${resp.status}`);
-    }
-    return resp.json() as Promise<BacktestResponse>;
-  },
 };

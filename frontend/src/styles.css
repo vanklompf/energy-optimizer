@@ -52,17 +52,6 @@ body {
   height: 24px;
 }
 
-.topbar-right {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-}
-
-.tabs {
-  display: flex;
-  gap: 6px;
-}
-
 .auth-slot {
   display: flex;
   align-items: center;
@@ -85,27 +74,6 @@ body {
 
 .auth-logout:hover {
   text-decoration: underline;
-}
-
-.tab {
-  background: transparent;
-  color: var(--muted);
-  border: none;
-  padding: 8px 16px;
-  border-radius: 8px;
-  cursor: pointer;
-  font-size: 14px;
-}
-
-.tab:hover {
-  background: var(--panel-2);
-  color: var(--text);
-}
-
-.tab-active {
-  background: var(--accent);
-  color: #10131a;
-  font-weight: 600;
 }
 
 .content {
