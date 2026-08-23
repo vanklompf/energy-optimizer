@@ -1464,6 +1464,8 @@ async def test_control_battery_forwards_persisted_direction_across_cycles(
                     observed_state=SimpleNamespace(value="ACTIVE_DISCHARGE"),
                     physical_verified=True,
                     failure_reason=None,
+                    trigger_failure_reason=None,
+                    entity_readback={"fallback_verified": "true"},
                     latency_ms=1.0,
                 ),
             )
@@ -1484,3 +1486,11 @@ async def test_control_battery_forwards_persisted_direction_across_cycles(
 
     assert result["result"] == "ok"
     assert seen["previous_direction"] == ControlDirection.CHARGE
+    with store.session() as session:
+        action = session.get(ControlAction, result["command_id"])
+        assert action is not None
+        assert json.loads(action.physical_json or "{}") == {
+            "entity_readback": {"fallback_verified": "true"},
+            "primary_failure_reason": None,
+            "verified": True,
+        }

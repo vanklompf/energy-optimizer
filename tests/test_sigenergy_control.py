@@ -846,6 +846,12 @@ async def test_charge_rejects_export_while_charging() -> None:
     )
     result = await controller.apply_intent(_intent(power=0.5))
     assert result.control.physical_verified is False
+    # The original command rejection must survive a failed fallback so operators can
+    # distinguish the initiating fault from the fallback verification result.
+    assert result.trigger_failure_reason in {
+        "charge_with_export_contradiction",
+        "unplanned_export",
+    }
     assert result.control.failure_reason in {
         "charge_with_export_contradiction",
         "unplanned_export",

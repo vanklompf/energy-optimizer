@@ -156,6 +156,7 @@ def test_control_actions_history_is_read_only(client: TestClient) -> None:
     assert actions[0]["result"] == "shadow"
     assert actions[0]["requested_state"] == "CHARGE"
     assert actions[0]["observed_state"] == "DISARMED"
+    assert actions[0]["physical_verification"] == {"shadow": True, "ha_writes": 0}
     # Actuation is deployment configuration; stopping the container is the override.
     assert client.post("/api/control/actuation", json={"enabled": False}).status_code == 405
     assert client.post("/api/control/lockout/clear").status_code == 200

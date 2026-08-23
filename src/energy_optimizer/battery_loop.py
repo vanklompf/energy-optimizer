@@ -629,7 +629,15 @@ class BatteryMixin:
                     if outcome.control.observed_state
                     else None
                 ),
-                physical={"verified": outcome.control.physical_verified},
+                physical={
+                    "verified": outcome.control.physical_verified,
+                    # Preserve the initiating command rejection separately from an
+                    # unverified fallback's terminal error code.
+                    "primary_failure_reason": getattr(
+                        outcome, "trigger_failure_reason", None
+                    ),
+                    "entity_readback": outcome.control.entity_readback,
+                },
                 result="ok" if outcome.control.failure_reason is None else "failed",
                 error_code=outcome.control.failure_reason,
                 latency_ms=outcome.control.latency_ms,

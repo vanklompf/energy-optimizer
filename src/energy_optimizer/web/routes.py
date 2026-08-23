@@ -187,13 +187,17 @@ def _control_action_dict(action: ControlAction | None) -> dict | None:
     if action is None:
         return None
     blockers = None
+    physical = None
     if action.blockers_json:
         try:
-            import json
-
             blockers = json.loads(action.blockers_json)
         except json.JSONDecodeError:
             blockers = [action.blockers_json]
+    if action.physical_json:
+        try:
+            physical = json.loads(action.physical_json)
+        except json.JSONDecodeError:
+            physical = None
     return {
         "command_id": action.command_id,
         "created_at": _aware(action.created_at).isoformat(),
@@ -206,6 +210,7 @@ def _control_action_dict(action: ControlAction | None) -> dict | None:
         "blockers": blockers,
         "requested_state": action.requested_state,
         "observed_state": action.observed_state,
+        "physical_verification": physical,
         "result": action.result,
         "error_code": action.error_code,
         "latency_ms": action.latency_ms,

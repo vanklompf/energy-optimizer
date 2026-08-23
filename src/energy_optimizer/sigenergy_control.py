@@ -77,6 +77,9 @@ class SigenergyControlResult:
     service_calls: list[tuple[str, str, dict]] = field(default_factory=list)
     ack_results: list[AckResult] = field(default_factory=list)
     lockout: bool = False
+    # Keep the command rejection even when fallback replaces the public failure
+    # code with its own verification result.
+    trigger_failure_reason: str | None = None
 
 
 class SigenergyController:
@@ -1070,6 +1073,7 @@ class SigenergyController:
     ) -> SigenergyControlResult:
         self._consecutive_failures += 1
         result = await self.fallback(reason, command_id=command_id, cancel_event=cancel_event)
+        result.trigger_failure_reason = reason
         if self._consecutive_failures > self._settings.battery_control_retry_limit:
             result.lockout = True
             result.control = ControlResult(
