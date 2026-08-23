@@ -1,6 +1,6 @@
 """Replay engine: apply a policy (or optimiser plan) to a historical series.
 
-Used for backtests and counterfactuals. Given a time series of PV/load/prices and a
+Used for daily reports and counterfactuals. Given a time series of PV/load/prices and a
 starting SoC, it walks each interval, asks the policy for flows, enforces SoC bounds,
 and accumulates costs via :mod:`accounting`. Actual valuation uses only settled Pstryk
 billing-meter intervals; missing intervals are omitted rather than replaced with inverter

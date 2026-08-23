@@ -367,7 +367,7 @@ class Service(BatteryMixin, PlanningMixin):
         return len(frames)
 
     async def bootstrap(self) -> None:
-        """One-shot startup backfill so backtests and the price chart have history
+        """One-shot startup backfill so reports and the price chart have history
         immediately instead of only after hours/days of live collection."""
         price_days = self.settings.pstryk_history_bootstrap_days
         if price_days > 0:
@@ -387,7 +387,7 @@ class Service(BatteryMixin, PlanningMixin):
             logger.exception("telemetry history bootstrap failed")
 
     async def bootstrap_telemetry_history(self, days: int) -> int:
-        """Backfill hourly telemetry from the Home Assistant recorder so backtests have real
+        """Backfill hourly telemetry from the Home Assistant recorder so reports have real
         PV/load history. Idempotent: skipped when telemetry already reaches back far enough."""
         s = self.settings
         if not s.ha_token or days <= 0:

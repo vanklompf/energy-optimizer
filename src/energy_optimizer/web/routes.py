@@ -5,7 +5,6 @@ from __future__ import annotations
 import datetime as dt
 import json
 from typing import Literal
-from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
@@ -18,23 +17,7 @@ from ..control_store import (
     expire_lockout_if_due,
     is_locked_out,
 )
-from ..optimiser import IntervalInput, optimise
-from ..reports import (
-    IncompleteSeriesError,
-    battery_params,
-    load_settled_series,
-    optimiser_params,
-    parse_dt,
-    soc_start_kwh,
-)
 from ..shadow_observation import ShadowAction, TelemetrySample, observe_shadow_action
-from ..simulator import (
-    SeriesInterval,
-    get_policy,
-    simulate_policy,
-    value_actual,
-    value_optimiser_plan,
-)
 from ..store import (
     ControlAction,
     ControllerLease,
@@ -49,16 +32,13 @@ from ..store import (
     Store,
     Telemetry,
 )
-from .schemas import BacktestRequest, BacktestResponse, PolicyResult
 from .serializers import (
-    _actual_soc_by_hour,
     _aware,
     _billing_meter_dict,
     _ev_control_dict,
     _ev_dict,
     _iso,
     _plan_step_dict,
-    _policy_result,
     _price_dict,
     _run_dict,
     _telemetry_dict,
@@ -565,212 +545,3 @@ def get_daily_reports(request: Request) -> dict:
             {c.name: getattr(r, c.name) for c in DailyReport.__table__.columns} for r in rows
         ]
     return {"reports": reports}
-
-
-@router.post("/backtest", response_model=BacktestResponse)
-def post_backtest(request: Request, body: BacktestRequest) -> BacktestResponse:
-    store = _store(request)
-    settings = _settings(request)
-    try:
-        start = parse_dt(body.start)
-        end = parse_dt(body.end)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="invalid start/end") from exc
-
-    try:
-        series = load_settled_series(store, start, end)
-    except IncompleteSeriesError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    if not series:
-        raise HTTPException(status_code=404, detail="no settled Pstryk meter data in range")
-
-    battery = battery_params(settings, body.battery_overrides)
-    settled_start = parse_dt(series[0].interval_start)
-    settled_end = parse_dt(series[-1].interval_start) + dt.timedelta(hours=1)
-    try:
-        soc_start = soc_start_kwh(store, settled_start, settings)
-    except IncompleteSeriesError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-    results: list[PolicyResult] = []
-
-    # Actual valuation is exclusively the Pstryk settlement meter. Unsettled/missing
-    # hours are omitted rather than silently replaced with inverter telemetry.
-    actual = value_actual(series, battery)
-    if actual.cost is not None:
-        results.append(_policy_result("actual_pstryk", actual.cost))
-
-    for name in body.policies:
-        try:
-            policy = get_policy(name)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        sim = simulate_policy(series, policy, soc_start, battery)
-        if sim.cost is not None:
-            results.append(_policy_result(name, sim.cost))
-
-    # Optimiser plan valuation over the same series.
-    intervals = _series_to_intervals(series)
-    opt = optimise(intervals, soc_start, optimiser_params(settings, body.battery_overrides))
-    if opt.status == "optimal":
-        cost = value_optimiser_plan(opt, series, battery)
-        results.append(_policy_result("optimiser", cost))
-
-    return BacktestResponse(
-        start=body.start,
-        end=body.end,
-        settled_start=settled_start.isoformat(),
-        settled_end=settled_end.isoformat(),
-        intervals=len(series),
-        results=results,
-    )
-
-
-def _series_to_intervals(series: list[SeriesInterval]) -> list[IntervalInput]:
-    return [
-        IntervalInput(
-            interval_start=s.interval_start,
-            dt_hours=s.dt_hours,
-            pv_energy_kwh=s.pv_energy_kwh,
-            load_energy_kwh=s.load_energy_kwh,
-            buy_price=s.buy_price,
-            sell_price=s.sell_price,
-        )
-        for s in series
-    ]
-
-
-def _window_savings(store: Store, settings: Settings, start: dt.datetime, end: dt.datetime) -> dict:
-    """Realised savings over a *past* window: measured actual cost minus the
-    perfect-foresight optimiser cost over the same recorded PV/load/prices."""
-    empty = {
-        "actual_cost_pln": None,
-        "optimiser_cost_pln": None,
-        "savings_pln": None,
-        "intervals": 0,
-        "settled_start": None,
-        "settled_end": None,
-        "data_status": "unavailable",
-    }
-    try:
-        series = load_settled_series(store, start, end)
-    except IncompleteSeriesError as exc:
-        return {**empty, "data_status": str(exc)}
-    if not series:
-        return empty
-
-    battery = battery_params(settings, {})
-    settled_start = parse_dt(series[0].interval_start)
-    settled_end = parse_dt(series[-1].interval_start) + dt.timedelta(hours=1)
-    try:
-        soc_start = soc_start_kwh(store, settled_start, settings)
-    except IncompleteSeriesError as exc:
-        return {**empty, "data_status": str(exc)}
-
-    actual = value_actual(series, battery)
-    actual_cost = actual.cost.net_cost_pln if actual.cost is not None else None
-
-    opt = optimise(_series_to_intervals(series), soc_start, optimiser_params(settings, {}))
-    opt_cost = (
-        value_optimiser_plan(opt, series, battery).net_cost_pln if opt.status == "optimal" else None
-    )
-
-    savings = actual_cost - opt_cost if actual_cost is not None and opt_cost is not None else None
-    return {
-        "actual_cost_pln": round(actual_cost, 4) if actual_cost is not None else None,
-        "optimiser_cost_pln": round(opt_cost, 4) if opt_cost is not None else None,
-        "savings_pln": round(savings, 4) if savings is not None else None,
-        "intervals": len(series),
-        "settled_start": settled_start.isoformat(),
-        "settled_end": settled_end.isoformat(),
-        "data_status": "complete",
-    }
-
-
-@router.get("/savings")
-def get_savings(request: Request) -> dict:
-    """Past (realised) savings for today and the trailing 7 days."""
-    store = _store(request)
-    settings = _settings(request)
-    now = dt.datetime.now(tz=dt.UTC)
-    local_now = now.astimezone(ZoneInfo(settings.tz))
-    day_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(dt.UTC)
-    week_start = day_start - dt.timedelta(days=6)
-    return {
-        "now": _iso(now),
-        "day": _window_savings(store, settings, day_start, now),
-        "week": _window_savings(store, settings, week_start, now),
-    }
-
-
-@router.get("/comparison/hourly")
-def get_hourly_comparison(request: Request, hours: int = 48) -> dict:
-    """Hour-by-hour comparison of what actually happened vs what the perfect-foresight
-    optimiser would have done over the same recorded PV/load/prices. Focused on battery
-    charge/discharge timing rather than aggregate savings."""
-    store = _store(request)
-    settings = _settings(request)
-    hours = max(1, min(hours, 720))
-    now = dt.datetime.now(tz=dt.UTC)
-    floor = now.replace(minute=0, second=0, microsecond=0)
-    start = floor - dt.timedelta(hours=hours)
-
-    try:
-        series = load_settled_series(store, start, now)
-    except IncompleteSeriesError as exc:
-        return {
-            "now": _iso(now),
-            "tz": settings.tz,
-            "data_status": str(exc),
-            "points": [],
-        }
-    if not series:
-        return {"now": _iso(now), "tz": settings.tz, "data_status": "unavailable", "points": []}
-
-    settled_start = parse_dt(series[0].interval_start)
-    try:
-        soc_start = soc_start_kwh(store, settled_start, settings)
-    except IncompleteSeriesError as exc:
-        return {
-            "now": _iso(now),
-            "tz": settings.tz,
-            "data_status": str(exc),
-            "points": [],
-        }
-    opt = optimise(_series_to_intervals(series), soc_start, optimiser_params(settings, {}))
-    opt_by_start = {s.interval_start: s for s in opt.steps} if opt.status == "optimal" else {}
-
-    # Actual hourly SoC (mean of telemetry within the hour), keyed by hour ISO.
-    soc_by_hour = _actual_soc_by_hour(store, start, now)
-
-    points: list[dict] = []
-    for s in series:
-        step = opt_by_start.get(s.interval_start)
-        actual_charge = s.measured_charge_kwh or 0.0
-        actual_discharge = s.measured_discharge_kwh or 0.0
-        opt_charge = step.pv_to_battery_kwh + step.grid_to_battery_kwh if step else None
-        opt_discharge = step.battery_to_load_kwh + step.battery_to_grid_kwh if step else None
-        points.append(
-            {
-                "interval_start": s.interval_start,
-                "buy_price": round(s.buy_price, 4),
-                "sell_price": round(s.sell_price, 4),
-                "actual_charge_kwh": round(actual_charge, 3),
-                "actual_discharge_kwh": round(actual_discharge, 3),
-                "optimiser_charge_kwh": (round(opt_charge, 3) if opt_charge is not None else None),
-                "optimiser_discharge_kwh": (
-                    round(opt_discharge, 3) if opt_discharge is not None else None
-                ),
-                "actual_soc_pct": soc_by_hour.get(s.interval_start),
-                "optimiser_soc_pct": round(step.soc_pct_end, 1) if step else None,
-            }
-        )
-    return {
-        "now": _iso(now),
-        "tz": settings.tz,
-        "data_status": "complete",
-        "settled_start": series[0].interval_start,
-        "settled_end": (parse_dt(series[-1].interval_start) + dt.timedelta(hours=1)).isoformat(),
-        "optimiser_status": opt.status,
-        "points": points,
-    }

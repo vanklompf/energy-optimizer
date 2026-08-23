@@ -5,8 +5,6 @@ from __future__ import annotations
 import datetime as dt
 import json
 
-from sqlalchemy import select
-
 from ..config import Settings
 from ..ev import EV_FULL_TARGET_SOC_PCT
 from ..store import (
@@ -17,33 +15,8 @@ from ..store import (
     Price,
     PstrykMeterInterval,
     Run,
-    Store,
     Telemetry,
 )
-from .schemas import PolicyResult
-
-
-def _actual_soc_by_hour(store: Store, start: dt.datetime, end: dt.datetime) -> dict[str, float]:
-    with store.session() as session:
-        telem = (
-            session.execute(
-                select(Telemetry)
-                .where(Telemetry.ts >= start)
-                .where(Telemetry.ts < end)
-                .order_by(Telemetry.ts)
-            )
-            .scalars()
-            .all()
-        )
-    buckets: dict[dt.datetime, list[float]] = {}
-    for row in telem:
-        if row.soc_pct is None:
-            continue
-        hour = _aware(row.ts).replace(minute=0, second=0, microsecond=0)
-        buckets.setdefault(hour, []).append(row.soc_pct)
-    return {
-        hour.isoformat(): round(sum(values) / len(values), 1) for hour, values in buckets.items()
-    }
 
 
 # --- serialisation helpers -------------------------------------------------
@@ -190,16 +163,6 @@ def _plan_step_dict(s: PlanStep, ev: EvPlanStep | None = None) -> dict:
     }
 
 
-def _policy_result(name: str, cost) -> PolicyResult:  # noqa: ANN001
-    return PolicyResult(
-        policy=name,
-        net_cost_pln=round(cost.net_cost_pln, 4),
-        import_kwh=round(cost.import_kwh, 4),
-        export_kwh=round(cost.export_kwh, 4),
-        battery_throughput_kwh=round(cost.battery_throughput_kwh, 4),
-    )
-
-
 def _iso(value: dt.datetime | None) -> str | None:
     if value is None:
         return None
@@ -208,4 +171,3 @@ def _iso(value: dt.datetime | None) -> str | None:
 
 def _aware(value: dt.datetime) -> dt.datetime:
     return value if value.tzinfo else value.replace(tzinfo=dt.UTC)
-

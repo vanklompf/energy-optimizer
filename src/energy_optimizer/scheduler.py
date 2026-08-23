@@ -139,7 +139,7 @@ def build_scheduler(service: Service) -> AsyncIOScheduler:
                     logger.exception("post-bootstrap battery control failed")
                     await _battery_fallback("post_bootstrap_battery_control_failed")
 
-    # One-shot backfill at startup (no trigger => runs once, immediately) so backtests and
+    # One-shot backfill at startup (no trigger => runs once, immediately) so reports and
     # the price chart have history right away rather than only after live collection.
     scheduler.add_job(_bootstrap, id="bootstrap", max_instances=1)
     scheduler.add_job(_collect, IntervalTrigger(minutes=1), id="collect", max_instances=1)
