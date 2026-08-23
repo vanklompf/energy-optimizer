@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import json
 import logging
 import math
 import uuid
@@ -17,7 +18,13 @@ from sqlalchemy import select
 from .config import Settings
 from .ha_client import HaClient
 from .mqtt_publish import MqttPublisher
-from .safety import SafetyInputs, SafetyReport, evaluate
+from .safety import (
+    BaselineSample,
+    SafetyInputs,
+    SafetyReport,
+    evaluate,
+    evaluate_reentry_baseline,
+)
 from .store import EvTelemetry, Forecast, PlanStep, Price, Run, Store, Telemetry, utcnow
 from .watchdog import watchdog_health_from_ha
 
@@ -54,6 +61,10 @@ class ManualCommandRequest:
     target_kw: float
     requested_at: dt.datetime
     expires_at: dt.datetime
+    reason_codes: tuple[str, ...] = ()
+    completion_policy: str = "return_to_planner"
+    primary_failure_reason: str | None = None
+    baseline: dict[str, object] | None = None
 
 
 # Back-compat alias; older references may still import the charge-only name.
@@ -96,6 +107,11 @@ class BatteryMixin:
         target_kw: float,
         duration_seconds: float | None = None,
         now: dt.datetime | None = None,
+        request_id: str | None = None,
+        reason_codes: tuple[str, ...] = (),
+        completion_policy: str = "return_to_planner",
+        primary_failure_reason: str | None = None,
+        baseline: dict[str, object] | None = None,
     ) -> ManualCommandRequest:
         """Arm one bounded battery command, overriding the direction the plan chose.
 
@@ -105,8 +121,42 @@ class BatteryMixin:
         ``battery_control_enabled``, the per-direction gate, authorization blockers, the
         ramp limit, and physical verification all still apply.
         """
-        s = self.settings
         now = now or utcnow()
+        direction, duration = self._validate_manual_command(
+            direction=direction,
+            target_kw=target_kw,
+            duration_seconds=duration_seconds,
+        )
+
+        request = ManualCommandRequest(
+            request_id=request_id or str(uuid.uuid4()),
+            direction=direction,
+            target_kw=float(target_kw),
+            requested_at=now,
+            expires_at=now + dt.timedelta(seconds=duration),
+            reason_codes=reason_codes,
+            completion_policy=completion_policy,
+            primary_failure_reason=primary_failure_reason,
+            baseline=baseline,
+        )
+        self._manual_command = request
+        logger.warning(
+            "manual %s command armed: %.2f kW until %s (request %s)",
+            request.direction,
+            request.target_kw,
+            request.expires_at.isoformat(),
+            request.request_id,
+        )
+        return request
+
+    def _validate_manual_command(
+        self,
+        *,
+        direction: str,
+        target_kw: float,
+        duration_seconds: float | None,
+    ) -> tuple[str, float]:
+        s = self.settings
         direction = direction.strip().upper()
         if direction not in _MANUAL_COMMAND_DIRECTIONS:
             raise ValueError(
@@ -146,22 +196,7 @@ class BatteryMixin:
                 f"duration_seconds must be within 0-{_MANUAL_COMMAND_MAX_DURATION_SECONDS:.0f}"
             )
 
-        request = ManualCommandRequest(
-            request_id=str(uuid.uuid4()),
-            direction=direction,
-            target_kw=float(target_kw),
-            requested_at=now,
-            expires_at=now + dt.timedelta(seconds=duration),
-        )
-        self._manual_command = request
-        logger.warning(
-            "manual %s command armed: %.2f kW until %s (request %s)",
-            request.direction,
-            request.target_kw,
-            request.expires_at.isoformat(),
-            request.request_id,
-        )
-        return request
+        return direction, duration
 
     def request_manual_charge(
         self,
@@ -177,6 +212,53 @@ class BatteryMixin:
             duration_seconds=duration_seconds,
             now=now,
         )
+
+    async def request_manual_command_serialized(
+        self,
+        *,
+        direction: str,
+        target_kw: float,
+        duration_seconds: float | None = None,
+        now: dt.datetime | None = None,
+    ) -> ManualCommandRequest:
+        """Serialize API-originated manual commands with control and re-entry."""
+        now = now or utcnow()
+        async with self._battery_control_lock:
+            active = self.active_manual_command(now)
+            if active is not None:
+                raise ValueError("a manual command is already armed")
+            return self.request_manual_command(
+                direction=direction,
+                target_kw=target_kw,
+                duration_seconds=duration_seconds,
+                now=now,
+            )
+
+    async def clear_manual_command_serialized(self) -> None:
+        async with self._battery_control_lock:
+            if (
+                self._manual_command is not None
+                and self._manual_command.completion_policy
+                == "verified_fallback_then_hold_lockout"
+            ):
+                raise ValueError("supervised re-entry must complete its verified fallback")
+            self.clear_manual_command()
+
+    async def clear_control_lockout_serialized(
+        self, *, now: dt.datetime
+    ) -> tuple[str, bool]:
+        from .control_store import clear_lockout
+
+        async with self._battery_control_lock:
+            if (
+                self._manual_command is not None
+                and self._manual_command.completion_policy
+                == "verified_fallback_then_hold_lockout"
+            ):
+                raise ValueError("cannot clear lockout during supervised re-entry")
+            with self.store.session() as session:
+                state = clear_lockout(session, now=now)
+                return state.state, False
 
     def clear_manual_command(self) -> None:
         """Drop any armed request; the next control cycle returns to the plan."""
@@ -227,7 +309,200 @@ class BatteryMixin:
             "expires_at": request.expires_at.isoformat(),
             "seconds_remaining": max(0.0, (request.expires_at - now).total_seconds()),
             "ramp_estimate_seconds": self.manual_command_ramp_seconds(request.target_kw),
+            "completion_policy": request.completion_policy,
+            "reason_codes": list(request.reason_codes),
         }
+
+    def supervised_reentry_status(self) -> dict[str, object] | None:
+        with self.store.session() as session:
+            from .control_store import ensure_controller_state
+
+            raw = ensure_controller_state(session).armed_reason
+        if not raw:
+            return None
+        try:
+            value = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        return (
+            value
+            if isinstance(value, dict) and value.get("kind") == "supervised_reentry"
+            else None
+        )
+
+    def _persist_reentry_status(self, status: dict[str, object]) -> None:
+        from .control_store import ensure_controller_state
+
+        with self.store.session() as session:
+            ensure_controller_state(session).armed_reason = json.dumps(status, sort_keys=True)
+
+    async def _collect_reentry_baseline(self) -> list[BaselineSample]:
+        """Collect a 30-second local-EMS window while battery control is serialized."""
+        s = self.settings
+        if not s.ha_token:
+            raise ValueError("Home Assistant token is not configured")
+        samples: list[BaselineSample] = []
+        async with HaClient(s.ha_url, s.ha_token, verify_ssl=s.ha_verify_ssl) as ha:
+            for index in range(7):
+                snap = await ha.snapshot()
+                samples.append(
+                    BaselineSample(
+                        ts=snap.ts,
+                        soc_pct=snap.soc_pct,
+                        battery_kw=(snap.batt_charge_kw or 0.0)
+                        - (snap.batt_discharge_kw or 0.0),
+                        pv_kw=snap.pv_kw,
+                        load_kw=snap.load_kw,
+                        grid_import_kw=snap.grid_import_kw,
+                        grid_export_kw=snap.grid_export_kw,
+                        ems_mode=snap.ems_mode,
+                        stale=snap.stale,
+                    )
+                )
+                if index < 6:
+                    await asyncio.sleep(5)
+        return samples
+
+    async def request_supervised_reentry(
+        self,
+        *,
+        direction: str,
+        target_kw: float,
+        duration_seconds: float,
+        now: dt.datetime | None = None,
+    ) -> dict[str, object]:
+        """Atomically evaluate local state and arm the sole lockout bypass."""
+        from .control_store import (
+            ensure_controller_state,
+            finalize_action,
+            is_locked_out,
+            persist_pending_action,
+            set_supervised_reentry_active,
+        )
+
+        now = now or utcnow()
+        direction, duration_seconds = self._validate_manual_command(
+            direction=direction,
+            target_kw=target_kw,
+            duration_seconds=duration_seconds,
+        )
+        async with self._battery_control_lock:
+            lease = self._start_battery_lease()
+            if lease is None:
+                raise ValueError("controller lease is held by another owner")
+            stop_renewal, _lease_lost, renewal_task = lease
+            try:
+                with self.store.session() as session:
+                    if not is_locked_out(session, now=now):
+                        raise ValueError("an active lockout is required")
+                    primary_failure = ensure_controller_state(session).lockout_reason
+                if self._manual_command is not None:
+                    raise ValueError("a manual command is already armed")
+
+                request_id = str(uuid.uuid4())
+                samples = await self._collect_reentry_baseline()
+                report = evaluate_reentry_baseline(
+                    samples,
+                    direction=direction,
+                    target_kw=target_kw,
+                    min_soc_pct=self.settings.battery_control_min_soc_pct,
+                    max_soc_pct=self.settings.battery_control_max_soc_pct,
+                    max_grid_import_kw=self.settings.battery_control_max_grid_import_kw,
+                    max_grid_export_kw=self.settings.battery_control_max_grid_export_kw,
+                    battery_capacity_kwh=self.settings.battery_capacity_kwh,
+                    duration_seconds=duration_seconds,
+                )
+                baseline = report.as_dict()
+                baseline_command_id = str(uuid.uuid4())
+                with self.store.session() as session:
+                    persist_pending_action(
+                        session,
+                        command_id=baseline_command_id,
+                        source_run_id=None,
+                        interval_start=None,
+                        intent={
+                            "direction": direction.upper(),
+                            "reason": "supervised_reentry",
+                            "phase": "A_BASELINE",
+                            "reentry_request_id": request_id,
+                            "baseline": baseline,
+                            "primary_failure_reason": primary_failure,
+                        },
+                        authorization_allowed=report.ready,
+                        blockers=report.reason_codes,
+                        requested_state="BASELINE",
+                    )
+                    finalize_action(
+                        session,
+                        baseline_command_id,
+                        observed_state="LOCAL_MSC",
+                        physical=baseline,
+                        result="baseline_ready" if report.ready else "baseline_blocked",
+                        error_code=(",".join(report.reason_codes) or None),
+                    )
+                if not report.ready:
+                    self._persist_reentry_status(
+                        {
+                            "kind": "supervised_reentry",
+                            "request_id": request_id,
+                            "phase": "A_BASELINE_BLOCKED",
+                            "final_result": "blocked",
+                            "primary_failure_reason": primary_failure,
+                            "baseline": baseline,
+                        }
+                    )
+                    raise ValueError(
+                        "baseline blocked: " + ",".join(report.reason_codes)
+                    )
+
+                # Re-check after the observation window. The request is installed before
+                # the persisted lockout is bypassed, so a crash cannot expose the planner.
+                with self.store.session() as session:
+                    if not is_locked_out(session, now=utcnow()):
+                        raise ValueError("lockout changed during baseline evaluation")
+                if self._manual_command is not None:
+                    raise ValueError("a manual command was armed during baseline evaluation")
+                command = self.request_manual_command(
+                    direction=direction,
+                    target_kw=target_kw,
+                    duration_seconds=duration_seconds,
+                    now=utcnow(),
+                    request_id=request_id,
+                    reason_codes=("supervised_reentry",),
+                    completion_policy="verified_fallback_then_hold_lockout",
+                    primary_failure_reason=primary_failure,
+                    baseline=baseline,
+                )
+                status: dict[str, object] = {
+                    "kind": "supervised_reentry",
+                    "request_id": request_id,
+                    "phase": "B_COMMAND",
+                    "final_result": None,
+                    "primary_failure_reason": primary_failure,
+                    "baseline": baseline,
+                    "completion_policy": ["verified_fallback", "hold_lockout"],
+                    "expires_at": command.expires_at.isoformat(),
+                }
+                try:
+                    with self.store.session() as session:
+                        state = set_supervised_reentry_active(
+                            session,
+                            request_id=request_id,
+                            now=command.requested_at,
+                        )
+                        state.armed_reason = json.dumps(status, sort_keys=True)
+                except Exception:
+                    self._manual_command = None
+                    raise
+                return {
+                    "armed": True,
+                    "request_id": request_id,
+                    "completion_policy": ["verified_fallback", "hold_lockout"],
+                    "phase": "B_COMMAND",
+                    "baseline": baseline,
+                }
+            finally:
+                await self._stop_battery_lease_renewal(stop_renewal, renewal_task)
 
     def manual_charge_status(self, now: dt.datetime | None = None) -> dict[str, object] | None:
         """Back-compat alias for :meth:`manual_command_status`."""
@@ -266,7 +541,7 @@ class BatteryMixin:
             grid_import_kwh=grid_to_battery,
             grid_export_kwh=battery_to_grid,
         )
-        return flows, _MANUAL_COMMAND_REASON_CODES[manual.direction]
+        return flows, manual.reason_codes or _MANUAL_COMMAND_REASON_CODES[manual.direction]
 
     def build_battery_control_intent(self, now: dt.datetime | None = None):
         """Select the plan interval containing now and translate it to a typed intent."""
@@ -275,6 +550,7 @@ class BatteryMixin:
 
         now = now or utcnow()
         s = self.settings
+        manual = self.active_manual_command(now)
         with self.store.session() as session:
             run = session.execute(
                 select(Run)
@@ -282,9 +558,9 @@ class BatteryMixin:
                 .order_by(Run.ts.desc())
                 .limit(1)
             ).scalar_one_or_none()
-            if run is None:
+            if run is None and manual is None:
                 raise ValueError("no successful plan available")
-            steps = (
+            steps = [] if run is None else (
                 session.execute(
                     select(PlanStep)
                     .where(PlanStep.run_id == run.run_id)
@@ -297,7 +573,6 @@ class BatteryMixin:
         selected = select_current_interval(
             starts, now=now, step_minutes=s.step_minutes, tz=s.tz
         )
-        manual = self.active_manual_command(now)
         if selected is None:
             if manual is None:
                 raise ValueError("no current plan interval")
@@ -341,13 +616,15 @@ class BatteryMixin:
         intent = intent_from_plan_flows(
             flows,
             settings=s,
-            source_run_id=None if run.run_id is None else abs(hash(run.run_id)) % (10**9),
+            source_run_id=(
+                None if run is None or run.run_id is None else abs(hash(run.run_id)) % (10**9)
+            ),
             now=now,
             expiry=expiry,
             reason_codes=reason_codes,
         )
-        plan_age = max(0.0, (now - _aware(run.ts)).total_seconds())
-        return intent, run.run_id, interval_start, plan_age
+        plan_age = 0.0 if run is None else max(0.0, (now - _aware(run.ts)).total_seconds())
+        return intent, None if run is None else run.run_id, interval_start, plan_age
 
     def _previous_control_context(self, now: dt.datetime):
         """Recover the last direction and battery power for reversal and ramp limits.
@@ -462,8 +739,18 @@ class BatteryMixin:
         now = now or utcnow()
         s = self.settings
         command_id = str(uuid.uuid4())
-        with self.store.session() as session:
-            expire_lockout_if_due(session, now=now)
+        reentry = self._manual_command
+        is_reentry = bool(
+            reentry
+            and reentry.completion_policy == "verified_fallback_then_hold_lockout"
+        )
+        if is_reentry and reentry is not None and now >= reentry.expires_at:
+            return await self._complete_supervised_reentry_locked(
+                reentry, lease_lost=lease_lost, now=now
+            )
+        if not is_reentry:
+            with self.store.session() as session:
+                expire_lockout_if_due(session, now=now)
 
         if force_fallback:
             return await self._fallback_battery_locked(
@@ -476,10 +763,10 @@ class BatteryMixin:
             path_loss_recovery_needed = (
                 locked_out and state.lockout_reason == "fallback_ha_unreachable"
             )
-            if locked_out and not path_loss_recovery_needed:
+            if locked_out and not path_loss_recovery_needed and not is_reentry:
                 return {"result": "lockout", "command_id": command_id}
 
-        if path_loss_recovery_needed:
+        if path_loss_recovery_needed and not is_reentry:
             return await self._reconcile_path_loss_recovery_locked(lease_lost)
 
         shadow = not s.battery_actuation_live
@@ -530,6 +817,7 @@ class BatteryMixin:
             lease_held=True,
             shadow=shadow,
             source_run_id=run_id,
+            supervised_reentry=is_reentry,
         )
         intent_payload = {
             "direction": intent.direction.value,
@@ -546,6 +834,19 @@ class BatteryMixin:
             "shadow": shadow,
             "evidence": evidence,
         }
+        if manual := self.active_manual_command(now):
+            intent_payload.update(
+                {
+                    "reentry_request_id": (
+                        manual.request_id
+                        if manual.completion_policy == "verified_fallback_then_hold_lockout"
+                        else None
+                    ),
+                    "completion_policy": manual.completion_policy,
+                    "primary_failure_reason": manual.primary_failure_reason,
+                    "baseline": manual.baseline,
+                }
+            )
         with self.store.session() as session:
             persist_pending_action(
                 session,
@@ -659,11 +960,114 @@ class BatteryMixin:
                 state.last_successful_command_id = command_id
                 state.consecutive_failures = 0
                 state.updated_at = now
+        if is_reentry and reentry is not None and outcome.control.failure_reason is not None:
+            self._manual_command = None
+            self._finalize_supervised_reentry_hold(
+                reentry,
+                fallback_verified=bool(outcome.control.physical_verified),
+                fallback={
+                    "result": "fallback",
+                    "command_id": command_id,
+                    "verified": bool(outcome.control.physical_verified),
+                    "failure_reason": outcome.control.failure_reason,
+                    "evidence": outcome.control.entity_readback,
+                },
+                now=now,
+            )
         return {
             "result": "ok" if outcome.control.failure_reason is None else "failed",
             "command_id": command_id,
             "failure_reason": outcome.control.failure_reason,
         }
+
+    async def _complete_supervised_reentry_locked(
+        self,
+        request: ManualCommandRequest,
+        *,
+        lease_lost: asyncio.Event,
+        now: dt.datetime,
+    ) -> dict[str, object]:
+        """Run state B -> restored state A, then retain the operator hold."""
+        self._manual_command = None
+        status = self.supervised_reentry_status() or {}
+        status["phase"] = "A_RESTORING"
+        self._persist_reentry_status(status)
+        fallback = await self._fallback_battery_locked(
+            "supervised_reentry_expired",
+            lease_lost=lease_lost,
+            reentry_request_id=request.request_id,
+        )
+        verified = bool(fallback.get("verified"))
+        self._finalize_supervised_reentry_hold(
+            request, fallback_verified=verified, fallback=fallback, now=now
+        )
+        return {
+            "result": "supervised_reentry_complete",
+            "request_id": request.request_id,
+            "fallback": fallback,
+            "lockout_held": True,
+        }
+
+    def _finalize_supervised_reentry_hold(
+        self,
+        request: ManualCommandRequest,
+        *,
+        fallback_verified: bool,
+        fallback: dict[str, object],
+        now: dt.datetime,
+    ) -> None:
+        from .control_store import (
+            finalize_action,
+            persist_pending_action,
+            set_supervised_reentry_hold,
+        )
+
+        command_id = str(uuid.uuid4())
+        final_result = "restored_and_held" if fallback_verified else "restore_unverified_held"
+        with self.store.session() as session:
+            persist_pending_action(
+                session,
+                command_id=command_id,
+                source_run_id=None,
+                interval_start=None,
+                intent={
+                    "direction": "HOLD_LOCKOUT",
+                    "reason": "supervised_reentry",
+                    "phase": "A_FINAL",
+                    "reentry_request_id": request.request_id,
+                    "primary_failure_reason": request.primary_failure_reason,
+                    "baseline": request.baseline,
+                    "fallback": fallback,
+                },
+                authorization_allowed=True,
+                blockers=[],
+                requested_state="LOCKOUT",
+            )
+            finalize_action(
+                session,
+                command_id,
+                observed_state="LOCKOUT",
+                physical={"fallback": fallback, "verified": fallback_verified},
+                result=final_result,
+            )
+            set_supervised_reentry_hold(
+                session,
+                request_id=request.request_id,
+                fallback_verified=fallback_verified,
+                now=now,
+            )
+        self._persist_reentry_status(
+            {
+                "kind": "supervised_reentry",
+                "request_id": request.request_id,
+                "phase": "A_FINAL_HOLD",
+                "final_result": final_result,
+                "primary_failure_reason": request.primary_failure_reason,
+                "baseline": request.baseline,
+                "fallback": fallback,
+                "completion_policy": ["verified_fallback", "hold_lockout"],
+            }
+        )
 
     async def fallback_battery(
         self, reason: str, *, command_id: str | None = None
@@ -687,6 +1091,7 @@ class BatteryMixin:
         *,
         command_id: str | None = None,
         lease_lost: asyncio.Event,
+        reentry_request_id: str | None = None,
     ) -> dict[str, object]:
         """Plan-independent fallback to local EMS. Safe when optimizer is down."""
         from .control_store import (
@@ -705,7 +1110,14 @@ class BatteryMixin:
                 command_id=command_id,
                 source_run_id=None,
                 interval_start=None,
-                intent={"direction": "FALLBACK", "reason": reason},
+                intent={
+                    "direction": "FALLBACK",
+                    "reason": reason,
+                    "reentry_request_id": reentry_request_id,
+                    "control_reason": (
+                        "supervised_reentry" if reentry_request_id else None
+                    ),
+                },
                 authorization_allowed=True,
                 blockers=[],
                 requested_state="FALLBACK",
@@ -782,7 +1194,11 @@ class BatteryMixin:
                         else "FALLBACK"
                     )
                 ),
-                physical={"verified": verified},
+                physical={
+                    "verified": verified,
+                    "entity_readback": getattr(outcome.control, "entity_readback", {}),
+                    "failure_reason": getattr(outcome.control, "failure_reason", None),
+                },
                 result="fallback",
                 error_code=reason,
                 latency_ms=outcome.control.latency_ms,
@@ -1010,7 +1426,8 @@ class BatteryMixin:
         plan_age: float,
         lease_held: bool,
         shadow: bool,
-        source_run_id: str,
+        source_run_id: str | None,
+        supervised_reentry: bool = False,
     ) -> tuple[SafetyReport, dict[str, object]]:
         """Build live-control SafetyInputs from real store evidence (fail-closed)."""
         from .battery_control import ControlDirection
@@ -1018,9 +1435,19 @@ class BatteryMixin:
         from .watchdog import HeartbeatSample, heartbeat_is_healthy
 
         s = self.settings
-        economic = intent.direction in {ControlDirection.CHARGE, ControlDirection.DISCHARGE}
+        economic = (
+            not supervised_reentry
+            and intent.direction in {ControlDirection.CHARGE, ControlDirection.DISCHARGE}
+        )
         soc_pct, soc_age = self._latest_soc_with_age(now)
         telemetry_stale, stale_reasons = self._telemetry_stale(now)
+        if supervised_reentry and self._manual_command is not None:
+            baseline = self._manual_command.baseline or {}
+            baseline_soc = baseline.get("soc_pct")
+            soc_pct = float(baseline_soc) if isinstance(baseline_soc, (int, float)) else None
+            soc_age = 0.0
+            telemetry_stale = False
+            stale_reasons = []
 
         with self.store.session() as session:
             tele = session.execute(
@@ -1033,7 +1460,7 @@ class BatteryMixin:
             state = ensure_controller_state(session)
             heartbeat_at = state.last_heartbeat_at
             consecutive_failures = int(state.consecutive_failures or 0)
-            source_run = session.get(Run, source_run_id)
+            source_run = session.get(Run, source_run_id) if source_run_id is not None else None
             forecast_rows = (
                 session.execute(select(Forecast).where(Forecast.run_id == source_run_id))
                 .scalars()
@@ -1060,7 +1487,7 @@ class BatteryMixin:
             telemetry_ages["battery_power"] = age
             telemetry_ages["grid_import"] = age
             telemetry_ages["grid_export"] = age
-            corroborating = (
+            corroborating = supervised_reentry or (
                 age <= s.battery_control_max_telemetry_age_seconds
                 and (
                     tele.batt_charge_kw is not None

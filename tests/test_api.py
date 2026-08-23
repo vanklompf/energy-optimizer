@@ -228,6 +228,53 @@ def test_manual_command_endpoint_arms_export_direction(client: TestClient) -> No
     assert client.get("/api/status").json()["battery_control"]["manual_command"] is None
 
 
+def test_supervised_reentry_requires_attended_true(client: TestClient) -> None:
+    response = client.post(
+        "/api/control/reentry",
+        json={
+            "direction": "CHARGE",
+            "target_kw": 0.5,
+            "duration_seconds": 60,
+            "attended": False,
+        },
+    )
+
+    assert response.status_code == 422
+
+
+def test_supervised_reentry_returns_atomic_service_result(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    expected = {
+        "armed": True,
+        "request_id": "reentry-1",
+        "completion_policy": ["verified_fallback", "hold_lockout"],
+        "phase": "B_COMMAND",
+        "baseline": {"ready": True, "reason_codes": []},
+    }
+
+    async def request_reentry(**kwargs: object) -> dict[str, object]:
+        assert kwargs["direction"] == "DISCHARGE"
+        assert kwargs["target_kw"] == 0.5
+        return expected
+
+    monkeypatch.setattr(
+        client.app.state.service, "request_supervised_reentry", request_reentry
+    )
+    response = client.post(
+        "/api/control/reentry",
+        json={
+            "direction": "DISCHARGE",
+            "target_kw": 0.5,
+            "duration_seconds": 60,
+            "attended": True,
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json() == expected
+
+
 def test_status_exposes_latest_pstryk_billing_interval(client: TestClient) -> None:
     store = client.app.state.store
     start = dt.datetime.now(tz=dt.UTC).replace(minute=0, second=0, microsecond=0) - dt.timedelta(

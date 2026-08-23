@@ -9,9 +9,9 @@ import pytest
 
 from energy_optimizer.battery_control import ControlDirection
 from energy_optimizer.config import Settings
-from energy_optimizer.control_store import try_acquire_lease
+from energy_optimizer.control_store import is_locked_out, set_lockout, try_acquire_lease
 from energy_optimizer.ha_client import HaError, HaState
-from energy_optimizer.safety import SafetyReport, Status
+from energy_optimizer.safety import BaselineSample, SafetyReport, Status
 from energy_optimizer.service import Service, watchdog_health_from_ha
 from energy_optimizer.store import (
     ControlAction,
@@ -482,7 +482,11 @@ async def test_control_battery_authorization_block_falls_back_and_reports_verifi
         assert fallback is not None
         assert fallback.result == "fallback"
         assert fallback.observed_state == "DISARMED"
-        assert json.loads(fallback.physical_json or "{}") == {"verified": True}
+        assert json.loads(fallback.physical_json or "{}") == {
+            "verified": True,
+            "entity_readback": {},
+            "failure_reason": None,
+        }
 
 
 async def test_control_battery_selects_containing_interval() -> None:
@@ -738,6 +742,67 @@ async def test_manual_command_status_reports_direction_and_expiry() -> None:
     later = now + dt.timedelta(seconds=120)
     assert service.active_manual_command(later) is None
     assert service.manual_command_status(later) is None
+
+
+async def test_supervised_reentry_expiry_falls_back_and_holds_lockout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _settings(battery_control_grid_charge_enabled=True)
+    store = Store(":memory:")
+    store.create_all()
+    service = Service(settings, store)
+    now = utcnow()
+    with store.session() as session:
+        set_lockout(session, reason="primary_failure", duration_seconds=3600, now=now)
+
+    async def stable_baseline() -> list[BaselineSample]:
+        return [
+            BaselineSample(
+                ts=now + dt.timedelta(seconds=offset),
+                soc_pct=50.0,
+                battery_kw=-0.4,
+                pv_kw=0.0,
+                load_kw=1.0,
+                grid_import_kw=0.6,
+                grid_export_kw=0.0,
+                ems_mode="Maximum Self Consumption",
+            )
+            for offset in (0, 15, 30)
+        ]
+
+    monkeypatch.setattr(service, "_collect_reentry_baseline", stable_baseline)
+    armed = await service.request_supervised_reentry(
+        direction="CHARGE", target_kw=0.5, duration_seconds=1, now=now
+    )
+    request = service._manual_command
+    assert request is not None
+    assert armed["phase"] == "B_COMMAND"
+    with store.session() as session:
+        active_state = session.get(ControllerStateRow, "current")
+        assert active_state is not None
+        assert active_state.lockout_until is None
+        assert active_state.lockout_reason == f"supervised_reentry_active:{request.request_id}"
+    intent, run_id, _interval_start, _plan_age = service.build_battery_control_intent(
+        request.requested_at
+    )
+    assert intent.direction is ControlDirection.CHARGE
+    assert run_id is None
+
+    result = await service.control_battery(now=request.expires_at + dt.timedelta(seconds=1))
+
+    assert result["result"] == "supervised_reentry_complete"
+    assert result["lockout_held"] is True
+    assert service._manual_command is None
+    status = service.supervised_reentry_status()
+    assert status is not None
+    assert status["phase"] == "A_FINAL_HOLD"
+    with store.session() as session:
+        assert is_locked_out(session, now=now + dt.timedelta(days=365)) is True
+        actions = session.query(ControlAction).order_by(ControlAction.created_at).all()
+    payloads = [json.loads(action.intent_json or "{}") for action in actions]
+    assert any(payload.get("phase") == "A_BASELINE" for payload in payloads)
+    assert any(payload.get("direction") == "FALLBACK" for payload in payloads)
+    assert any(payload.get("phase") == "A_FINAL" for payload in payloads)
 
 
 async def test_control_battery_lease_conflict_does_not_disturb_owner() -> None:

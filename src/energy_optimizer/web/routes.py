@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Request
@@ -13,7 +14,6 @@ from sqlalchemy import select
 from ..config import Settings
 from ..control_store import (
     DEFAULT_SITE_KEY,
-    clear_lockout,
     ensure_controller_state,
     expire_lockout_if_due,
     is_locked_out,
@@ -166,6 +166,7 @@ async def _battery_control_status(request: Request, now: dt.datetime) -> dict:
         "current_intent": intent,
         "manual_command": manual_command,
         "manual_charge": manual_charge,
+        "supervised_reentry": service.supervised_reentry_status(),
         "last_action": _control_action_dict(last_action),
         "last_verified_action": _control_action_dict(last_verified),
         "last_fallback_at": (
@@ -188,6 +189,7 @@ def _control_action_dict(action: ControlAction | None) -> dict | None:
         return None
     blockers = None
     physical = None
+    intent = None
     if action.blockers_json:
         try:
             blockers = json.loads(action.blockers_json)
@@ -198,6 +200,11 @@ def _control_action_dict(action: ControlAction | None) -> dict | None:
             physical = json.loads(action.physical_json)
         except json.JSONDecodeError:
             physical = None
+    if action.intent_json:
+        try:
+            intent = json.loads(action.intent_json)
+        except json.JSONDecodeError:
+            intent = {"raw": action.intent_json}
     return {
         "command_id": action.command_id,
         "created_at": _aware(action.created_at).isoformat(),
@@ -207,6 +214,7 @@ def _control_action_dict(action: ControlAction | None) -> dict | None:
             _aware(action.interval_start).isoformat() if action.interval_start else None
         ),
         "authorization_allowed": action.authorization_allowed,
+        "intent": intent,
         "blockers": blockers,
         "requested_state": action.requested_state,
         "observed_state": action.observed_state,
@@ -285,8 +293,29 @@ class ManualChargeBody(BaseModel):
     duration_seconds: float | None = None
 
 
+class SupervisedReentryBody(BaseModel):
+    direction: Literal["CHARGE", "DISCHARGE", "EXPORT"]
+    target_kw: float
+    duration_seconds: float
+    attended: Literal[True]
+
+
+@router.post("/control/reentry")
+async def supervised_reentry(request: Request, body: SupervisedReentryBody) -> dict:
+    """Evaluate and arm one bounded A/B/A recovery without exposing the planner."""
+    try:
+        return await request.app.state.service.request_supervised_reentry(
+            direction=body.direction,
+            target_kw=body.target_kw,
+            duration_seconds=body.duration_seconds,
+            now=dt.datetime.now(tz=dt.UTC),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @router.post("/control/manual-command")
-def arm_manual_command(request: Request, body: ManualCommandBody) -> dict:
+async def arm_manual_command(request: Request, body: ManualCommandBody) -> dict:
     """Arm one battery command, overriding the direction the plan chose.
 
     ``direction`` is ``CHARGE``, ``DISCHARGE`` (to house load), or ``EXPORT`` (to grid).
@@ -296,7 +325,7 @@ def arm_manual_command(request: Request, body: ManualCommandBody) -> dict:
     service = request.app.state.service
     now = dt.datetime.now(tz=dt.UTC)
     try:
-        service.request_manual_command(
+        await service.request_manual_command_serialized(
             direction=body.direction,
             target_kw=body.target_kw,
             duration_seconds=body.duration_seconds,
@@ -308,20 +337,24 @@ def arm_manual_command(request: Request, body: ManualCommandBody) -> dict:
 
 
 @router.delete("/control/manual-command")
-def clear_manual_command(request: Request) -> dict:
+async def clear_manual_command(request: Request) -> dict:
     """Drop an armed request; the next control cycle returns to the plan."""
     service = request.app.state.service
-    service.clear_manual_command()
+    try:
+        await service.clear_manual_command_serialized()
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"armed": False, "manual_command": None}
 
 
 @router.post("/control/manual-charge")
-def arm_manual_charge(request: Request, body: ManualChargeBody) -> dict:
+async def arm_manual_charge(request: Request, body: ManualChargeBody) -> dict:
     """Charge-only alias for ``/control/manual-command`` (ROADMAP checkpoint 1)."""
     service = request.app.state.service
     now = dt.datetime.now(tz=dt.UTC)
     try:
-        service.request_manual_charge(
+        await service.request_manual_command_serialized(
+            direction="CHARGE",
             target_kw=body.target_kw,
             duration_seconds=body.duration_seconds,
             now=now,
@@ -332,28 +365,34 @@ def arm_manual_charge(request: Request, body: ManualChargeBody) -> dict:
 
 
 @router.delete("/control/manual-charge")
-def clear_manual_charge(request: Request) -> dict:
+async def clear_manual_charge(request: Request) -> dict:
     """Drop an armed request; the next control cycle returns to the plan."""
     service = request.app.state.service
-    service.clear_manual_command()
+    try:
+        await service.clear_manual_command_serialized()
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"armed": False, "manual_charge": None}
 
 
 @router.post("/control/lockout/clear")
-def clear_control_lockout(request: Request) -> dict:
+async def clear_control_lockout(request: Request) -> dict:
     """Manually clear an auto-recovering control backoff.
 
     This only lifts ``lockout_until``. It does not fallback the inverter or
     rewrite a live ``ACTIVE_CHARGE`` / ``ACTIVE_DISCHARGE`` state to DISARMED.
     """
-    store = _store(request)
     now = dt.datetime.now(tz=dt.UTC)
-    with store.session() as session:
-        state = clear_lockout(session, now=now)
+    try:
+        state, lockout_active = await request.app.state.service.clear_control_lockout_serialized(
+            now=now
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {
         "cleared": True,
-        "state": state.state,
-        "lockout_active": False,
+        "state": state,
+        "lockout_active": lockout_active,
     }
 
 
@@ -735,4 +774,3 @@ def get_hourly_comparison(request: Request, hours: int = 48) -> dict:
         "optimiser_status": opt.status,
         "points": points,
     }
-

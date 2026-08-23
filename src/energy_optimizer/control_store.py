@@ -17,6 +17,8 @@ from .store import ControlAction, ControllerLease, ControllerStateRow, utcnow
 
 DEFAULT_SITE_KEY = "sigen_plant"
 CONTROLLER_STATE_KEY = "current"
+SUPERVISED_REENTRY_HOLD_PREFIX = "supervised_reentry_hold:"
+SUPERVISED_REENTRY_ACTIVE_PREFIX = "supervised_reentry_active:"
 
 
 def ensure_controller_state(session: Session) -> ControllerStateRow:
@@ -189,6 +191,42 @@ def set_lockout(
     return row
 
 
+def set_supervised_reentry_hold(
+    session: Session,
+    *,
+    request_id: str,
+    fallback_verified: bool,
+    now: dt.datetime | None = None,
+) -> ControllerStateRow:
+    """Hold a completed re-entry in lockout until explicit operator acceptance."""
+    now = _aware(now or utcnow())
+    row = ensure_controller_state(session)
+    row.state = "LOCKOUT"
+    row.lockout_reason = (
+        f"{SUPERVISED_REENTRY_HOLD_PREFIX}{request_id}:"
+        f"{'verified' if fallback_verified else 'unverified'}"
+    )
+    row.lockout_until = None
+    row.updated_at = now
+    return row
+
+
+def set_supervised_reentry_active(
+    session: Session,
+    *,
+    request_id: str,
+    now: dt.datetime | None = None,
+) -> ControllerStateRow:
+    """Persist the sole planner bypass after its in-memory command is armed."""
+    now = _aware(now or utcnow())
+    row = ensure_controller_state(session)
+    row.state = "LOCKOUT"
+    row.lockout_reason = f"{SUPERVISED_REENTRY_ACTIVE_PREFIX}{request_id}"
+    row.lockout_until = None
+    row.updated_at = now
+    return row
+
+
 def clear_lockout(session: Session, *, now: dt.datetime | None = None) -> ControllerStateRow:
     """Drop backoff only. Do not DISARM a live command.
 
@@ -250,6 +288,10 @@ def expire_lockout_if_due(
 def is_locked_out(session: Session, *, now: dt.datetime | None = None) -> bool:
     now = _aware(now or utcnow())
     row = ensure_controller_state(session)
+    if row.lockout_reason and row.lockout_reason.startswith(
+        (SUPERVISED_REENTRY_ACTIVE_PREFIX, SUPERVISED_REENTRY_HOLD_PREFIX)
+    ):
+        return True
     return bool(row.lockout_until is not None and _aware(row.lockout_until) > now)
 
 

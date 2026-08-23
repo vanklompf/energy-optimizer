@@ -15,6 +15,7 @@ from energy_optimizer.control_store import (
     release_lease,
     renew_lease,
     set_lockout,
+    set_supervised_reentry_hold,
     try_acquire_lease,
 )
 from energy_optimizer.store import ControlAction, Store
@@ -144,6 +145,22 @@ def test_lockout_persistence(store: Store) -> None:
         assert is_locked_out(session, now=now + dt.timedelta(seconds=3601)) is False
         clear_lockout(session, now=now)
         assert is_locked_out(session, now=now) is False
+
+
+def test_supervised_reentry_hold_never_expires_implicitly(store: Store) -> None:
+    now = dt.datetime(2026, 8, 23, 12, 0, tzinfo=dt.UTC)
+    with store.session() as session:
+        row = set_supervised_reentry_hold(
+            session,
+            request_id="reentry-1",
+            fallback_verified=True,
+            now=now,
+        )
+        assert row.lockout_until is None
+        assert is_locked_out(session, now=now + dt.timedelta(days=365)) is True
+
+        clear_lockout(session, now=now + dt.timedelta(days=365))
+        assert is_locked_out(session, now=now + dt.timedelta(days=365)) is False
 
 
 def test_clear_lockout_from_lockout_state_disarms(store: Store) -> None:
