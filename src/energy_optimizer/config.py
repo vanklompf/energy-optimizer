@@ -169,6 +169,10 @@ class Settings(BaseSettings):
     ev_charging_status_entity: str = "sensor.ev_charging_status"
     ev_charging_active_entity: str = "binary_sensor.ev_charging_active"
     ev_charge_to_100_entity: str = "input_boolean.ev_charge_to_100_once"
+    # Hard interlock: EV relay control is permitted only while this entity reads
+    # exactly "On Grid". Unknown/unavailable/off-grid states fail closed.
+    ev_grid_connection_entity: str = "sensor.sigen_plant_grid_connection_status"
+    ev_grid_connection_max_sample_age_seconds: float = Field(default=120.0, ge=0)
     ev_unplugged_status: str = "3"
     ev_start_charging_statuses: list[str] = Field(default_factory=lambda: ["2"])
     ev_active_charging_statuses: list[str] = Field(

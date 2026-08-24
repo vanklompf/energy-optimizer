@@ -770,6 +770,7 @@ async def test_collect_ev_telemetry_persists_vehicle_and_charger_state(monkeypat
                 settings.ev_charge_to_100_entity: "on",
                 settings.ev_switch_entity: "on",
                 settings.ev_power_entity: "1800",
+                settings.ev_grid_connection_entity: "On Grid",
                 **{entity_id: "off" for entity_id in settings.ev_fault_entities},
             }
             return {
@@ -789,6 +790,8 @@ async def test_collect_ev_telemetry_persists_vehicle_and_charger_state(monkeypat
     assert row.power_kw == 1.8
     assert row.fault is False
     assert service.ev_charge_to_100_active is True
+    assert service.ev_grid_connection_status == "On Grid"
+    assert service.ev_grid_connection_sampled_at is not None
 
 
 async def test_run_optimise_adds_shadow_vehicle_slots_while_relay_control_is_disabled(
@@ -941,6 +944,8 @@ async def test_control_ev_charging_verifies_shelly_actuation_and_fails_safe(
     store.create_all()
     service = Service(settings, store)
     now = utcnow()
+    service.ev_grid_connection_status = "On Grid"
+    service.ev_grid_connection_sampled_at = now
     step_start = now.replace(
         minute=(now.minute // settings.step_minutes) * settings.step_minutes,
         second=0,
@@ -1042,6 +1047,8 @@ async def test_control_ev_charging_immediate_override_ignores_deferred_plan(monk
     service = Service(settings, store)
     service.ev_charge_to_100_active = True
     now = utcnow()
+    service.ev_grid_connection_status = "On Grid"
+    service.ev_grid_connection_sampled_at = now
     step_start = now.replace(
         minute=(now.minute // settings.step_minutes) * settings.step_minutes,
         second=0,
@@ -1113,6 +1120,90 @@ async def test_control_ev_charging_immediate_override_ignores_deferred_plan(monk
     assert control is not None
     assert control.desired_on is True
     assert "immediate charging override" in control.reason
+
+
+async def test_off_grid_interlock_bypasses_on_plan_and_override_to_force_relay_off(
+    monkeypatch,
+) -> None:
+    settings = _settings().model_copy(update={"ha_token": "token", "ev_control_enabled": True})
+    store = Store(":memory:")
+    store.create_all()
+    service = Service(settings, store)
+    service.ev_charge_to_100_active = True
+    now = utcnow()
+    service.ev_grid_connection_status = "Off Grid (Auto)"
+    service.ev_grid_connection_sampled_at = now
+    step_start = now.replace(
+        minute=(now.minute // settings.step_minutes) * settings.step_minutes,
+        second=0,
+        microsecond=0,
+    )
+    with store.session() as session:
+        session.add(
+            Run(
+                run_id="off-grid-run",
+                ts=now,
+                mode="control",
+                horizon_hours=48,
+                known_price_hours=24,
+                status="ok",
+            )
+        )
+        session.add(
+            EvPlanStep(
+                run_id="off-grid-run",
+                interval_start=step_start,
+                charge_kwh=settings.ev_charge_power_kw * settings.step_hours,
+                planned_on=True,
+            )
+        )
+        session.add(
+            EvTelemetry(
+                ts=now,
+                soc_pct=40.0,
+                charging_status="2",
+                charging_active=True,
+                switch_on=True,
+                switch_changed=now - dt.timedelta(minutes=30),
+                power_kw=1.8,
+                fault=False,
+                stale=False,
+            )
+        )
+
+    calls: list[tuple] = []
+
+    class FakeHaClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args) -> None:
+            pass
+
+        async def call_service(self, domain, action, data) -> None:
+            calls.append((domain, action, data))
+
+        async def get_state(self, entity_id):
+            calls.append(("get_state", entity_id))
+            return HaState(entity_id, "off", now, {}, last_changed=now)
+
+    monkeypatch.setattr("energy_optimizer.service.HaClient", FakeHaClient)
+    monkeypatch.setattr("energy_optimizer.service.asyncio.sleep", _no_sleep)
+
+    await service.control_ev_charging(now=now)
+
+    assert calls == [
+        ("switch", "turn_off", {"entity_id": settings.ev_switch_entity}),
+        ("get_state", settings.ev_switch_entity),
+    ]
+    with store.session() as session:
+        control = session.get(EvControlStatus, "current")
+    assert control is not None
+    assert control.desired_on is False
+    assert "grid connection" in control.reason
 
 
 async def test_relay_waits_for_settle_period_then_polls_until_confirmation(monkeypatch) -> None:

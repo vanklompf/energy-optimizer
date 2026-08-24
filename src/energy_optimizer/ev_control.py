@@ -42,6 +42,7 @@ def decide_ev_control(
     *,
     planned_on: bool | None,
     now: dt.datetime,
+    grid_connection_status: str | None,
     force_charge: bool = False,
 ) -> EvControlDecision:
     """Choose one idempotent relay action.
@@ -55,7 +56,9 @@ def decide_ev_control(
         return EvControlDecision(False, "turn_off", "charger switch state unavailable; forcing OFF")
 
     forced_off_reason: str | None = None
-    if live.fault:
+    if grid_connection_status != "On Grid":
+        forced_off_reason = "grid connection is not confirmed On Grid"
+    elif live.fault:
         forced_off_reason = "charger protection fault active"
     elif live.charging_status is None or live.soc_pct is None:
         forced_off_reason = "vehicle telemetry unavailable"

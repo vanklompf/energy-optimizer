@@ -82,6 +82,8 @@ class Service(BatteryMixin, PlanningMixin):
         self.store = store
         self._mqtt: MqttPublisher | None = None
         self.ev_charge_to_100_active = False
+        self.ev_grid_connection_status: str | None = None
+        self.ev_grid_connection_sampled_at: dt.datetime | None = None
         self.controller_owner_id = str(uuid.uuid4())
         self._battery_control_lock = asyncio.Lock()
         self._manual_command = None
@@ -155,6 +157,7 @@ class Service(BatteryMixin, PlanningMixin):
             s.ev_charge_to_100_entity,
             s.ev_switch_entity,
             s.ev_power_entity,
+            s.ev_grid_connection_entity,
             *s.ev_fault_entities,
         ]
         async with HaClient(s.ha_url, s.ha_token, verify_ssl=s.ha_verify_ssl) as ha:
@@ -165,9 +168,17 @@ class Service(BatteryMixin, PlanningMixin):
         charge_to_100 = states.get(s.ev_charge_to_100_entity)
         switch = states.get(s.ev_switch_entity)
         power = states.get(s.ev_power_entity)
+        grid_connection = states.get(s.ev_grid_connection_entity)
         fault_states = [states.get(entity_id) for entity_id in s.ev_fault_entities]
         fault, fault_stale = ev_fault_status(fault_states)
         self.ev_charge_to_100_active = state_bool(charge_to_100) is True
+        self.ev_grid_connection_status = (
+            grid_connection.state
+            if grid_connection
+            and grid_connection.state not in {"unknown", "unavailable"}
+            else None
+        )
+        self.ev_grid_connection_sampled_at = utcnow()
         switch_on = state_bool(switch)
         soc_pct = soc.as_float() if soc else None
         charging_status = (
@@ -225,6 +236,13 @@ class Service(BatteryMixin, PlanningMixin):
         if force_off:
             planned_on = None
         live = ev_live_state(ev, now)
+        grid_connection_status = self.ev_grid_connection_status
+        if (
+            self.ev_grid_connection_sampled_at is None
+            or (now - _aware(self.ev_grid_connection_sampled_at)).total_seconds()
+            > s.ev_grid_connection_max_sample_age_seconds
+        ):
+            grid_connection_status = None
         decision = (
             EvControlDecision(False, "turn_off", "upstream pipeline failure; forcing OFF")
             if force_off
@@ -233,6 +251,7 @@ class Service(BatteryMixin, PlanningMixin):
                 live,
                 planned_on=planned_on,
                 now=now,
+                grid_connection_status=grid_connection_status,
                 force_charge=self.ev_charge_to_100_active,
             )
         )
