@@ -10,6 +10,7 @@ from energy_optimizer.battery_control import (
     ControlDirection,
     ControllerState,
     PlanFlowSnapshot,
+    cap_non_export_discharge,
     clamp_intent_power,
     direction_from_controller_state,
     intent_from_plan_flows,
@@ -170,6 +171,35 @@ def test_power_clamped_to_configured_limits_and_ramp() -> None:
     )
     clamped = clamp_intent_power(intent, settings=settings, previous_power_kw=0.0)
     assert clamped.requested_power_kw == pytest.approx(0.5)
+
+
+def test_non_export_discharge_is_capped_below_instantaneous_net_load() -> None:
+    intent = intent_from_plan_flows(
+        _flows(battery_to_load_kwh=0.5),
+        settings=_settings(),
+        source_run_id=1,
+        now=dt.datetime(2026, 8, 8, 12, 5, tzinfo=dt.UTC),
+        expiry=dt.datetime(2026, 8, 8, 12, 15, tzinfo=dt.UTC),
+    )
+
+    capped = cap_non_export_discharge(intent, net_load_kw=1.0, import_margin_kw=0.12)
+
+    assert capped.requested_power_kw == pytest.approx(0.88)
+    assert "instantaneous_net_load_cap" in capped.reason_codes
+
+
+def test_explicit_export_bypasses_instantaneous_net_load_cap() -> None:
+    intent = intent_from_plan_flows(
+        _flows(battery_to_grid_kwh=0.5, grid_export_kwh=0.5),
+        settings=_settings(),
+        source_run_id=1,
+        now=dt.datetime(2026, 8, 8, 12, 5, tzinfo=dt.UTC),
+        expiry=dt.datetime(2026, 8, 8, 12, 15, tzinfo=dt.UTC),
+    )
+
+    capped = cap_non_export_discharge(intent, net_load_kw=0.2, import_margin_kw=0.12)
+
+    assert capped.requested_power_kw == intent.requested_power_kw
 
 
 def test_direction_from_controller_state_treats_only_active_states_as_directional() -> None:

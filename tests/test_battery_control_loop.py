@@ -486,6 +486,9 @@ async def test_control_battery_authorization_block_falls_back_and_reports_verifi
             "verified": True,
             "entity_readback": {},
             "failure_reason": None,
+            "trigger_reason": "control_blocked:watchdog_unhealthy",
+            "fallback_terminal_reason": None,
+            "phase_timings_ms": {},
         }
 
 
@@ -1515,6 +1518,19 @@ async def test_control_battery_forwards_persisted_direction_across_cycles(
         async def __aexit__(self, *args) -> None:
             return None
 
+        async def get_states(self, entity_ids):
+            from energy_optimizer.ha_client import HaState
+
+            return {
+                entity_id: HaState(
+                    entity_id=entity_id,
+                    state="2.0" if "consumed_power" in entity_id else "0.0",
+                    last_updated=now,
+                    attributes={},
+                )
+                for entity_id in entity_ids
+            }
+
     seen: dict[str, object] = {}
 
     class RecordingController:
@@ -1525,6 +1541,7 @@ async def test_control_battery_forwards_persisted_direction_across_cycles(
             seen["previous_direction"] = previous_direction
             return SimpleNamespace(
                 lockout=False,
+                phase_timings_ms={"command_physical_verification": 1.0},
                 control=SimpleNamespace(
                     observed_state=SimpleNamespace(value="ACTIVE_DISCHARGE"),
                     physical_verified=True,
@@ -1556,6 +1573,8 @@ async def test_control_battery_forwards_persisted_direction_across_cycles(
         assert action is not None
         assert json.loads(action.physical_json or "{}") == {
             "entity_readback": {"fallback_verified": "true"},
+            "fallback_terminal_reason": None,
+            "phase_timings_ms": {"command_physical_verification": 1.0},
             "primary_failure_reason": None,
             "verified": True,
         }

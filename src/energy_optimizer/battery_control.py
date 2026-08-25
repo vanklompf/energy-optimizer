@@ -197,6 +197,27 @@ def clamp_intent_power(
     return replace(intent, requested_power_kw=stepped)
 
 
+def cap_non_export_discharge(
+    intent: BatteryControlIntent,
+    *,
+    net_load_kw: float,
+    import_margin_kw: float,
+) -> BatteryControlIntent:
+    """Keep self-consumption discharge below instantaneous household demand."""
+    if intent.direction != ControlDirection.DISCHARGE or intent.export:
+        return intent
+
+    cap_kw = max(0.0, net_load_kw - import_margin_kw)
+    requested_power_kw = min(intent.requested_power_kw, cap_kw)
+    if requested_power_kw >= intent.requested_power_kw:
+        return intent
+    return replace(
+        intent,
+        requested_power_kw=requested_power_kw,
+        reason_codes=(*intent.reason_codes, "instantaneous_net_load_cap"),
+    )
+
+
 def intent_from_plan_flows(
     flows: PlanFlowSnapshot,
     *,

@@ -725,7 +725,7 @@ class BatteryMixin:
         force_fallback: bool,
         lease_lost: asyncio.Event,
     ) -> dict[str, object]:
-        from .battery_control import clamp_intent_power
+        from .battery_control import ControlDirection, cap_non_export_discharge, clamp_intent_power
         from .control_store import (
             ensure_controller_state,
             expire_lockout_if_due,
@@ -809,6 +809,8 @@ class BatteryMixin:
         previous_direction, previous_power_kw = self._previous_control_context(now)
         intent = clamp_intent_power(intent, settings=s, previous_power_kw=previous_power_kw)
 
+        instantaneous_net_load_kw: float | None = None
+        non_export_discharge_cap_kw: float | None = None
         safety, evidence = await self._evaluate_battery_authorization(
             intent,
             now=now,
@@ -819,6 +821,33 @@ class BatteryMixin:
             source_run_id=run_id,
             supervised_reentry=is_reentry,
         )
+        if (
+            safety.control_authorized
+            and not shadow
+            and intent.direction == ControlDirection.DISCHARGE
+            and not intent.export
+        ):
+            instantaneous_net_load_kw = await self._instantaneous_net_load_kw(now)
+            if instantaneous_net_load_kw is None:
+                return await self._fallback_battery_locked(
+                    "non_export_discharge_net_load_unavailable",
+                    command_id=command_id,
+                    lease_lost=lease_lost,
+                )
+            non_export_discharge_cap_kw = max(
+                0.0, instantaneous_net_load_kw - s.battery_control_deadband_kw
+            )
+            intent = cap_non_export_discharge(
+                intent,
+                net_load_kw=instantaneous_net_load_kw,
+                import_margin_kw=s.battery_control_deadband_kw,
+            )
+            if intent.requested_power_kw < s.battery_control_deadband_kw:
+                return await self._fallback_battery_locked(
+                    "non_export_discharge_no_headroom",
+                    command_id=command_id,
+                    lease_lost=lease_lost,
+                )
         intent_payload = {
             "direction": intent.direction.value,
             "requested_power_kw": intent.requested_power_kw,
@@ -831,6 +860,8 @@ class BatteryMixin:
             "expected_grid_kw_max": intent.expected_grid_kw_max,
             "expected_financial_value_pln": intent.expected_financial_value_pln,
             "reason_codes": list(intent.reason_codes),
+            "instantaneous_net_load_kw": instantaneous_net_load_kw,
+            "non_export_discharge_cap_kw": non_export_discharge_cap_kw,
             "shadow": shadow,
             "evidence": evidence,
         }
@@ -938,16 +969,40 @@ class BatteryMixin:
                         outcome, "trigger_failure_reason", None
                     ),
                     "entity_readback": outcome.control.entity_readback,
+                    "fallback_terminal_reason": (
+                        None
+                        if outcome.control.physical_verified
+                        else outcome.control.failure_reason
+                    ),
+                    "phase_timings_ms": getattr(outcome, "phase_timings_ms", {}),
                 },
                 result="ok" if outcome.control.failure_reason is None else "failed",
-                error_code=outcome.control.failure_reason,
+                error_code=(
+                    outcome.control.failure_reason[:64]
+                    if outcome.control.failure_reason is not None
+                    else None
+                ),
                 latency_ms=outcome.control.latency_ms,
             )
             state = ensure_controller_state(session)
-            if outcome.lockout:
+            primary_failure = (
+                getattr(outcome, "trigger_failure_reason", None)
+                or outcome.control.failure_reason
+            )
+            if primary_failure is not None:
+                state.consecutive_failures = int(state.consecutive_failures or 0) + 1
+                if outcome.control.physical_verified and outcome.control.observed_state is not None:
+                    state.state = outcome.control.observed_state.value
+                state.updated_at = now
+            retry_limit_exceeded = state.consecutive_failures > s.battery_control_retry_limit
+            if outcome.lockout or retry_limit_exceeded:
                 set_lockout(
                     session,
-                    reason=outcome.control.lockout_reason or "control_failure",
+                    reason=(
+                        outcome.control.lockout_reason
+                        or primary_failure
+                        or "control_failure"
+                    ),
                     duration_seconds=s.battery_control_lockout_duration_seconds,
                     now=now,
                 )
@@ -979,6 +1034,46 @@ class BatteryMixin:
             "command_id": command_id,
             "failure_reason": outcome.control.failure_reason,
         }
+
+    async def _instantaneous_net_load_kw(self, now: dt.datetime) -> float | None:
+        """Read the live load ceiling used only for non-export discharge."""
+        from .ha_client import ENTITY_CONSUMED_POWER, ENTITY_PV_POWER
+
+        s = self.settings
+        try:
+            async with HaClient(s.ha_url, s.ha_token, verify_ssl=s.ha_verify_ssl) as ha:
+                states = await ha.get_states([ENTITY_CONSUMED_POWER, ENTITY_PV_POWER])
+        except Exception as exc:
+            logger.warning("instantaneous net-load read unavailable: %s", exc)
+            return None
+
+        load = states.get(ENTITY_CONSUMED_POWER)
+        pv = states.get(ENTITY_PV_POWER)
+        if load is None or pv is None:
+            return None
+        load_kw = load.as_float()
+        pv_kw = pv.as_float()
+        if (
+            load_kw is None
+            or pv_kw is None
+            or not math.isfinite(load_kw)
+            or not math.isfinite(pv_kw)
+            or load.last_updated is None
+        ):
+            return None
+        max_age = s.battery_control_max_telemetry_age_seconds
+        if max(0.0, (now - _aware(load.last_updated)).total_seconds()) > max_age:
+            return None
+        # Sigen's PV sensor pins at zero overnight, so age is meaningful only when non-zero.
+        if (
+            abs(pv_kw) > 1e-9
+            and (
+                pv.last_updated is None
+                or max(0.0, (now - _aware(pv.last_updated)).total_seconds()) > max_age
+            )
+        ):
+            return None
+        return max(0.0, load_kw - pv_kw)
 
     async def _complete_supervised_reentry_locked(
         self,
@@ -1159,7 +1254,12 @@ class BatteryMixin:
                     session,
                     command_id,
                     observed_state="LOCKOUT",
-                    physical={"verified": False, "ha_reachable": False},
+                    physical={
+                        "verified": False,
+                        "ha_reachable": False,
+                        "trigger_reason": reason,
+                        "fallback_terminal_reason": "fallback_ha_unreachable",
+                    },
                     result="fallback_unreachable",
                     error_code=reason,
                 )
@@ -1197,7 +1297,14 @@ class BatteryMixin:
                 physical={
                     "verified": verified,
                     "entity_readback": getattr(outcome.control, "entity_readback", {}),
+                    "trigger_reason": reason,
                     "failure_reason": getattr(outcome.control, "failure_reason", None),
+                    "fallback_terminal_reason": (
+                        None
+                        if verified
+                        else getattr(outcome.control, "failure_reason", None)
+                    ),
+                    "phase_timings_ms": getattr(outcome, "phase_timings_ms", {}),
                 },
                 result="fallback",
                 error_code=reason,
@@ -1209,7 +1316,10 @@ class BatteryMixin:
             if requires_lockout:
                 set_lockout(
                     session,
-                    reason="fallback_unverified",
+                    reason=(
+                        getattr(outcome.control, "failure_reason", None)
+                        or "fallback_unverified"
+                    )[:64],
                     duration_seconds=s.battery_control_lockout_duration_seconds,
                 )
             else:
@@ -1576,6 +1686,7 @@ class BatteryMixin:
             soc_at_boundary=soc_at_boundary,
             corroborating_power_fresh=corroborating,
             recent_command_failures=consecutive_failures,
+            max_recent_command_failures=s.battery_control_retry_limit,
             ev_goal_active=False,
             ev_telemetry_fresh=ev_fresh,
         )
