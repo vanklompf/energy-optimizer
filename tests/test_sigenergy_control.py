@@ -359,6 +359,7 @@ async def test_discharge_to_loads_commands_and_verifies() -> None:
 
     assert result.control.failure_reason is None
     assert result.control.physical_verified is True
+    assert "command_physical_verification" in result.phase_timings_ms
     assert result.control.observed_state is ControllerState.ACTIVE_DISCHARGE
     numbers = {
         data["entity_id"]: data["value"]
@@ -868,6 +869,8 @@ async def test_charge_rejects_export_while_charging() -> None:
             or result.control.failure_reason.startswith("fallback_")
         )
     )
+    assert "command_physical_verification" in result.phase_timings_ms
+    assert any(key.startswith("fallback_") for key in result.phase_timings_ms)
 
 
 @pytest.mark.asyncio

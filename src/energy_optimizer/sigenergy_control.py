@@ -80,6 +80,7 @@ class SigenergyControlResult:
     # Keep the command rejection even when fallback replaces the public failure
     # code with its own verification result.
     trigger_failure_reason: str | None = None
+    phase_timings_ms: dict[str, float] = field(default_factory=dict)
 
 
 class SigenergyController:
@@ -107,6 +108,7 @@ class SigenergyController:
         self._service_calls: list[tuple[str, str, dict]] = []
         self._ack_results: list[AckResult] = []
         self._consecutive_failures = 0
+        self._phase_timings_ms: dict[str, float] = {}
 
     @property
     def remote_switch(self) -> str:
@@ -125,6 +127,7 @@ class SigenergyController:
     ) -> SigenergyControlResult:
         self._service_calls = []
         self._ack_results = []
+        self._phase_timings_ms = {}
         command_id = str(uuid.uuid4())
         t0 = time.perf_counter()
         prev = previous_direction if previous_direction is not None else self._last_direction
@@ -295,6 +298,7 @@ class SigenergyController:
             )
 
         command_started = dt.datetime.now(tz=dt.UTC)
+        verify_started = time.perf_counter()
         verified, verify_reason = await self._verify_charge_command(
             intent,
             min_kw=max(0.1, charge_limit * 0.5),
@@ -303,6 +307,9 @@ class SigenergyController:
             command_started_at=command_started,
             cancel_event=cancel_event,
         )
+        self._phase_timings_ms["command_physical_verification"] = (
+            time.perf_counter() - verify_started
+        ) * 1000.0
         if not verified:
             return await self._failure_fallback(
                 command_id, verify_reason or "no_physical_charge_response", t0, cancel_event
@@ -375,6 +382,7 @@ class SigenergyController:
             )
 
         command_started = dt.datetime.now(tz=dt.UTC)
+        verify_started = time.perf_counter()
         verified, verify_reason = await self._verify_discharge_command(
             intent,
             min_kw=max(0.1, discharge_limit * 0.5),
@@ -384,6 +392,9 @@ class SigenergyController:
             command_started_at=command_started,
             cancel_event=cancel_event,
         )
+        self._phase_timings_ms["command_physical_verification"] = (
+            time.perf_counter() - verify_started
+        ) * 1000.0
         if not verified:
             return await self._failure_fallback(
                 command_id, verify_reason or "no_physical_discharge_response", t0, cancel_event
@@ -410,6 +421,7 @@ class SigenergyController:
             ),
             service_calls=list(self._service_calls),
             ack_results=list(self._ack_results),
+            phase_timings_ms=dict(self._phase_timings_ms),
         )
 
     async def fallback(
@@ -427,6 +439,7 @@ class SigenergyController:
         """
         self._service_calls = []
         self._ack_results = []
+        self._phase_timings_ms = {}
         # Once fallback has begun, a cancelled command must not cancel fail-safe cleanup.
         # Each restoration step is still bounded by its own acknowledgement/physical timeout.
         cancel_event = None
@@ -454,7 +467,11 @@ class SigenergyController:
                     lockout=True,
                 )
 
+            neutral_started = time.perf_counter()
             neutral_ok = await self._wait_neutral(cancel_event=cancel_event)
+            self._phase_timings_ms["fallback_neutral_verification"] = (
+                time.perf_counter() - neutral_started
+            ) * 1000.0
             evidence["neutral_ok"] = neutral_ok
             if not neutral_ok:
                 # Still attempt cleanup, but never claim verified.
@@ -471,7 +488,7 @@ class SigenergyController:
             return self._fallback_incomplete(
                 command_id,
                 reason,
-                f"fallback_restore_failed:{restore_failure}"[:60],
+                f"fallback_restore_failed:{restore_failure}",
                 t0,
                 evidence,
                 lockout=True,
@@ -485,7 +502,11 @@ class SigenergyController:
                 command_id, reason, "fallback_remote_off_failed", t0, evidence, lockout=True
             )
 
+        local_started = time.perf_counter()
         local_ok = await self._wait_local_after_fallback(cancel_event=cancel_event)
+        self._phase_timings_ms["fallback_local_verification"] = (
+            time.perf_counter() - local_started
+        ) * 1000.0
         evidence["local_behavior_ok"] = local_ok
         if not local_ok or not restores_verified:
             return self._fallback_incomplete(
@@ -522,6 +543,7 @@ class SigenergyController:
             ),
             service_calls=list(self._service_calls),
             ack_results=list(self._ack_results),
+            phase_timings_ms=dict(self._phase_timings_ms),
         )
 
     async def _write_configured_limits(
@@ -1062,6 +1084,7 @@ class SigenergyController:
             service_calls=list(self._service_calls),
             ack_results=list(self._ack_results),
             lockout=lockout,
+            phase_timings_ms=dict(self._phase_timings_ms),
         )
 
     async def _failure_fallback(
@@ -1072,7 +1095,9 @@ class SigenergyController:
         cancel_event: asyncio.Event | None,
     ) -> SigenergyControlResult:
         self._consecutive_failures += 1
+        command_timings = dict(self._phase_timings_ms)
         result = await self.fallback(reason, command_id=command_id, cancel_event=cancel_event)
+        result.phase_timings_ms = {**command_timings, **result.phase_timings_ms}
         result.trigger_failure_reason = reason
         if self._consecutive_failures > self._settings.battery_control_retry_limit:
             result.lockout = True
@@ -1113,4 +1138,5 @@ class SigenergyController:
             service_calls=list(self._service_calls),
             ack_results=list(self._ack_results),
             lockout=lockout,
+            phase_timings_ms=dict(self._phase_timings_ms),
         )

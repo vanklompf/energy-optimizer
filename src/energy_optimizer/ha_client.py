@@ -170,10 +170,30 @@ class HaClient:
         raise HaError(f"HA get_state({entity_id}) failed") from last_exc
 
     async def get_states(self, entity_ids: list[str]) -> dict[str, HaState | None]:
-        result: dict[str, HaState | None] = {}
-        for eid in entity_ids:
-            result[eid] = await self.get_state(eid)
-        return result
+        client = self._require_client()
+        requested = set(entity_ids)
+        url = f"{self._base_url}/api/states"
+        last_exc: Exception | None = None
+        for attempt in range(1, self._max_retries + 1):
+            try:
+                resp = await client.get(url, headers=self._headers())
+                resp.raise_for_status()
+                states = {
+                    state.entity_id: state
+                    for payload in resp.json()
+                    if isinstance(payload, dict)
+                    and (state := _parse_state(payload)).entity_id in requested
+                }
+                return {entity_id: states.get(entity_id) for entity_id in entity_ids}
+            except (httpx.HTTPError, TypeError, ValueError) as exc:
+                last_exc = exc
+                logger.warning(
+                    "HA get_states failed (attempt %d/%d): %s",
+                    attempt,
+                    self._max_retries,
+                    redact_secrets(str(exc)),
+                )
+        raise HaError("HA get_states failed") from last_exc
 
     async def get_history(
         self, entity_id: str, start: dt.datetime, end: dt.datetime | None = None

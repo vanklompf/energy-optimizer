@@ -162,6 +162,44 @@ async def test_ev_control_waits_for_in_progress_optimisation_pipeline() -> None:
     assert calls == ["ev", "optimise", "control", "battery", "ev", "control"]
 
 
+async def test_battery_control_waits_for_in_progress_optimisation_pipeline() -> None:
+    calls: list[str] = []
+    optimise_started = asyncio.Event()
+    release_optimise = asyncio.Event()
+
+    class FakeService:
+        settings = Settings(db=":memory:", mqtt_enabled=False)
+
+        async def collect_ev_telemetry(self):
+            calls.append("ev")
+
+        async def run_optimise(self):
+            calls.append("optimise")
+            optimise_started.set()
+            await release_optimise.wait()
+
+        async def control_ev_charging(self):
+            calls.append("ev_control")
+
+        async def control_battery(self, now=None, force_fallback: bool = False):
+            calls.append("battery")
+
+        async def fallback_battery(self, reason: str, command_id=None):
+            calls.append(f"battery_fallback:{reason}")
+
+    scheduler = build_scheduler(FakeService())  # type: ignore[arg-type]
+    optimise_task = asyncio.create_task(scheduler.get_job("optimise").func())
+    await optimise_started.wait()
+    battery_task = asyncio.create_task(scheduler.get_job("battery_control").func())
+    await asyncio.sleep(0)
+
+    assert calls == ["ev", "optimise"]
+
+    release_optimise.set()
+    await asyncio.gather(optimise_task, battery_task)
+    assert calls == ["ev", "optimise", "ev_control", "battery", "battery"]
+
+
 async def test_ev_control_still_attempts_fail_safe_control_when_collection_fails() -> None:
     calls: list[str] = []
 

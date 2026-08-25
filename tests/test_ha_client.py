@@ -382,26 +382,26 @@ def test_redact_secrets_masks_bearer_token() -> None:
 async def test_control_snapshot_validates_bounds_and_options() -> None:
     select_id = "select.mode"
     number_id = "number.limit"
-    respx.get(f"http://ha.local:8123/api/states/{select_id}").mock(
+    bulk = respx.get("http://ha.local:8123/api/states").mock(
         return_value=httpx.Response(
             200,
-            json={
-                "entity_id": select_id,
-                "state": "Standby",
-                "attributes": {"options": ["Standby", "Command Charging (Grid First)"]},
-                "last_updated": "2026-08-08T10:00:00Z",
-            },
-        )
-    )
-    respx.get(f"http://ha.local:8123/api/states/{number_id}").mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "entity_id": number_id,
-                "state": "0.0",
-                "attributes": {"min": 0, "max": 100, "step": 0.001},
-                "last_updated": "2026-08-08T10:00:00Z",
-            },
+            json=[
+                {
+                    "entity_id": select_id,
+                    "state": "Standby",
+                    "attributes": {
+                        "options": ["Standby", "Command Charging (Grid First)"]
+                    },
+                    "last_updated": "2026-08-08T10:00:00Z",
+                },
+                {
+                    "entity_id": number_id,
+                    "state": "0.0",
+                    "attributes": {"min": 0, "max": 100, "step": 0.001},
+                    "last_updated": "2026-08-08T10:00:00Z",
+                },
+                {"entity_id": "sensor.unrelated", "state": "1", "attributes": {}},
+            ],
         )
     )
     async with HaClient("http://ha.local:8123", "secret") as client:
@@ -413,3 +413,4 @@ async def test_control_snapshot_validates_bounds_and_options() -> None:
         )
     assert snap.validation_errors == []
     assert snap.states[number_id].as_float() == 0.0
+    assert bulk.call_count == 1
