@@ -163,6 +163,7 @@ def optimiser_params(settings: Settings, overrides: dict[str, float]) -> Optimis
         minimum_export_spread_pln_kwh=overrides.get(
             "minimum_export_spread_pln_kwh", settings.minimum_export_spread_pln_kwh
         ),
+        minimum_action_power_kw=settings.battery_control_deadband_kw,
     )
 
 

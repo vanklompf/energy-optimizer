@@ -59,6 +59,7 @@ class OptimiserParams:
     activation_margin_pln_kwh: float = 0.0
     grid_charge_margin_pln_kwh: float = 0.0
     minimum_export_spread_pln_kwh: float = 0.0
+    minimum_action_power_kw: float = 0.12
     terminal_soc_salvage_pln_kwh: float = 0.0
     terminal_soc_salvage_auto: bool = False
     preserve_terminal_soc: bool = False
@@ -158,8 +159,8 @@ def optimise(
     batt_to_ev_minimum, batt_to_ev_opportunistic = [], []
     grid_import, grid_export = [], []
     soc = []  # soc[i] = SoC at END of interval i
-    reserve_shortfall, is_below_reserve = [], []
     is_charging, is_importing = [], []
+    is_grid_charge, is_export = [], []
     is_ev_minimum, is_ev_opportunistic = [], []
 
     for i, itv in enumerate(intervals):
@@ -171,8 +172,12 @@ def optimise(
         grid_to_load.append(var("grid_to_load", i))
         grid_to_ev.append(var("grid_to_ev", i))
         has_real_future_price = any(intervals[j].price_is_real for j in range(i + 1, n))
+        ev_energy = params.ev_charge_power_kw * itv.dt_hours
         allow_grid_charge_i = (
-            params.allow_grid_charging and itv.price_is_real and has_real_future_price
+            params.allow_grid_charging
+            and itv.price_is_real
+            and has_real_future_price
+            and itv.pv_energy_kwh <= itv.load_energy_kwh + ev_energy + 1e-9
         )
         allow_export_i = params.allow_battery_export and itv.price_is_real
         grid_to_batt.append(var("grid_to_batt", i) if allow_grid_charge_i else _zero(i, "g2b"))
@@ -184,19 +189,23 @@ def optimise(
         grid_export.append(var("grid_export", i))
         soc.append(
             pulp.LpVariable(
-                f"soc_{i}", lowBound=params.battery_hard_min_kwh, upBound=params.soc_max_kwh
+                f"soc_{i}",
+                lowBound=params.battery_hard_min_kwh,
+                upBound=params.battery_capacity_kwh,
             )
         )
-        reserve_shortfall.append(
-            pulp.LpVariable(
-                f"reserve_shortfall_{i}",
-                lowBound=0,
-                upBound=max(0.0, params.soc_min_kwh - params.battery_hard_min_kwh),
-            )
-        )
-        is_below_reserve.append(pulp.LpVariable(f"is_below_reserve_{i}", cat="Binary"))
         is_charging.append(pulp.LpVariable(f"is_charging_{i}", cat="Binary"))
         is_importing.append(pulp.LpVariable(f"is_importing_{i}", cat="Binary"))
+        is_grid_charge.append(
+            pulp.LpVariable(f"is_grid_charge_{i}", cat="Binary")
+            if allow_grid_charge_i
+            else _zero(i, "grid_charge_mode")
+        )
+        is_export.append(
+            pulp.LpVariable(f"is_export_{i}", cat="Binary")
+            if allow_export_i
+            else _zero(i, "export_mode")
+        )
         is_ev_minimum.append(
             pulp.LpVariable(f"is_ev_charging_{i}", cat="Binary")
             if (
@@ -246,6 +255,135 @@ def optimise(
 
     for i, itv in enumerate(intervals):
         dt_h = itv.dt_hours
+        ev_on = is_ev_minimum[i] + is_ev_opportunistic[i]
+        ev_energy = params.ev_charge_power_kw * dt_h
+        pv_direct_without_ev = min(itv.pv_energy_kwh, itv.load_energy_kwh)
+        pv_direct_with_ev = min(itv.pv_energy_kwh, itv.load_energy_kwh + ev_energy)
+        pv_direct = pv_direct_without_ev + (
+            pv_direct_with_ev - pv_direct_without_ev
+        ) * ev_on
+        surplus_without_ev = max(0.0, itv.pv_energy_kwh - itv.load_energy_kwh)
+        surplus_with_ev = max(0.0, itv.pv_energy_kwh - itv.load_energy_kwh - ev_energy)
+        pv_surplus = surplus_without_ev + (surplus_with_ev - surplus_without_ev) * ev_on
+        deficit_without_ev = max(0.0, itv.load_energy_kwh - itv.pv_energy_kwh)
+        deficit_with_ev = max(0.0, itv.load_energy_kwh + ev_energy - itv.pv_energy_kwh)
+        load_deficit = deficit_without_ev + (deficit_with_ev - deficit_without_ev) * ev_on
+        local_mode = 1 - is_grid_charge[i] - is_export[i]
+        big_m = max(
+            params.battery_capacity_kwh,
+            params.max_charge_kw * dt_h,
+            params.max_discharge_kw * dt_h,
+            itv.pv_energy_kwh + itv.load_energy_kwh + ev_energy,
+            1.0,
+        )
+
+        prob += is_grid_charge[i] + is_export[i] <= 1, f"exception_mode_{i}"
+        prob += grid_to_batt[i] <= big_m * is_grid_charge[i], f"grid_charge_mode_{i}"
+        prob += batt_to_grid[i] <= big_m * is_export[i], f"battery_export_mode_{i}"
+        prob += (
+            grid_to_batt[i] >= params.minimum_action_power_kw * dt_h * is_grid_charge[i],
+            f"grid_charge_active_{i}",
+        )
+        prob += (
+            batt_to_grid[i] >= params.minimum_action_power_kw * dt_h * is_export[i],
+            f"battery_export_active_{i}",
+        )
+        prob += (
+            soc[i] <= params.soc_max_kwh + big_m * (1 - is_grid_charge[i]),
+            f"grid_charge_ceiling_{i}",
+        )
+        if itv.pv_energy_kwh > itv.load_energy_kwh + ev_energy + 1e-9:
+            prob += is_grid_charge[i] == 0, f"grid_charge_no_pv_surplus_{i}"
+        elif itv.pv_energy_kwh > itv.load_energy_kwh + 1e-9:
+            prob += is_grid_charge[i] <= ev_on, f"grid_charge_requires_ev_load_{i}"
+
+        # Native MSC gives forecast PV first claim on aggregate house + EV load.
+        prob += pv_to_load[i] + pv_to_ev[i] == pv_direct, f"pv_direct_priority_{i}"
+
+        prev = soc_start_kwh if i == 0 else soc[i - 1]
+        charge_limits = (
+            pv_surplus * params.eta_charge,
+            params.max_charge_kw * dt_h,
+            params.battery_capacity_kwh - prev,
+        )
+        charge_limiters = [
+            pulp.LpVariable(f"msc_charge_limiter_{i}_{j}", cat="Binary")
+            for j in range(3)
+        ]
+        prob += pulp.lpSum(charge_limiters) == local_mode, f"msc_charge_limiter_one_{i}"
+        prob += pv_to_batt[i] <= big_m * local_mode, f"msc_charge_local_{i}"
+        for j, limit in enumerate(charge_limits):
+            prob += pv_to_batt[i] <= limit + big_m * (1 - local_mode), f"msc_charge_ub_{i}_{j}"
+            prob += (
+                pv_to_batt[i] >= limit - big_m * (1 - charge_limiters[j]),
+                f"msc_charge_lb_{i}_{j}",
+            )
+
+        local_discharge = (
+            batt_to_load[i] + batt_to_ev_minimum[i] + batt_to_ev_opportunistic[i]
+        )
+        reserve_floor = min(soc_start_kwh, params.soc_min_kwh)
+        if i == 0:
+            reserve_available = max(0.0, soc_start_kwh - params.soc_min_kwh)
+        else:
+            reserve_available = var("reserve_available", i)
+            is_above_reserve = pulp.LpVariable(f"is_above_reserve_{i}", cat="Binary")
+            reserve_gap = prev - params.soc_min_kwh
+            prob += reserve_available >= reserve_gap, f"reserve_available_lb_{i}"
+            prob += (
+                reserve_available <= reserve_gap + big_m * (1 - is_above_reserve),
+                f"reserve_available_exact_{i}",
+            )
+            prob += (
+                reserve_available <= big_m * is_above_reserve,
+                f"reserve_available_zero_{i}",
+            )
+            prob += reserve_gap <= big_m * is_above_reserve, f"reserve_side_ub_{i}"
+            prob += reserve_gap >= -big_m * (1 - is_above_reserve), f"reserve_side_lb_{i}"
+        discharge_limits = (
+            load_deficit / params.eta_discharge,
+            params.max_discharge_kw * dt_h,
+            reserve_available,
+        )
+        discharge_limiters = [
+            pulp.LpVariable(f"msc_discharge_limiter_{i}_{j}", cat="Binary")
+            for j in range(3)
+        ]
+        prob += (
+            pulp.lpSum(discharge_limiters) == local_mode,
+            f"msc_discharge_limiter_one_{i}",
+        )
+        # A deliberate export command must also carry the residual site load; the
+        # inverter limit is total battery discharge, not net meter export.
+        prob += (
+            local_discharge <= big_m * (local_mode + is_export[i]),
+            f"load_discharge_active_{i}",
+        )
+        prob += (
+            local_discharge >= load_deficit / params.eta_discharge - big_m * (1 - is_export[i]),
+            f"export_serves_load_lb_{i}",
+        )
+        prob += (
+            local_discharge <= load_deficit / params.eta_discharge + big_m * (1 - is_export[i]),
+            f"export_serves_load_ub_{i}",
+        )
+        for j, limit in enumerate(discharge_limits):
+            prob += (
+                local_discharge <= limit + big_m * (1 - local_mode),
+                f"msc_discharge_ub_{i}_{j}",
+            )
+            prob += (
+                local_discharge >= limit - big_m * (1 - discharge_limiters[j]),
+                f"msc_discharge_lb_{i}_{j}",
+            )
+        prob += (
+            batt_to_load[i]
+            + batt_to_grid[i]
+            + batt_to_ev_minimum[i]
+            + batt_to_ev_opportunistic[i]
+            <= reserve_available,
+            f"all_discharge_above_reserve_{i}",
+        )
         # PV allocation (charge measured on SoC side => divide by eta_c to get PV consumed).
         prob += (
             (
@@ -309,7 +447,6 @@ def optimise(
             f"grid_export_{i}",
         )
         # Battery dynamics.
-        prev = soc_start_kwh if i == 0 else soc[i - 1]
         prob += (
             (
                 soc[i]
@@ -323,25 +460,9 @@ def optimise(
             ),
             f"soc_dyn_{i}",
         )
-        reserve_gap = params.soc_min_kwh - soc[i]
-        reserve_big_m = params.soc_max_kwh - params.battery_hard_min_kwh
-        prob += reserve_shortfall[i] >= reserve_gap, f"reserve_shortfall_lb_{i}"
-        prob += (
-            reserve_shortfall[i] <= reserve_gap + reserve_big_m * (1 - is_below_reserve[i]),
-            f"reserve_shortfall_exact_{i}",
-        )
-        prob += (
-            reserve_shortfall[i] <= reserve_big_m * is_below_reserve[i],
-            f"reserve_shortfall_zero_above_{i}",
-        )
-        prob += reserve_gap <= reserve_big_m * is_below_reserve[i], f"below_reserve_mode_{i}"
-        reserve_shortfall_prev = (
-            max(0.0, params.soc_min_kwh - soc_start_kwh) if i == 0 else reserve_shortfall[i - 1]
-        )
-        prob += (
-            reserve_shortfall[i] <= reserve_shortfall_prev + batt_to_ev_minimum[i],
-            f"reserve_shortfall_growth_{i}",
-        )
+        # Neither guaranteed nor opportunistic EV demand may consume stationary
+        # battery energy below the operating reserve.
+        prob += soc[i] >= reserve_floor, f"reserve_floor_{i}"
         # Charge / discharge power limits (SoC side) gated by is_charging.
         prob += (
             (pv_to_batt[i] + grid_to_batt[i] <= params.max_charge_kw * dt_h * is_charging[i]),

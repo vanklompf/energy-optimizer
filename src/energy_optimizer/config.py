@@ -60,9 +60,6 @@ SIGENERGY_DISCHARGE_MODES: frozenset[str] = frozenset(
     }
 )
 
-BATTERY_CONTROL_DIRECTIONS: frozenset[str] = frozenset({"FALLBACK", "IDLE", "CHARGE", "DISCHARGE"})
-
-
 class PvPlane(BaseModel):
     """A single PV array plane used by the PV forecaster."""
 
@@ -124,7 +121,7 @@ class Settings(BaseSettings):
     # household discharge or economic export below the reserve.
     battery_hard_soc_min_pct: float = Field(default=0.0, ge=0.0, le=100.0)
     battery_soc_min_pct: float = 15.0
-    battery_soc_max_pct: float = 98.0
+    battery_soc_max_pct: float = 100.0
     battery_round_trip_efficiency: float = 0.90
     degradation_cost_pln_per_kwh: float = 0.05
 
@@ -210,12 +207,8 @@ class Settings(BaseSettings):
     # Live actuation requires mode=control AND battery_control_enabled.
     # EO_ALLOW_GRID_CHARGING / EO_ALLOW_BATTERY_EXPORT remain planner-only.
     battery_control_enabled: bool = False
-    battery_export_enabled: bool = False
     battery_control_grid_charge_enabled: bool = False
-    battery_control_authorize_discharge: bool = False
-    battery_control_supported_directions: list[str] = Field(
-        default_factory=lambda: ["FALLBACK", "IDLE", "CHARGE"]
-    )
+    battery_export_enabled: bool = False
 
     battery_control_remote_ems_switch_entity: str = (
         "switch.sigen_plant_remote_ems_controlled_by_home_assistant"
@@ -236,9 +229,7 @@ class Settings(BaseSettings):
     battery_control_mode_charge_grid_first: str = SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST
     # Active command mode used when charging under Remote EMS.
     battery_control_command_mode: str = SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST
-    # Discharging to house load lets PV serve the load first; deliberate export asks the
-    # ESS to back the exported energy.
-    battery_control_discharge_command_mode: str = SIGENERGY_MODE_COMMAND_DISCHARGING_PV_FIRST
+    # Deliberate export asks the ESS to back the exported energy.
     battery_control_export_command_mode: str = SIGENERGY_MODE_COMMAND_DISCHARGING_ESS_FIRST
     # ESS First curtails PV to zero whenever PV is producing, at any discharge limit
     # (measured 2026-08-19 at both 0.5 kW and 4.0 kW). Exporting under it in daylight
@@ -252,7 +243,7 @@ class Settings(BaseSettings):
     battery_control_local_charge_limit_kw: float = 8.8
     battery_control_local_discharge_limit_kw: float = 9.6
     battery_control_local_charge_cutoff_pct: float = 100.0
-    battery_control_local_discharge_cutoff_pct: float = 0.0
+    battery_control_local_discharge_cutoff_pct: float = 15.0
 
     battery_control_max_grid_import_kw: float = Field(default=11.0, ge=0)
     # Capped by the inverter AC limit by default (site export rating alone is not enough).
@@ -260,7 +251,7 @@ class Settings(BaseSettings):
     battery_control_max_charge_kw: float = Field(default=8.8, ge=0)
     battery_control_max_discharge_kw: float = Field(default=9.6, ge=0)
     battery_control_min_soc_pct: float = Field(default=15.0, ge=0, le=100)
-    battery_control_max_soc_pct: float = Field(default=98.0, ge=0, le=100)
+    battery_control_max_soc_pct: float = Field(default=100.0, ge=0, le=100)
     battery_control_charge_cutoff_margin_pct: float = Field(default=0.5, ge=0, le=100)
     battery_control_discharge_cutoff_margin_pct: float = Field(default=0.5, ge=0, le=100)
 
@@ -285,7 +276,6 @@ class Settings(BaseSettings):
     battery_control_lease_renew_interval_seconds: float = Field(default=30.0, gt=0)
     battery_control_standby_neutral_band_kw: float = Field(default=0.12, ge=0)
     battery_control_deadband_kw: float = Field(default=0.12, ge=0)
-    battery_control_max_power_step_kw: float = Field(default=0.5, ge=0)
     battery_control_retry_limit: int = Field(default=2, ge=0)
     battery_control_lockout_duration_seconds: float = Field(default=3600.0, ge=0)
     battery_control_activation_margin_pln_kwh: float = Field(default=0.05, ge=0)
@@ -351,7 +341,6 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def _validate_battery_control_settings(self) -> Self:
         self._validate_battery_control_mode_strings()
-        self._validate_battery_control_directions()
         self._validate_battery_control_limits_and_timings()
         if self.mode == "control" or self.battery_control_enabled:
             self._validate_battery_control_entities()
@@ -362,7 +351,6 @@ class Settings(BaseSettings):
     def _validate_battery_control_mode_strings(self) -> None:
         command_fields = {
             "battery_control_command_mode": self.battery_control_command_mode,
-            "battery_control_discharge_command_mode": self.battery_control_discharge_command_mode,
             "battery_control_export_command_mode": self.battery_control_export_command_mode,
             "battery_control_export_pv_command_mode": (
                 self.battery_control_export_pv_command_mode
@@ -385,26 +373,12 @@ class Settings(BaseSettings):
             if value == self.battery_control_fallback_mode:
                 raise ValueError(f"{name} must be distinct from battery_control_fallback_mode")
         for name in (
-            "battery_control_discharge_command_mode",
             "battery_control_export_command_mode",
             "battery_control_export_pv_command_mode",
         ):
             value = mode_fields[name]
             if value not in SIGENERGY_DISCHARGE_MODES:
                 raise ValueError(f"{name} must be a Sigenergy discharging mode: {value!r}")
-
-    def _validate_battery_control_directions(self) -> None:
-        directions = [d.strip().upper() for d in self.battery_control_supported_directions]
-        if not directions:
-            raise ValueError("battery_control_supported_directions must not be empty")
-        unknown = [d for d in directions if d not in BATTERY_CONTROL_DIRECTIONS]
-        if unknown:
-            raise ValueError(f"unsupported control supported.direction value(s): {unknown}")
-        object.__setattr__(self, "battery_control_supported_directions", directions)
-        if self.battery_control_authorize_discharge and "DISCHARGE" not in directions:
-            raise ValueError(
-                "authorize_discharge requires DISCHARGE in battery_control_supported_directions"
-            )
 
     def _validate_battery_control_entities(self) -> None:
         required = {
@@ -456,8 +430,6 @@ class Settings(BaseSettings):
             raise ValueError("battery_control_standby_neutral_band_kw must be positive")
         if self.battery_control_deadband_kw <= 0:
             raise ValueError("battery_control_deadband_kw must be positive")
-        if self.battery_control_max_power_step_kw <= 0:
-            raise ValueError("battery_control_max_power_step_kw must be positive")
         if self.battery_control_physical_verify_timeout_seconds < 15.0:
             raise ValueError(
                 "battery_control_physical_verify_timeout_seconds must be at least 15 "
@@ -472,17 +444,17 @@ class Settings(BaseSettings):
             raise ValueError("battery_control_max_charge_kw exceeds battery_max_charge_kw")
         if self.battery_control_max_discharge_kw > self.battery_max_discharge_kw + 1e-9:
             raise ValueError("battery_control_max_discharge_kw exceeds battery_max_discharge_kw")
-        if not (
-            self.battery_hard_soc_min_pct
-            <= self.battery_control_min_soc_pct
-            <= self.battery_control_max_soc_pct
-            <= self.battery_soc_max_pct
-        ):
-            raise ValueError(
-                "battery control SoC must be ordered: hard floor <= control minimum "
-                "<= control maximum <= battery maximum"
-            )
         if self.mode == "control" or self.battery_control_enabled:
+            if not (
+                self.battery_hard_soc_min_pct
+                <= self.battery_control_min_soc_pct
+                <= self.battery_control_max_soc_pct
+                <= self.battery_soc_max_pct
+            ):
+                raise ValueError(
+                    "battery control SoC must be ordered: hard floor <= control minimum "
+                    "<= control maximum <= battery maximum"
+                )
             if self.battery_control_min_soc_pct < self.battery_soc_min_pct - 1e-9:
                 raise ValueError(
                     "battery_control_min_soc_pct must be at least the operating reserve "
@@ -492,6 +464,15 @@ class Settings(BaseSettings):
     def _validate_battery_control_armed(self) -> None:
         if not self.battery_control_enabled:
             raise ValueError("mode=control requires battery_control_enabled as an independent gate")
+        if self.allow_grid_charging and not self.battery_control_grid_charge_enabled:
+            raise ValueError(
+                "allow_grid_charging in control mode requires "
+                "battery_control_grid_charge_enabled"
+            )
+        if self.allow_battery_export and not self.battery_export_enabled:
+            raise ValueError(
+                "allow_battery_export in control mode requires battery_export_enabled"
+            )
 
     @field_validator("pv_planes", mode="before")
     @classmethod
@@ -503,19 +484,6 @@ class Settings(BaseSettings):
 
             return json.loads(v)
         return v
-
-    @field_validator("battery_control_supported_directions", mode="before")
-    @classmethod
-    def _parse_supported_directions(cls, v: object) -> object:
-        if isinstance(v, str):
-            import json
-
-            text = v.strip()
-            if text.startswith("["):
-                return json.loads(text)
-            return [part.strip() for part in text.split(",") if part.strip()]
-        return v
-
 
 @lru_cache
 def get_settings() -> Settings:

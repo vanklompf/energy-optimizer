@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import datetime as dt
+import inspect
 import json
-from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel
 from sqlalchemy import select
 
 from ..config import Settings
@@ -19,6 +18,7 @@ from ..control_store import (
 )
 from ..shadow_observation import ShadowAction, TelemetrySample, observe_shadow_action
 from ..store import (
+    BatteryActionRow,
     ControlAction,
     ControllerLease,
     DailyReport,
@@ -69,12 +69,19 @@ async def _battery_control_status(request: Request, now: dt.datetime) -> dict:
         last_action = session.execute(
             select(ControlAction).order_by(ControlAction.created_at.desc()).limit(1)
         ).scalar_one_or_none()
-        last_verified = session.execute(
+        verified_candidates = session.execute(
             select(ControlAction)
-            .where(ControlAction.result == "ok")
+            .where(
+                ControlAction.result.in_(
+                    ("active", "completed", "cancelled", "failed", "aborted")
+                )
+            )
             .order_by(ControlAction.updated_at.desc())
-            .limit(1)
-        ).scalar_one_or_none()
+            .limit(20)
+        ).scalars()
+        last_verified = next(
+            (row for row in verified_candidates if _physical_verified(row)), None
+        )
 
     lease_expires = _aware(lease.expires_at) if lease is not None else None
     lease_held = bool(
@@ -88,7 +95,9 @@ async def _battery_control_status(request: Request, now: dt.datetime) -> dict:
         max(0.0, (now - _aware(heartbeat_at)).total_seconds()) if heartbeat_at else None
     )
     effective = "DISARMED"
-    if lockout_active:
+    if state.state == "RECOVERY_REQUIRED":
+        effective = "RECOVERY_REQUIRED"
+    elif lockout_active:
         effective = "LOCKOUT"
     elif settings.mode != "control" or not settings.battery_control_enabled:
         effective = "DRY_RUN"
@@ -115,21 +124,15 @@ async def _battery_control_status(request: Request, now: dt.datetime) -> dict:
 
     watchdog_healthy, watchdog_reason = await service._watchdog_health(now)
 
-    manual_command = None
-    manual_command_status = getattr(service, "manual_command_status", None)
-    if callable(manual_command_status):
-        manual_command = manual_command_status(now)
-    # Charge-only view kept for backward compatibility with existing clients.
-    manual_charge = (
-        manual_command if manual_command and manual_command.get("direction") == "CHARGE" else None
-    )
+    active_action = await _active_action_status(service, now)
+    if active_action is None:
+        intent = None
 
     return {
         "mode": settings.mode,
         "battery_control_enabled": settings.battery_control_enabled,
         "export_enabled": settings.battery_export_enabled,
         "grid_charge_enabled": settings.battery_control_grid_charge_enabled,
-        "discharge_enabled": settings.battery_control_authorize_discharge,
         "gates_ok": gates_ok,
         "effective_state": effective,
         "controller_state": state.state,
@@ -144,9 +147,8 @@ async def _battery_control_status(request: Request, now: dt.datetime) -> dict:
         "heartbeat_age_seconds": heartbeat_age,
         "heartbeat_expiry_seconds": settings.battery_control_heartbeat_expiry_seconds,
         "current_intent": intent,
-        "manual_command": manual_command,
-        "manual_charge": manual_charge,
-        "supervised_reentry": service.supervised_reentry_status(),
+        "steady_state": "LOCAL_MSC",
+        "active_action": active_action,
         "last_action": _control_action_dict(last_action),
         "last_verified_action": _control_action_dict(last_verified),
         "last_fallback_at": (
@@ -154,7 +156,7 @@ async def _battery_control_status(request: Request, now: dt.datetime) -> dict:
         ),
         "last_fallback_verified": bool(state.last_fallback_verified),
         "lockout": {
-            "active": lockout_active,
+            "active": lockout_active or state.state == "RECOVERY_REQUIRED",
             "until": (
                 _aware(state.lockout_until).isoformat() if state.lockout_until else None
             ),
@@ -162,6 +164,40 @@ async def _battery_control_status(request: Request, now: dt.datetime) -> dict:
         },
         "physical_verification": physical,
     }
+
+
+async def _active_action_status(service: object, now: dt.datetime) -> dict | None:
+    """Adapt to either controller lifecycle API used during the parallel refactor."""
+    for name in ("active_action_status", "current_action_status"):
+        getter = getattr(service, name, None)
+        if not callable(getter):
+            continue
+        try:
+            value = getter(now)
+        except TypeError:
+            value = getter()
+        if inspect.isawaitable(value):
+            value = await value
+        return _status_dict(value)
+    return _status_dict(getattr(service, "active_action", None))
+
+
+def _status_dict(value: object) -> dict | None:
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return value
+    dump = getattr(value, "model_dump", None)
+    if callable(dump):
+        return dump(mode="json")
+    data = getattr(value, "__dict__", None)
+    if isinstance(data, dict):
+        return {
+            key: item.isoformat() if isinstance(item, dt.datetime) else item
+            for key, item in data.items()
+            if not key.startswith("_")
+        }
+    return None
 
 
 def _control_action_dict(action: ControlAction | None) -> dict | None:
@@ -202,6 +238,37 @@ def _control_action_dict(action: ControlAction | None) -> dict | None:
         "result": action.result,
         "error_code": action.error_code,
         "latency_ms": action.latency_ms,
+    }
+
+
+def _physical_verified(action: ControlAction) -> bool:
+    if not action.physical_json:
+        return False
+    try:
+        physical = json.loads(action.physical_json)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(physical, dict) and physical.get("verified") is True
+
+
+def _battery_action_dict(action: BatteryActionRow) -> dict:
+    return {
+        "action_id": action.action_id,
+        "created_at": _aware(action.created_at).isoformat(),
+        "updated_at": _aware(action.updated_at).isoformat(),
+        "source_run_id": action.source_run_id,
+        "interval_start": _aware(action.interval_start).isoformat(),
+        "interval_end": _aware(action.interval_end).isoformat(),
+        "kind": action.kind,
+        "status": action.status,
+        "requested_power_kw": action.requested_power_kw,
+        "target_energy_kwh": action.target_energy_kwh,
+        "delivered_energy_kwh": action.delivered_energy_kwh,
+        "cutoff_soc_pct": action.cutoff_soc_pct,
+        "attempt_count": action.attempt_count,
+        "reason": action.reason,
+        "failure_reason": action.failure_reason,
+        "terminal_at": _iso(action.terminal_at),
     }
 
 
@@ -259,120 +326,18 @@ def get_control_actions(request: Request, limit: int = 20) -> dict:
             .scalars()
             .all()
         )
-    return {"actions": [_control_action_dict(row) for row in rows]}
-
-
-class ManualCommandBody(BaseModel):
-    direction: str
-    target_kw: float
-    duration_seconds: float | None = None
-
-
-class ManualChargeBody(BaseModel):
-    target_kw: float
-    duration_seconds: float | None = None
-
-
-class SupervisedReentryBody(BaseModel):
-    direction: Literal["CHARGE", "DISCHARGE", "EXPORT"]
-    target_kw: float
-    duration_seconds: float
-    attended: Literal[True]
-
-
-@router.post("/control/reentry")
-async def supervised_reentry(request: Request, body: SupervisedReentryBody) -> dict:
-    """Evaluate and arm one bounded A/B/A recovery without exposing the planner."""
-    try:
-        return await request.app.state.service.request_supervised_reentry(
-            direction=body.direction,
-            target_kw=body.target_kw,
-            duration_seconds=body.duration_seconds,
-            now=dt.datetime.now(tz=dt.UTC),
+        battery_actions = (
+            session.execute(
+                select(BatteryActionRow)
+                .order_by(BatteryActionRow.created_at.desc())
+                .limit(limit)
+            )
+            .scalars()
+            .all()
         )
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-
-@router.post("/control/manual-command")
-async def arm_manual_command(request: Request, body: ManualCommandBody) -> dict:
-    """Arm one battery command, overriding the direction the plan chose.
-
-    ``direction`` is ``CHARGE``, ``DISCHARGE`` (to house load), or ``EXPORT`` (to grid).
-    The request expires on its own and is dropped on restart. Every gate, blocker, ramp
-    limit, and physical verification still applies to the resulting command.
-    """
-    service = request.app.state.service
-    now = dt.datetime.now(tz=dt.UTC)
-    try:
-        await service.request_manual_command_serialized(
-            direction=body.direction,
-            target_kw=body.target_kw,
-            duration_seconds=body.duration_seconds,
-            now=now,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"armed": True, "manual_command": service.manual_command_status(now)}
-
-
-@router.delete("/control/manual-command")
-async def clear_manual_command(request: Request) -> dict:
-    """Drop an armed request; the next control cycle returns to the plan."""
-    service = request.app.state.service
-    try:
-        await service.clear_manual_command_serialized()
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return {"armed": False, "manual_command": None}
-
-
-@router.post("/control/manual-charge")
-async def arm_manual_charge(request: Request, body: ManualChargeBody) -> dict:
-    """Charge-only alias for ``/control/manual-command`` (ROADMAP checkpoint 1)."""
-    service = request.app.state.service
-    now = dt.datetime.now(tz=dt.UTC)
-    try:
-        await service.request_manual_command_serialized(
-            direction="CHARGE",
-            target_kw=body.target_kw,
-            duration_seconds=body.duration_seconds,
-            now=now,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"armed": True, "manual_charge": service.manual_command_status(now)}
-
-
-@router.delete("/control/manual-charge")
-async def clear_manual_charge(request: Request) -> dict:
-    """Drop an armed request; the next control cycle returns to the plan."""
-    service = request.app.state.service
-    try:
-        await service.clear_manual_command_serialized()
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return {"armed": False, "manual_charge": None}
-
-
-@router.post("/control/lockout/clear")
-async def clear_control_lockout(request: Request) -> dict:
-    """Manually clear an auto-recovering control backoff.
-
-    This only lifts ``lockout_until``. It does not fallback the inverter or
-    rewrite a live ``ACTIVE_CHARGE`` / ``ACTIVE_DISCHARGE`` state to DISARMED.
-    """
-    now = dt.datetime.now(tz=dt.UTC)
-    try:
-        state, lockout_active = await request.app.state.service.clear_control_lockout_serialized(
-            now=now
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {
-        "cleared": True,
-        "state": state,
-        "lockout_active": lockout_active,
+        "actions": [_control_action_dict(row) for row in rows],
+        "battery_actions": [_battery_action_dict(row) for row in battery_actions],
     }
 
 
@@ -486,6 +451,7 @@ def get_prices(request: Request, past_hours: int = 12, future_hours: int = 24) -
 @router.get("/plan")
 def get_plan(request: Request) -> dict:
     store = _store(request)
+    settings = _settings(request)
     with store.session() as session:
         last_run = session.execute(
             select(Run).order_by(Run.ts.desc()).limit(1)
@@ -509,7 +475,13 @@ def get_plan(request: Request) -> dict:
         ev_by_start = {_aware(step.interval_start): step for step in ev_steps}
         run_dict = _run_dict(last_run)
         step_dicts = [
-            _plan_step_dict(step, ev_by_start.get(_aware(step.interval_start))) for step in steps
+            _plan_step_dict(
+                step,
+                ev_by_start.get(_aware(step.interval_start)),
+                eta_charge=settings.eta_charge,
+                eta_discharge=settings.eta_discharge,
+            )
+            for step in steps
         ]
     return {"run": run_dict, "steps": step_dicts}
 

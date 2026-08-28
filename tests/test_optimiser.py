@@ -79,6 +79,38 @@ def test_no_simultaneous_charge_and_discharge() -> None:
         assert not (charge > 1e-6 and discharge > 1e-6), "simultaneous charge/discharge"
 
 
+def test_local_msc_charges_pv_to_100_even_when_export_is_more_valuable() -> None:
+    interval = IntervalInput(
+        interval_start="2026-07-12T12:00:00+00:00",
+        dt_hours=1.0,
+        pv_energy_kwh=2.0,
+        load_energy_kwh=0.0,
+        buy_price=0.1,
+        sell_price=100.0,
+    )
+    result = optimise(
+        [interval], 9.8, make_params(soc_max_kwh=9.8, allow_battery_export=False)
+    )
+    assert result.status == "optimal"
+    assert result.steps[0].soc_kwh_end == pytest.approx(10.0)
+    assert result.steps[0].pv_to_battery_kwh == pytest.approx(0.2)
+
+
+def test_local_msc_discharges_to_reserve_even_when_import_is_free() -> None:
+    interval = IntervalInput(
+        interval_start="2026-07-12T00:00:00+00:00",
+        dt_hours=1.0,
+        pv_energy_kwh=0.0,
+        load_energy_kwh=5.0,
+        buy_price=0.0,
+        sell_price=0.0,
+    )
+    result = optimise([interval], 3.0, make_params(allow_battery_export=False))
+    assert result.status == "optimal"
+    assert result.steps[0].soc_kwh_end == pytest.approx(2.0)
+    assert result.steps[0].battery_to_load_kwh == pytest.approx(1.0)
+
+
 def test_battery_export_flag_disables_export() -> None:
     intervals = [
         IntervalInput(
@@ -224,7 +256,7 @@ def test_guaranteed_ev_minimum_may_use_grid() -> None:
     assert result.steps[0].grid_to_ev_kwh == 2.0
 
 
-def test_guaranteed_ev_may_use_energy_below_the_stationary_battery_reserve() -> None:
+def test_guaranteed_ev_cannot_use_energy_below_stationary_battery_reserve() -> None:
     interval = IntervalInput(
         interval_start="2026-08-03T06:00:00+00:00",
         dt_hours=1.0,
@@ -246,10 +278,7 @@ def test_guaranteed_ev_may_use_energy_below_the_stationary_battery_reserve() -> 
 
     result = optimise([interval], 1.5, params)
 
-    assert result.status == "optimal"
-    assert result.steps[0].battery_to_ev_kwh > 0.0
-    assert result.steps[0].soc_kwh_end < params.soc_min_kwh
-    assert result.steps[0].soc_kwh_end >= params.battery_hard_min_kwh
+    assert result.status == "infeasible"
 
 
 def test_starting_below_reserve_does_not_require_immediate_recovery() -> None:
@@ -277,7 +306,7 @@ def test_starting_below_reserve_does_not_require_immediate_recovery() -> None:
     assert result.steps[0].battery_to_grid_kwh == pytest.approx(0.0)
 
 
-def test_economic_export_cannot_spend_reserve_credited_to_the_ev() -> None:
+def test_guaranteed_ev_without_grid_cannot_spend_reserve_before_export() -> None:
     intervals = [
         IntervalInput(
             interval_start="2026-08-03T06:00:00+00:00",
@@ -309,13 +338,10 @@ def test_economic_export_cannot_spend_reserve_credited_to_the_ev() -> None:
 
     result = optimise(intervals, 2.0, params)
 
-    assert result.status == "optimal"
-    assert result.steps[0].battery_to_ev_kwh > 0.0
-    assert result.steps[0].soc_kwh_end < params.soc_min_kwh
-    assert result.steps[1].battery_to_grid_kwh == pytest.approx(0.0)
+    assert result.status == "infeasible"
 
 
-def test_recharging_after_guaranteed_ev_use_does_not_reopen_reserve_for_export() -> None:
+def test_guaranteed_ev_without_grid_is_not_backed_by_later_pv() -> None:
     intervals = [
         IntervalInput(
             interval_start="2026-08-03T06:00:00+00:00",
@@ -356,10 +382,7 @@ def test_recharging_after_guaranteed_ev_use_does_not_reopen_reserve_for_export()
 
     result = optimise(intervals, 2.0, params)
 
-    assert result.status == "optimal"
-    assert result.steps[0].soc_kwh_end == pytest.approx(1.0)
-    assert result.steps[1].soc_kwh_end == pytest.approx(1.0 + math.sqrt(0.9))
-    assert result.steps[2].battery_to_grid_kwh == pytest.approx(0.0)
+    assert result.status == "infeasible"
 
 
 def test_opportunistic_ev_cannot_consume_the_departure_reserve() -> None:
@@ -527,6 +550,36 @@ def test_padded_future_prices_cannot_authorize_current_grid_charge() -> None:
     assert result.steps[0].grid_to_battery_kwh == pytest.approx(0.0, abs=1e-6)
 
 
+def test_grid_charge_is_prohibited_when_pv_exceeds_house_and_scheduled_ev_load() -> None:
+    intervals = [
+        IntervalInput(
+            interval_start="2026-08-08T10:00:00+00:00",
+            dt_hours=1.0,
+            pv_energy_kwh=4.0,
+            load_energy_kwh=1.0,
+            buy_price=-10.0,
+            sell_price=0.0,
+            ev_available=True,
+        ),
+        IntervalInput(
+            interval_start="2026-08-08T11:00:00+00:00",
+            dt_hours=1.0,
+            pv_energy_kwh=0.0,
+            load_energy_kwh=5.0,
+            buy_price=10.0,
+            sell_price=0.0,
+        ),
+    ]
+    result = optimise(
+        intervals,
+        2.0,
+        make_params(ev_charge_power_kw=2.0, ev_target_slots=1, allow_grid_charging=True),
+    )
+    assert result.status == "optimal"
+    assert result.steps[0].ev_charge_kwh == 2.0
+    assert result.steps[0].grid_to_battery_kwh == 0.0
+
+
 def test_reason_codes_distinguish_self_consumption_and_ev() -> None:
     intervals = [
         IntervalInput(
@@ -563,6 +616,44 @@ def test_reason_codes_distinguish_self_consumption_and_ev() -> None:
     assert result.status == "optimal"
     assert "ev_guaranteed" in result.steps[0].reason_codes
     assert any("self_consumption" in s.reason_codes for s in result.steps)
+
+
+def test_exception_mode_cannot_use_sub_deadband_flow_to_suppress_msc() -> None:
+    intervals = [
+        IntervalInput(
+            interval_start="2026-08-08T10:00:00+00:00",
+            dt_hours=1.0,
+            pv_energy_kwh=0.0,
+            load_energy_kwh=1.0,
+            buy_price=0.10,
+            sell_price=0.0,
+        ),
+        IntervalInput(
+            interval_start="2026-08-08T11:00:00+00:00",
+            dt_hours=1.0,
+            pv_energy_kwh=0.0,
+            load_energy_kwh=5.0,
+            buy_price=1.0,
+            sell_price=0.0,
+        ),
+    ]
+
+    result = optimise(
+        intervals,
+        5.0,
+        make_params(
+            allow_grid_charging=True,
+            allow_battery_export=True,
+            minimum_action_power_kw=0.12,
+        ),
+    )
+
+    assert result.status == "optimal"
+    for step in result.steps:
+        if step.grid_to_battery_kwh > 0:
+            assert step.grid_to_battery_kwh >= 0.12 * step.dt_hours - 1e-6
+        if step.battery_to_grid_kwh > 0:
+            assert step.battery_to_grid_kwh >= 0.12 * step.dt_hours - 1e-6
 
 
 def test_terminal_salvage_uses_cheapest_real_import() -> None:

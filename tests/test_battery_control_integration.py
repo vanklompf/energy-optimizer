@@ -258,26 +258,12 @@ async def test_service_dry_run_and_lease_conflict_and_startup_fallback(monkeypat
     )
     armed.store.create_all()
 
-    class FakeHaClient:
-        def __init__(self, *args, **kwargs) -> None:
-            pass
+    async def recorded_restore(reason, lease_lost):
+        return {"result": "local", "reason": reason, "verified": True}
 
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args) -> None:
-            return None
-
-        async def get_state(self, entity_id):
-            return ha_state(entity_id, "on")
-
-    async def recorded_fallback(reason, command_id=None):
-        return {"result": "fallback", "reason": reason, "command_id": "x"}
-
-    monkeypatch.setattr("energy_optimizer.battery_loop.HaClient", FakeHaClient)
-    monkeypatch.setattr(armed, "fallback_battery", recorded_fallback)
+    monkeypatch.setattr(armed, "_restore_unowned_local", recorded_restore)
     result = await armed.reconcile_battery_on_startup()
-    assert result["reason"] == "startup_remote_ems_on"
+    assert result["reason"] == "startup_reconcile"
 
 
 @pytest.mark.asyncio
@@ -315,7 +301,7 @@ def test_heartbeat_expiry_triggers_watchdog_fallback_sequence() -> None:
     assert decision.should_fallback is True
     assert ("switch", "turn_on") not in [(d, a) for d, a, _ in watchdog.service_calls]
     values = [c[2]["value"] for c in watchdog.service_calls if c[0] == "number"]
-    assert values == [8.8, 9.6, 100.0, 0.0]
+    assert values == [8.8, 9.6, 100.0, 15.0]
 
 
 @pytest.mark.asyncio
@@ -327,7 +313,7 @@ async def test_duplicate_instance_lease_conflict_does_not_overwrite_owner_state(
     b = Service(settings, store)
     now = utcnow()
     first = await a.control_battery(now=now)
-    assert first["result"] == "shadow"
+    assert first["result"] == "local_steady"
     second = await b.control_battery(now=now)
     assert second["result"] == "lease_conflict"
     from energy_optimizer.store import ControllerStateRow

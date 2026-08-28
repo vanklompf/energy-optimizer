@@ -123,11 +123,12 @@ degradation cost + reserve-shortfall penalty. One-way efficiencies are
 `√round_trip`. Site import/export/inverter limits are required config (defaults
 match the Sigen Hybrid 6.0 TP2).
 
-The model already supports the full target behavior: grid-import charging for
-price arbitrage (`allow_grid_charging`), battery discharge to house, and battery
-export to grid (`allow_battery_export`). These planner flags decide what the plan
-may *recommend*; a separate set of control gates decides what may actually be
-*actuated* (see below).
+The model supports grid-import charging for price arbitrage
+(`allow_grid_charging`), battery discharge to house, and battery export to grid
+(`allow_battery_export`). Local Maximum Self Consumption owns ordinary load
+following. PvOpti actuates only bounded `GRID_CHARGE` and `EXPORT` exceptions.
+Planner flags decide what may be recommended; the physical feature gates are
+`battery_control_grid_charge_enabled` and `battery_export_enabled`.
 
 **EV**: guarantee `ev_minimum_target_soc_pct` by `ev_departure_hour`, then shift
 remaining charge into forecast solar / cheap grid slots. A charge-to-100 HA input
@@ -164,7 +165,7 @@ good state — not to act as a certified safety system.
 - **Ordered Remote-EMS transactions with restore-to-known-limits.** Commands are
   applied in the verified order from the control contract, and on
   fallback/shutdown the inverter is returned to explicit local limits
-  (8.8 kW / 9.6 kW, 100% / 0% cutoffs) and local self-consumption — never to
+  (8.8 kW / 9.6 kW, 100% / 15% cutoffs) and local self-consumption — never to
   whatever HA happened to report.
 - **Physical read-back verification.** The Sigen HA integration has a known
   read-back defect, so success requires observing the actual power/mode response,
@@ -183,6 +184,9 @@ good state — not to act as a certified safety system.
   PvOpti is running are not an override and may be replaced by the next command.
 - **FSM discipline.** No direct charge↔discharge flip; transitions pass through
   idle/fallback.
+- **Bounded exceptions.** Every `GRID_CHARGE` or `EXPORT` action has an explicit
+  lifecycle and returns to verified `LOCAL_MSC`; no indefinite Remote EMS
+  setpoint is the steady state.
 
 ### Dropped (economic-risk theater, removed or slated for removal)
 
@@ -191,8 +195,7 @@ good state — not to act as a certified safety system.
 - Multi-document, ceremony-based authorization to progress the roadmap.
 - Gates that require a real incident to occur before a stage may begin.
 - Persistent lockouts that require manual database edits to clear after a
-  recoverable fault (replaced by auto-recovering backoff with a manual-clear
-  action).
+  recoverable fault (replaced by auto-recovering backoff).
 
 The concrete code changes implementing this simplification are in
 [`ROADMAP.md`](./ROADMAP.md) Stage 0 (done).
@@ -204,13 +207,12 @@ FastAPI serves the SPA and a read-oriented REST API:
 ```
 GET  /api/status /api/prices /api/plan /api/runs /api/reports/daily
 GET  /api/control/actions /api/control/shadow-observations
-POST /api/control/lockout/clear
-POST /api/control/reentry
 GET  /healthz
 ```
 
 The SPA dashboard shows live flows, SoC, prices, the current plan, EV status,
-and battery control status.
+`LOCAL_MSC`, and the active bounded-action lifecycle. It has no manual or
+supervised-re-entry controls.
 
 OIDC is **optional**. With `OIDC_ENABLED` unset the app is open (dev). In
 production it sits behind the operator's reverse proxy and can additionally use

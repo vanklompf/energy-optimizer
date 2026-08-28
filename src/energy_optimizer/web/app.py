@@ -32,10 +32,16 @@ def create_app(settings: Settings | None = None, *, run_scheduler: bool = True) 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         service.start_mqtt()
+        reconciliation: dict[str, object] | None = None
         try:
-            await service.reconcile_battery_on_startup()
+            reconciliation = await service.reconcile_battery_on_startup()
         except Exception:  # pragma: no cover - defensive
             logger.exception("battery startup reconcile failed")
+        if settings.battery_actuation_live and (
+            reconciliation is None or reconciliation.get("result") == "lease_conflict"
+        ):
+            service.stop_mqtt()
+            raise RuntimeError("battery startup reconciliation did not acquire the lease")
         scheduler = None
         if run_scheduler:
             scheduler = build_scheduler(service)

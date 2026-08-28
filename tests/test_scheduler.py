@@ -229,10 +229,10 @@ async def test_ev_control_still_attempts_fail_safe_control_when_collection_fails
 
     calls.clear()
     await scheduler.get_job("optimise").func()
-    assert calls == ["ev", "control:True", "battery_fallback:optimise_failed"]
+    assert calls == ["ev", "control:True"]
 
 
-async def test_optimise_failure_triggers_battery_fallback_independently() -> None:
+async def test_optimise_failure_does_not_write_battery_while_local() -> None:
     calls: list[str] = []
 
     class FakeService:
@@ -256,15 +256,10 @@ async def test_optimise_failure_triggers_battery_fallback_independently() -> Non
 
     scheduler = build_scheduler(FakeService())  # type: ignore[arg-type]
     await scheduler.get_job("optimise").func()
-    assert calls == [
-        "ev",
-        "optimise",
-        "control:True",
-        "battery_fallback:optimise_failed",
-    ]
+    assert calls == ["ev", "optimise", "control:True"]
 
 
-async def test_collect_failure_triggers_battery_fallback() -> None:
+async def test_collect_failure_does_not_write_battery_while_local() -> None:
     calls: list[str] = []
 
     class FakeService:
@@ -279,4 +274,24 @@ async def test_collect_failure_triggers_battery_fallback() -> None:
 
     scheduler = build_scheduler(FakeService())  # type: ignore[arg-type]
     await scheduler.get_job("collect").func()
-    assert calls == ["telemetry", "battery_fallback:collect_telemetry_failed"]
+    assert calls == ["telemetry"]
+
+
+async def test_battery_job_exception_attempts_local_restore() -> None:
+    calls: list[str] = []
+
+    class FakeService:
+        settings = Settings(db=":memory:", mqtt_enabled=False)
+
+        async def control_battery(self):
+            calls.append("battery")
+            raise RuntimeError("lifecycle failure")
+
+        async def fallback_battery(self, reason: str, command_id=None):
+            calls.append(f"battery_fallback:{reason}")
+
+    scheduler = build_scheduler(FakeService())  # type: ignore[arg-type]
+
+    await scheduler.get_job("battery_control").func()
+
+    assert calls == ["battery", "battery_fallback:control_job_exception"]

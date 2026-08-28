@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import math
 
+import pytest
+
 from energy_optimizer.optimiser import PlanStepResult
 from energy_optimizer.simulator import (
     BatteryParams,
@@ -97,8 +99,25 @@ def test_self_consumption_respects_soc_max() -> None:
     b = battery()
     result = simulate_policy(_series(), get_policy("self_consumption"), 9.5, b)
     for s in result.steps:
-        assert s.soc_kwh_end <= b.soc_max_kwh + 1e-9
+        assert s.soc_kwh_end <= b.capacity_kwh + 1e-9
         assert s.soc_kwh_end >= b.soc_min_kwh - 1e-9
+
+
+def test_local_msc_charges_to_full_capacity_not_planner_ceiling() -> None:
+    b = battery()
+    series = [
+        SeriesInterval(
+            interval_start="2026-07-12T00:00:00+00:00",
+            dt_hours=1.0,
+            pv_energy_kwh=2.0,
+            load_energy_kwh=0.0,
+            buy_price=1.0,
+            sell_price=0.3,
+        )
+    ]
+    result = simulate_policy(series, get_policy("self_consumption"), 9.8, b)
+    assert result.steps[0].soc_kwh_end == b.capacity_kwh
+    assert result.steps[0].decision.pv_to_battery == pytest.approx(0.2)
 
 
 def test_value_actual_uses_measured_flows() -> None:
@@ -185,6 +204,8 @@ def test_control_aware_fallback_and_unsettled_incomplete() -> None:
     assert result.fallback_count >= 1
     assert all(s.interval_start != series[1].interval_start for s in result.steps)
     assert any(s.fallback for s in result.steps)
+    fallback = next(s for s in result.steps if s.fallback)
+    assert fallback.actuated_discharge_kwh > 0.0
 
 
 def test_control_aware_command_delay_reduces_throughput() -> None:

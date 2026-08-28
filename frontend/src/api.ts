@@ -111,36 +111,26 @@ export interface BatteryControlAction {
   physical_verification: Record<string, unknown> | null;
 }
 
-export interface ReentryBaseline {
-  ready: boolean;
-  reason_codes: string[];
-  observed_seconds: number;
-  sample_count: number;
-  soc_pct: number | null;
-  spans_kw: Record<string, number | null>;
-  headroom_kw: Record<string, number>;
-  suggested_direction: string | null;
-  suggested_power_kw: number;
-}
-
-export interface SupervisedReentryStatus {
-  kind: "supervised_reentry";
-  request_id: string;
-  phase: string;
-  final_result: string | null;
-  primary_failure_reason: string | null;
-  baseline: ReentryBaseline;
-  fallback?: Record<string, unknown>;
-  completion_policy?: string[];
-  expires_at?: string;
+export interface ActiveBatteryAction {
+  action_id: string;
+  kind: "GRID_CHARGE" | "EXPORT";
+  status: string;
+  source_run_id: string;
+  interval_start: string;
+  interval_end: string;
+  requested_power_kw: number;
+  target_energy_kwh: number;
+  delivered_energy_kwh: number;
+  cutoff_soc_pct: number;
+  failure_reason: string | null;
+  [field: string]: unknown;
 }
 
 export interface BatteryControlStatus {
   mode: string;
   battery_control_enabled: boolean;
   export_enabled: boolean;
-  grid_charge_enabled?: boolean;
-  discharge_enabled?: boolean;
+  grid_charge_enabled: boolean;
   gates_ok: boolean;
   effective_state: string;
   controller_state: string;
@@ -154,7 +144,8 @@ export interface BatteryControlStatus {
   heartbeat_age_seconds: number | null;
   heartbeat_expiry_seconds: number;
   current_intent: Record<string, unknown> | null;
-  supervised_reentry: SupervisedReentryStatus | null;
+  steady_state: "LOCAL_MSC";
+  active_action: ActiveBatteryAction | null;
   last_action: BatteryControlAction | null;
   last_verified_action: BatteryControlAction | null;
   last_fallback_at: string | null;
@@ -231,6 +222,11 @@ export interface PlanStep {
   marginal_value: number | null;
   ev_charge_kwh: number;
   ev_planned_on: boolean;
+  grid_import_kw: number;
+  grid_export_kw: number;
+  battery_charge_kw: number;
+  battery_discharge_kw: number;
+  ev_charge_kw: number;
 }
 
 export interface PlanResponse {
@@ -264,20 +260,6 @@ async function getJSON<T>(url: string): Promise<T> {
   return resp.json() as Promise<T>;
 }
 
-async function postJSON<T>(url: string, body: unknown): Promise<T> {
-  const resp = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (resp.status === 401) redirectToLogin();
-  if (!resp.ok) {
-    const error = (await resp.json().catch(() => ({}))) as { detail?: string };
-    throw new Error(error.detail ?? `${url} -> ${resp.status}`);
-  }
-  return resp.json() as Promise<T>;
-}
-
 export const api = {
   authMe: () => getJSON<AuthMeResponse>("/api/auth/me"),
   status: () => getJSON<StatusResponse>("/api/status"),
@@ -285,22 +267,4 @@ export const api = {
   prices: (pastHours = 12, futureHours = 24) =>
     getJSON<PricesResponse>(`/api/prices?past_hours=${pastHours}&future_hours=${futureHours}`),
   dailyReports: () => getJSON<{ reports: Record<string, unknown>[] }>("/api/reports/daily"),
-  clearLockout: () =>
-    postJSON<{ cleared: boolean; state: string; lockout_active: boolean }>(
-      "/api/control/lockout/clear",
-      {},
-    ),
-  supervisedReentry: (body: {
-    direction: "CHARGE" | "DISCHARGE" | "EXPORT";
-    target_kw: number;
-    duration_seconds: number;
-    attended: true;
-  }) =>
-    postJSON<{
-      armed: boolean;
-      request_id: string;
-      completion_policy: string[];
-      phase: string;
-      baseline: ReentryBaseline;
-    }>("/api/control/reentry", body),
 };

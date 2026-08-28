@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 
 from .accounting import CostBreakdown, StepFlows, value_flows
 from .optimiser import OptimiseResult, PlanStepResult
-from .policies import BASELINE_POLICIES, FlowDecision, IntervalState, Policy
+from .policies import BASELINE_POLICIES, FlowDecision, IntervalState, Policy, local_msc_decision
 
 
 @dataclass(slots=True)
@@ -134,7 +134,7 @@ def simulate_policy(
             sell_price=itv.sell_price,
             soc_kwh=soc,
             soc_min_kwh=battery.soc_min_kwh,
-            soc_max_kwh=battery.soc_max_kwh,
+            soc_max_kwh=battery.capacity_kwh,
             max_charge_kw=battery.max_charge_kw,
             max_discharge_kw=battery.max_discharge_kw,
             eta_charge=battery.eta_charge,
@@ -142,7 +142,7 @@ def simulate_policy(
         )
         d = policy.decide(state)
         soc_delta = d.pv_to_battery + d.grid_to_battery - d.battery_to_load - d.battery_to_grid
-        soc = _clamp(soc + soc_delta, battery.soc_min_kwh, battery.soc_max_kwh)
+        soc = _clamp(soc + soc_delta, battery.soc_min_kwh, battery.capacity_kwh)
         grid_import = d.grid_to_load + (
             d.grid_to_battery / battery.eta_charge if battery.eta_charge else 0.0
         )
@@ -192,8 +192,7 @@ def simulate_control_aware(
     """Replay a plan through actuation constraints; value only settled intervals.
 
     Ideal optimiser flows are clipped by deadband, delayed by ``command_delay_hours``,
-    and ramp/step-limited. Forced fallback intervals contribute zero commanded battery
-    power.
+    and ramp/step-limited. Forced fallback intervals restore local MSC behavior.
     """
     control = control or ControlSimParams()
     by_start = {p.interval_start: p for p in plan_steps}
@@ -241,28 +240,52 @@ def simulate_control_aware(
 
         pv = itv.pv_energy_kwh
         load = itv.load_energy_kwh
+        if fallback:
+            local = local_msc_decision(
+                IntervalState(
+                    dt_hours=itv.dt_hours,
+                    pv_energy_kwh=pv,
+                    load_energy_kwh=load,
+                    buy_price=itv.buy_price,
+                    sell_price=itv.sell_price,
+                    soc_kwh=soc,
+                    soc_min_kwh=battery.soc_min_kwh,
+                    soc_max_kwh=battery.capacity_kwh,
+                    max_charge_kw=battery.max_charge_kw,
+                    max_discharge_kw=battery.max_discharge_kw,
+                    eta_charge=battery.eta_charge,
+                    eta_discharge=battery.eta_discharge,
+                )
+            )
+            act_charge = local.pv_to_battery
+            act_discharge = local.battery_to_load
         pv_to_load = min(pv, load)
         remaining_load = load - pv_to_load
-        batt_to_load = min(act_discharge, remaining_load)
+        needed_discharge = (
+            remaining_load / battery.eta_discharge if battery.eta_discharge else 0.0
+        )
+        batt_to_load = min(act_discharge, needed_discharge)
         remaining_discharge = act_discharge - batt_to_load
-        grid_to_load = max(0.0, remaining_load - batt_to_load)
+        grid_to_load = max(0.0, remaining_load - batt_to_load * battery.eta_discharge)
         pv_left = pv - pv_to_load
-        pv_to_batt = min(pv_left, act_charge)
+        pv_to_batt = min(pv_left * battery.eta_charge, act_charge)
         grid_to_batt = max(0.0, act_charge - pv_to_batt)
         batt_to_grid = remaining_discharge
-        pv_to_grid = max(0.0, pv_left - pv_to_batt)
+        pv_for_battery = pv_to_batt / battery.eta_charge if battery.eta_charge else 0.0
+        pv_to_grid = max(0.0, pv_left - pv_for_battery)
 
         grid_import = grid_to_load + (
             grid_to_batt / battery.eta_charge if battery.eta_charge else 0.0
         )
         grid_export = pv_to_grid + batt_to_grid * battery.eta_discharge
         throughput = act_charge + act_discharge
-        command_throughput += throughput
+        if not fallback:
+            command_throughput += throughput
 
         soc = _clamp(
             soc + act_charge - act_discharge,
             battery.hard_min_kwh,
-            battery.soc_max_kwh,
+            battery.capacity_kwh,
         )
         reserve_violation = soc + 1e-9 < battery.soc_min_kwh
         hard_violation = soc + 1e-9 < battery.hard_min_kwh

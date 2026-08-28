@@ -12,7 +12,7 @@ from energy_optimizer.battery_control import (
     ControllerState,
 )
 from energy_optimizer.config import Settings
-from energy_optimizer.ha_client import AckResult, AckStatus, HaState
+from energy_optimizer.ha_client import ENTITY_EMS_MODE, AckResult, AckStatus, HaState
 from energy_optimizer.sigenergy_control import PhysicalSnapshot, SigenergyController
 
 
@@ -50,6 +50,10 @@ class FakeHa:
         if domain == "switch" and entity_id:
             desired = "on" if service == "turn_on" else "off"
             self.states[entity_id] = _state(entity_id, desired)
+            if service == "turn_off":
+                self.states[ENTITY_EMS_MODE] = _state(
+                    ENTITY_EMS_MODE, "Maximum Self Consumption"
+                )
         if domain == "select" and entity_id:
             self.states[entity_id] = _state(
                 entity_id,
@@ -82,6 +86,10 @@ class FakeHa:
         if self.switch_ack in {AckStatus.ACKNOWLEDGED, AckStatus.IDEMPOTENT_NOOP}:
             self.states[entity_id] = _state(entity_id, desired)
             observed = desired
+            if not on:
+                self.states[ENTITY_EMS_MODE] = _state(
+                    ENTITY_EMS_MODE, "Maximum Self Consumption"
+                )
         return AckResult(self.switch_ack, entity_id, desired, observed)
 
     async def set_number(self, entity_id: str, value: float, **kwargs) -> AckResult:
@@ -225,8 +233,7 @@ def _discharge_intent(*, power=1.0, export=False, cutoff=15.0):
 
 def _discharge_settings(**overrides: object) -> Settings:
     base: dict[str, object] = {
-        "battery_control_authorize_discharge": True,
-        "battery_control_supported_directions": ["FALLBACK", "IDLE", "CHARGE", "DISCHARGE"],
+        "battery_control_enabled": True,
     }
     base.update(overrides)
     return _settings(**base)
@@ -339,7 +346,7 @@ async def test_discharge_export_blocked() -> None:
 
 
 @pytest.mark.asyncio
-async def test_discharge_to_loads_commands_and_verifies() -> None:
+async def test_non_export_discharge_is_not_a_supported_remote_action() -> None:
     settings = _discharge_settings()
     ha = _armed_ha(settings)
     physical = FakePhysical(
@@ -348,6 +355,7 @@ async def test_discharge_to_loads_commands_and_verifies() -> None:
             _phys(-0.05, ems_mode="Standby"),
             _phys(
                 -1.0,
+                grid_out=0.5,
                 soc=50.0,
                 ems_mode="Command Discharging (PV First)",
                 discharge_limit_kw=1.0,
@@ -357,22 +365,8 @@ async def test_discharge_to_loads_commands_and_verifies() -> None:
     controller = _stepping_controller(ha, physical, settings)
     result = await controller.apply_intent(_discharge_intent(power=1.0))
 
-    assert result.control.failure_reason is None
-    assert result.control.physical_verified is True
-    assert "command_physical_verification" in result.phase_timings_ms
-    assert result.control.observed_state is ControllerState.ACTIVE_DISCHARGE
-    numbers = {
-        data["entity_id"]: data["value"]
-        for domain, service, data in result.service_calls
-        if domain == "number" and service == "set_value"
-    }
-    assert numbers[settings.battery_control_discharge_limit_entity] == 1.0
-    # The operating reserve is pushed to the inverter cut-off register as well.
-    assert numbers[settings.battery_control_discharge_cutoff_entity] == 15.0
-    options = [
-        data["option"] for domain, _, data in result.service_calls if domain == "select"
-    ]
-    assert options[-1] == "Command Discharging (PV First)"
+    assert result.control.failure_reason == "non_export_discharge_unsupported"
+    assert result.service_calls == []
 
 
 @pytest.mark.asyncio
@@ -446,7 +440,7 @@ async def test_export_blocked_when_export_gate_off_even_if_discharge_authorized(
 
 @pytest.mark.asyncio
 async def test_charge_to_discharge_reversal_passes_through_standby() -> None:
-    settings = _discharge_settings()
+    settings = _discharge_settings(battery_export_enabled=True)
     ha = _armed_ha(settings, remote="on")
     physical = FakePhysical(
         [
@@ -455,15 +449,16 @@ async def test_charge_to_discharge_reversal_passes_through_standby() -> None:
             _phys(-0.05, ems_mode="Standby"),
             _phys(
                 -1.0,
+                grid_out=0.5,
                 soc=50.0,
-                ems_mode="Command Discharging (PV First)",
+                ems_mode="Command Discharging (ESS First)",
                 discharge_limit_kw=1.0,
             ),
         ]
     )
     controller = _stepping_controller(ha, physical, settings)
     result = await controller.apply_intent(
-        _discharge_intent(power=1.0), previous_direction=ControlDirection.CHARGE
+        _discharge_intent(power=1.0, export=True), previous_direction=ControlDirection.CHARGE
     )
 
     assert result.control.physical_verified is True
@@ -471,7 +466,7 @@ async def test_charge_to_discharge_reversal_passes_through_standby() -> None:
         data["option"] for domain, _, data in result.service_calls if domain == "select"
     ]
     assert options[0] == "Standby"
-    assert options[-1] == "Command Discharging (PV First)"
+    assert options[-1] == "Command Discharging (ESS First)"
 
 
 @pytest.mark.asyncio
@@ -509,7 +504,7 @@ async def test_same_direction_ramp_skips_standby_neutral_while_already_charging(
 
 @pytest.mark.asyncio
 async def test_unverified_discharge_falls_back_to_local_control() -> None:
-    settings = _discharge_settings()
+    settings = _discharge_settings(battery_export_enabled=True)
     ha = _armed_ha(settings)
     # The inverter never enters the commanded discharge mode.
     physical = FakePhysical(
@@ -519,16 +514,17 @@ async def test_unverified_discharge_falls_back_to_local_control() -> None:
         ]
     )
     controller = _stepping_controller(ha, physical, settings, step=0.5)
-    result = await controller.apply_intent(_discharge_intent(power=1.0))
+    result = await controller.apply_intent(_discharge_intent(power=1.0, export=True))
 
     assert result.control.observed_state is not ControllerState.ACTIVE_DISCHARGE
-    assert result.control.failure_reason == "wrong_ems_mode"
+    assert result.trigger_failure_reason == "wrong_ems_mode"
+    assert result.control.physical_verified is True
     assert ("switch", "turn_off") in [(d, s) for d, s, _ in result.service_calls]
     assert ha.states[settings.battery_control_remote_ems_switch_entity].state == "off"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("direction", [ControlDirection.CHARGE, ControlDirection.DISCHARGE])
+@pytest.mark.parametrize("direction", [ControlDirection.CHARGE])
 async def test_zero_power_command_never_writes_a_limit(direction) -> None:
     settings = _discharge_settings()
     ha = _armed_ha(settings)
@@ -551,39 +547,8 @@ async def test_zero_power_command_never_writes_a_limit(direction) -> None:
     [
         (
             _phys(-1.0, soc=50.0, ems_mode="Standby", discharge_limit_kw=1.0),
-            False,
+            True,
             "wrong_ems_mode",
-        ),
-        (
-            _phys(
-                -0.2,
-                soc=50.0,
-                ems_mode="Command Discharging (PV First)",
-                discharge_limit_kw=1.0,
-            ),
-            False,
-            "battery_discharge_below_min",
-        ),
-        (
-            _phys(
-                -1.0,
-                soc=15.2,
-                ems_mode="Command Discharging (PV First)",
-                discharge_limit_kw=1.0,
-            ),
-            False,
-            "soc_floor_breached",
-        ),
-        (
-            _phys(
-                -1.0,
-                grid_out=0.5,
-                soc=50.0,
-                ems_mode="Command Discharging (PV First)",
-                discharge_limit_kw=1.0,
-            ),
-            False,
-            "unplanned_export",
         ),
         (
             _phys(
@@ -618,16 +583,6 @@ async def test_zero_power_command_never_writes_a_limit(direction) -> None:
             True,
             "export_with_import_contradiction",
         ),
-        (
-            _phys(
-                -1.0,
-                soc=50.0,
-                ems_mode="Command Discharging (PV First)",
-                discharge_limit_kw=4.0,
-            ),
-            False,
-            "discharge_limit_mismatch",
-        ),
     ],
 )
 def test_discharge_sample_rejection_reasons(
@@ -635,11 +590,7 @@ def test_discharge_sample_rejection_reasons(
 ) -> None:
     settings = _discharge_settings(battery_export_enabled=True)
     controller = _stepping_controller(_armed_ha(settings), FakePhysical([snapshot]), settings)
-    mode = (
-        settings.battery_control_export_command_mode
-        if export
-        else settings.battery_control_discharge_command_mode
-    )
+    mode = settings.battery_control_export_command_mode
     reason = controller._reject_discharge_sample(
         snapshot,
         _discharge_intent(power=1.0, export=export),

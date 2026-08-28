@@ -61,10 +61,10 @@ def _ev_control_dict(
             "After the guaranteed departure minimum, the Mercedes is prioritised over "
             "charging the stationary battery. Forecast-backed charging may start before "
             "live PV surplus arrives only when the same forecast still fills the house "
-            f"battery to {settings.ev_battery_full_soc_pct:.0f}% later. Guaranteed Mercedes "
-            "departure charging may consume the battery reserve down to the hard floor; "
-            "ordinary household use, opportunistic EV charging, and economic export preserve "
-            "the reserve. Normal opportunistic charging never uses grid energy."
+            f"battery to {settings.ev_battery_full_soc_pct:.0f}% later. Stationary-battery "
+            "energy is kept above its operating reserve for all EV charging. Ordinary "
+            "household use and economic export also preserve the reserve. Normal "
+            "opportunistic charging never uses grid energy."
         ),
         "ts": _iso(control.ts) if control else None,
         "desired_on": control.desired_on if control else False,
@@ -144,10 +144,19 @@ def _run_dict(r: Run | None) -> dict | None:
     }
 
 
-def _plan_step_dict(s: PlanStep, ev: EvPlanStep | None = None) -> dict:
+def _plan_step_dict(
+    s: PlanStep,
+    ev: EvPlanStep | None = None,
+    *,
+    eta_charge: float = 1.0,
+    eta_discharge: float = 1.0,
+) -> dict:
+    dt_hours = s.dt_hours
+    divisor = dt_hours if dt_hours > 0 else 1.0
+    ev_charge_kwh = ev.charge_kwh if ev else 0.0
     return {
         "interval_start": _iso(s.interval_start),
-        "dt_hours": s.dt_hours,
+        "dt_hours": dt_hours,
         "pv_to_load_kwh": s.pv_to_load_kwh,
         "pv_to_battery_kwh": s.pv_to_battery_kwh,
         "pv_to_grid_kwh": s.pv_to_grid_kwh,
@@ -158,8 +167,15 @@ def _plan_step_dict(s: PlanStep, ev: EvPlanStep | None = None) -> dict:
         "curtail_kwh": s.curtail_kwh,
         "soc_pct_end": s.soc_pct_end,
         "marginal_value": s.marginal_value,
-        "ev_charge_kwh": ev.charge_kwh if ev else 0.0,
+        "ev_charge_kwh": ev_charge_kwh,
         "ev_planned_on": ev.planned_on if ev else False,
+        # Plan flows are stored as interval energies. Expose average terminal power
+        # for charts and control-oriented displays while preserving the raw flows.
+        "grid_import_kw": (s.grid_to_load_kwh + s.grid_to_battery_kwh / eta_charge) / divisor,
+        "grid_export_kw": (s.pv_to_grid_kwh + s.battery_to_grid_kwh * eta_discharge) / divisor,
+        "battery_charge_kw": (s.pv_to_battery_kwh + s.grid_to_battery_kwh) / divisor,
+        "battery_discharge_kw": (s.battery_to_load_kwh + s.battery_to_grid_kwh) / divisor,
+        "ev_charge_kw": ev_charge_kwh / divisor,
     }
 
 

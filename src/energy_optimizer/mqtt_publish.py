@@ -44,9 +44,6 @@ RECOMMENDATION_SENSORS: list[tuple[str, str, str, str | None, str | None]] = [
 
 BATTERY_SENSORS: list[tuple[str, str, str, str | None, str | None]] = [
     ("battery_control_state", "sensor", "Battery control state", None, None),
-    ("battery_control_effective", "sensor", "Battery control effective", None, None),
-    ("battery_control_last_result", "sensor", "Battery control last result", None, None),
-    ("battery_control_blockers", "sensor", "Battery control blockers", None, None),
 ]
 
 # Backwards-compatible alias used by older imports/tests.
@@ -56,11 +53,7 @@ RECOMMENDATION_BINARY_SENSORS: list[tuple[str, str]] = [
     ("control_enabled", "Control enabled"),
 ]
 
-BATTERY_BINARY_SENSORS: list[tuple[str, str]] = [
-    ("battery_control_armed", "Battery control armed"),
-    ("battery_control_lease_held", "Battery control lease held"),
-    ("battery_control_watchdog_healthy", "Battery control watchdog healthy"),
-]
+BATTERY_BINARY_SENSORS: list[tuple[str, str]] = []
 
 BINARY_SENSORS = RECOMMENDATION_BINARY_SENSORS + BATTERY_BINARY_SENSORS
 
@@ -104,14 +97,6 @@ class BatteryControlMqttState:
     def as_payload(self) -> dict[str, object]:
         return {
             "battery_control_state": self.battery_control_state,
-            "battery_control_effective": self.battery_control_effective,
-            "battery_control_last_result": self.battery_control_last_result,
-            "battery_control_blockers": self.battery_control_blockers,
-            "battery_control_armed": "ON" if self.battery_control_armed else "OFF",
-            "battery_control_lease_held": "ON" if self.battery_control_lease_held else "OFF",
-            "battery_control_watchdog_healthy": (
-                "ON" if self.battery_control_watchdog_healthy else "OFF"
-            ),
         }
 
 

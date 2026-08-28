@@ -4,7 +4,9 @@ Single-site home energy manager for a Sigen PV + battery system with optional EV
 charging, on the Pstryk dynamic-pricing tariff. A MILP optimiser plans battery
 charge/discharge, grid import/export, and EV charging to minimise the electricity bill.
 
-The full battery-control stack is implemented but **actuation is gated by `EO_MODE`**:
+The battery controller uses local Sigen Maximum Self Consumption (`LOCAL_MSC`) as
+its steady state and enters Remote EMS only for bounded grid-charge or export actions.
+**Actuation is gated by `EO_MODE`**:
 it defaults to `dry_run` (plan + MQTT recommendations, no inverter writes). Setting
 `EO_MODE=control` actuates the plan through Home Assistant (Sigen Remote EMS), subject
 to a small fail-closed safety layer. EV relay control is a separate opt-in
@@ -83,13 +85,15 @@ immediate full charge when ON.
 
 Stationary battery control defaults to non-actuating: `EO_MODE=dry_run` and
 `EO_BATTERY_CONTROL_ENABLED=false`. Live actuation needs `EO_MODE=control` and
-`EO_BATTERY_CONTROL_ENABLED=true`, plus the direction flags for the behaviors you want
-(`EO_BATTERY_CONTROL_GRID_CHARGE_ENABLED`, `EO_BATTERY_CONTROL_AUTHORIZE_DISCHARGE`,
-`EO_BATTERY_EXPORT_ENABLED`), and valid entity/limit/timing config. The planner flags
+`EO_BATTERY_CONTROL_ENABLED=true`, plus
+`EO_BATTERY_CONTROL_GRID_CHARGE_ENABLED` and `EO_BATTERY_EXPORT_ENABLED` for
+those bounded actions, and valid entity/limit/timing config.
+There is no generic discharge authorization, supported-direction allowlist, manual
+command API, or supervised re-entry UI. The planner flags
 `EO_ALLOW_GRID_CHARGING` / `EO_ALLOW_BATTERY_EXPORT` only affect what the plan may
 recommend; they do not by themselves actuate the inverter. Compose reads `EO_MODE`
 from `.env` and defaults to `dry_run`, so a fresh checkout is inert; the deployed
-HpeNas inventory is what sets the live mode. The site is moving to unattended
+HpeNas inventory is what sets the live mode. The site runs unattended
 live control — see [operations](./docs/OPERATIONS.md) for the gate values and
 review cadence, the [roadmap](./docs/ROADMAP.md) for where that sits, and the
 [Sigenergy control contract](./docs/sigenergy-control-contract.md) for what is

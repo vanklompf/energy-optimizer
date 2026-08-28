@@ -6,6 +6,8 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
+from energy_optimizer.action_domain import ActionKind, ActionSpec
+from energy_optimizer.action_store import create_for_interval
 from energy_optimizer.config import Settings
 from energy_optimizer.store import (
     ControlAction,
@@ -51,16 +53,15 @@ def test_status_empty(client: TestClient) -> None:
     assert body["ev_control"]["forecast_surplus_factor"] == 0.8
     assert body["ev_control"]["battery_reserve_pct"] == 15.0
     assert body["ev_control"]["battery_hard_floor_pct"] == 0.0
-    assert (
-        "Guaranteed Mercedes departure charging may consume"
-        in body["ev_control"]["policy_explanation"]
-    )
+    assert "kept above its operating reserve" in body["ev_control"]["policy_explanation"]
     assert body["billing_meter"] is None
     bc = body["battery_control"]
     assert bc["mode"] == "dry_run"
     assert bc["battery_control_enabled"] is False
     assert bc["gates_ok"] is False
     assert bc["effective_state"] == "DRY_RUN"
+    assert bc["steady_state"] == "LOCAL_MSC"
+    assert bc["active_action"] is None
     assert bc["watchdog_healthy"] is False
     assert bc["watchdog_reason"] == "watchdog_mapping_missing"
     assert "arm_token_configured" not in bc
@@ -112,6 +113,7 @@ def test_status_reports_expired_lockout_as_cleared(client: TestClient) -> None:
     """Backoff lockouts expire automatically; they are not sticky after lockout_until."""
     store = client.app.state.store
     now = dt.datetime.now(tz=dt.UTC)
+    client.get("/api/status")
     with store.session() as session:
         state = session.get(ControllerStateRow, "current")
         assert state is not None
@@ -123,6 +125,21 @@ def test_status_reports_expired_lockout_as_cleared(client: TestClient) -> None:
 
     assert body["lockout"]["active"] is False
     assert body["effective_state"] != "LOCKOUT"
+
+
+def test_status_reports_recovery_required_as_active_lockout(client: TestClient) -> None:
+    store = client.app.state.store
+    client.get("/api/status")
+    with store.session() as session:
+        state = session.get(ControllerStateRow, "current")
+        assert state is not None
+        state.state = "RECOVERY_REQUIRED"
+        state.lockout_reason = "local_restore_unverified"
+
+    body = client.get("/api/status").json()["battery_control"]
+
+    assert body["effective_state"] == "RECOVERY_REQUIRED"
+    assert body["lockout"]["active"] is True
 
 def test_control_actions_history_is_read_only(client: TestClient) -> None:
     store = client.app.state.store
@@ -147,6 +164,20 @@ def test_control_actions_history_is_read_only(client: TestClient) -> None:
             result="shadow",
             error_code="mode_not_control,battery_control_disabled",
         )
+        now = dt.datetime.now(tz=dt.UTC)
+        create_for_interval(
+            session,
+            ActionSpec(
+                interval_start=now.replace(minute=0, second=0, microsecond=0),
+                interval_end=now.replace(minute=0, second=0, microsecond=0)
+                + dt.timedelta(minutes=15),
+                source_run_id="run-1",
+                kind=ActionKind.GRID_CHARGE,
+                requested_power_kw=2.0,
+                target_energy_kwh=0.5,
+                cutoff_soc_pct=100.0,
+            ),
+        )
 
     resp = client.get("/api/control/actions")
     assert resp.status_code == 200
@@ -156,122 +187,35 @@ def test_control_actions_history_is_read_only(client: TestClient) -> None:
     assert actions[0]["requested_state"] == "CHARGE"
     assert actions[0]["observed_state"] == "DISARMED"
     assert actions[0]["physical_verification"] == {"shadow": True, "ha_writes": 0}
+    assert resp.json()["battery_actions"][0]["kind"] == "GRID_CHARGE"
+    assert resp.json()["battery_actions"][0]["status"] == "QUEUED"
     # Actuation is deployment configuration; stopping the container is the override.
     assert client.post("/api/control/actuation", json={"enabled": False}).status_code == 405
-    assert client.post("/api/control/lockout/clear").status_code == 200
+    assert client.post("/api/control/lockout/clear").status_code == 405
 
 
-def test_manual_charge_endpoint_arms_bounded_request(client: TestClient) -> None:
-    settings = client.app.state.settings
-
-    # Refused while the grid-charge gate is closed.
-    refused = client.post("/api/control/manual-charge", json={"target_kw": 2.0})
-    assert refused.status_code == 400
-    assert "grid_charge_enabled" in refused.json()["detail"]
-
-    settings.battery_control_grid_charge_enabled = True
-    armed = client.post(
-        "/api/control/manual-charge", json={"target_kw": 2.0, "duration_seconds": 600}
-    )
-    assert armed.status_code == 200
-    manual = armed.json()["manual_charge"]
-    assert manual["target_kw"] == 2.0
-    assert manual["seconds_remaining"] <= 600
-
-    status = client.get("/api/status").json()["battery_control"]["manual_charge"]
-    assert status["request_id"] == manual["request_id"]
-
-    assert client.request("DELETE", "/api/control/manual-charge").status_code == 200
-    assert client.get("/api/status").json()["battery_control"]["manual_charge"] is None
+@pytest.mark.parametrize("path", ["manual-charge", "manual-command", "reentry"])
+def test_manual_control_endpoints_are_not_exposed(client: TestClient, path: str) -> None:
+    assert client.post(f"/api/control/{path}", json={}).status_code == 405
 
 
-def test_manual_charge_rejects_target_above_configured_cap(client: TestClient) -> None:
-    settings = client.app.state.settings
-    settings.battery_control_grid_charge_enabled = True
+def test_status_adapts_controller_active_action_lifecycle(client: TestClient) -> None:
+    def active_action_status(now: dt.datetime) -> dict[str, object]:
+        return {
+            "action_id": "action-1",
+            "kind": "GRID_CHARGE",
+            "status": "ACTIVE",
+            "requested_power_kw": 2.0,
+            "interval_start": now.isoformat(),
+        }
 
-    resp = client.post("/api/control/manual-charge", json={"target_kw": 9.0})
+    client.app.state.service.active_action_status = active_action_status
 
-    assert resp.status_code == 400
-    assert "max_charge_kw" in resp.json()["detail"]
-    assert client.get("/api/status").json()["battery_control"]["manual_charge"] is None
+    action = client.get("/api/status").json()["battery_control"]["active_action"]
 
-
-def test_manual_command_endpoint_arms_export_direction(client: TestClient) -> None:
-    settings = client.app.state.settings
-
-    # Refused while the export gate is closed, even with discharge authorized.
-    settings.battery_control_authorize_discharge = True
-    settings.battery_control_supported_directions = ["FALLBACK", "IDLE", "CHARGE", "DISCHARGE"]
-    refused = client.post(
-        "/api/control/manual-command", json={"direction": "EXPORT", "target_kw": 0.5}
-    )
-    assert refused.status_code == 400
-    assert "battery_export_enabled" in refused.json()["detail"]
-
-    settings.battery_export_enabled = True
-    armed = client.post(
-        "/api/control/manual-command",
-        json={"direction": "EXPORT", "target_kw": 0.5, "duration_seconds": 600},
-    )
-    assert armed.status_code == 200
-    manual = armed.json()["manual_command"]
-    assert manual["direction"] == "EXPORT"
-    assert manual["target_kw"] == 0.5
-
-    battery = client.get("/api/status").json()["battery_control"]
-    assert battery["manual_command"]["request_id"] == manual["request_id"]
-    # The charge-only compatibility view stays empty for a non-charge command.
-    assert battery["manual_charge"] is None
-
-    assert client.request("DELETE", "/api/control/manual-command").status_code == 200
-    assert client.get("/api/status").json()["battery_control"]["manual_command"] is None
-
-
-def test_supervised_reentry_requires_attended_true(client: TestClient) -> None:
-    response = client.post(
-        "/api/control/reentry",
-        json={
-            "direction": "CHARGE",
-            "target_kw": 0.5,
-            "duration_seconds": 60,
-            "attended": False,
-        },
-    )
-
-    assert response.status_code == 422
-
-
-def test_supervised_reentry_returns_atomic_service_result(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    expected = {
-        "armed": True,
-        "request_id": "reentry-1",
-        "completion_policy": ["verified_fallback", "hold_lockout"],
-        "phase": "B_COMMAND",
-        "baseline": {"ready": True, "reason_codes": []},
-    }
-
-    async def request_reentry(**kwargs: object) -> dict[str, object]:
-        assert kwargs["direction"] == "DISCHARGE"
-        assert kwargs["target_kw"] == 0.5
-        return expected
-
-    monkeypatch.setattr(
-        client.app.state.service, "request_supervised_reentry", request_reentry
-    )
-    response = client.post(
-        "/api/control/reentry",
-        json={
-            "direction": "DISCHARGE",
-            "target_kw": 0.5,
-            "duration_seconds": 60,
-            "attended": True,
-        },
-    )
-
-    assert response.status_code == 200
-    assert response.json() == expected
+    assert action["action_id"] == "action-1"
+    assert action["kind"] == "GRID_CHARGE"
+    assert action["status"] == "ACTIVE"
 
 
 def test_status_exposes_latest_pstryk_billing_interval(client: TestClient) -> None:
@@ -372,6 +316,56 @@ def test_plan_includes_ev_charging_energy(client: TestClient) -> None:
 
     assert body["steps"][0]["ev_charge_kwh"] == 0.45
     assert body["steps"][0]["ev_planned_on"] is True
+
+
+def test_plan_includes_average_terminal_power(client: TestClient) -> None:
+    store = client.app.state.store
+    settings = client.app.state.settings
+    now = dt.datetime.now(tz=dt.UTC).replace(second=0, microsecond=0)
+    with store.session() as session:
+        session.add(
+            Run(
+                run_id="power-run",
+                ts=now,
+                mode="dry_run",
+                horizon_hours=1,
+                known_price_hours=1,
+                status="ok",
+            )
+        )
+        session.add(
+            PlanStep(
+                run_id="power-run",
+                interval_start=now,
+                dt_hours=0.5,
+                pv_to_battery_kwh=1.0,
+                pv_to_grid_kwh=0.5,
+                grid_to_load_kwh=0.4,
+                grid_to_battery_kwh=1.2,
+                battery_to_load_kwh=0.8,
+                battery_to_grid_kwh=0.6,
+            )
+        )
+        session.add(
+            EvPlanStep(
+                run_id="power-run",
+                interval_start=now,
+                charge_kwh=1.5,
+                planned_on=True,
+            )
+        )
+
+    step = client.get("/api/plan").json()["steps"][0]
+
+    assert step["grid_import_kw"] == pytest.approx(
+        (0.4 + 1.2 / settings.eta_charge) / 0.5
+    )
+    assert step["grid_export_kw"] == pytest.approx(
+        (0.5 + 0.6 * settings.eta_discharge) / 0.5
+    )
+    assert step["battery_charge_kw"] == pytest.approx(4.4)
+    assert step["battery_discharge_kw"] == pytest.approx(2.8)
+    assert step["ev_charge_kw"] == pytest.approx(3.0)
 
 
 def test_prices_window(client: TestClient) -> None:

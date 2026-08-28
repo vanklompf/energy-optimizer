@@ -130,7 +130,11 @@ A read-only search of all installed Sigen entity-registry entries found no entit
 - heartbeat; or
 - watchdog.
 
-This proves only that no such capability is exposed through the installed HA entity surface. It does **not** prove that the inverter lacks an internal timeout. Until active failure characterization proves a bounded autonomous expiry or an independent watchdog restores local control, a persistent forced command after controller/HA failure remains a release blocker.
+This proves only that no such capability is exposed through the installed HA
+entity surface. No native timeout is assumed. PvOpti therefore bounds every
+Remote EMS action and retains the independent OFF-only watchdog.
+Frozen-but-present HA data remains the accepted Modbus/network residual described
+below, not a release blocker.
 
 ## Telemetry emission behavior
 
@@ -199,7 +203,7 @@ Required contract:
 - never "restore" these registers from an unverified displayed state;
 - maintain explicit configured safe/local values outside HA state;
 - keep bounded physical battery/grid verification and conservative site clamps mandatory even when register acknowledgement passes;
-- on cleanup restore 8.8/9.6 kW and 100/0% cut-offs for this installation, then verify local behavior.
+- on current cleanup restore 8.8/9.6 kW and 100/15% cut-offs, then verify local behavior. The historical 100/0% commissioning baseline above remains evidence of what was tested then.
 
 ### Verified Standby behavior
 
@@ -249,7 +253,7 @@ Turning Remote EMS off is also idempotent when already off. This proves the ordi
 
 A future PvOpti adapter must follow this order:
 
-1. Require explicit arming, fresh telemetry, operator-independent watchdog, and the integration write gate enabled.
+1. Require `mode=control`, `battery_control_enabled`, the applicable grid-charge/export gate, fresh telemetry, operator-independent watchdog, and the integration write gate enabled.
 2. Verify Remote EMS is off.
 3. Write and verify dormant `Standby` while Remote EMS remains off.
 4. Write conservative global limits from explicit configuration; do not use HA number states as originals.
@@ -258,7 +262,7 @@ A future PvOpti adapter must follow this order:
 7. Select the intended command mode.
 8. Verify physical direction, magnitude, grid flow, and SoC within a bounded deadline; otherwise fall back and lock out.
 9. For direction changes, pass through Standby and verify the physical neutral band before selecting the opposite direction.
-10. On normal release, select Standby, verify neutral, restore explicit local limits, turn Remote EMS off, and verify local behavior.
+10. On normal release, select Standby, verify neutral, restore explicit local limits and 100/15% cut-offs, turn Remote EMS off, and verify `LOCAL_MSC` behavior.
 
 ## Untested behavior and rollout blockers
 
@@ -273,7 +277,7 @@ Stage 1 closed most of the original gaps. Characterized since this document was 
 
 The following remain explicitly unverified:
 
-- **Modbus/network path loss (failed, do not re-run).** HA served cached Sigen entities, the watchdog never fired, and the inverter held the last Remote EMS command for the full 90 s outage with no native timeout. This is the open blocker for unattended Stage 3 operation and is carried as accepted residual risk through Stage 2; see [`OPERATIONS.md`](./OPERATIONS.md);
+- **Modbus/network path loss (failed, do not re-run).** HA served cached Sigen entities, the watchdog never fired, and the inverter held the last Remote EMS command for the full 90 s outage with no native timeout. This is accepted residual risk for unattended operation; the held command was already physically verified and bounded by configured limits, and the BMS retains independent limits. See [`OPERATIONS.md`](./OPERATIONS.md);
 - import charging above ~6.9 kW: the battery plateaued at 6.36 kW against a 6.86 kW command and never reached the 8.8 kW rating;
 - persistence across inverter/gateway reboot;
 - cut-off SoC enforcement boundaries and BMS-buffer interaction — PvOpti writes the reserve to the cut-off register but never relies on the inverter to enforce it, rejecting any sample within the configured margin of the floor;

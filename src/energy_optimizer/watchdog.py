@@ -81,7 +81,7 @@ class FakeHaWatchdog:
     def run_fallback(self, reason: str) -> list[tuple[str, str, dict]]:
         """Execute the empirical fallback using configured restore values only.
 
-        Order: mode Standby/fallback → restore 8.8/9.6 kW and 100/0% cut-offs → Remote EMS off.
+        Order: mode Standby/fallback → restore 8.8/9.6 kW and 100/15% cut-offs → Remote EMS off.
         Never reads HA displayed 0.0 as the restore source. Never turns Remote EMS on.
         """
         s = self.settings
@@ -123,7 +123,10 @@ class FakeHaWatchdog:
                 "set_value",
                 {
                     "entity_id": s.battery_control_discharge_cutoff_entity,
-                    "value": s.battery_control_local_discharge_cutoff_pct,
+                    "value": max(
+                        s.battery_control_local_discharge_cutoff_pct,
+                        s.battery_control_min_soc_pct,
+                    ),
                 },
             ),
             (

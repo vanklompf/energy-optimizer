@@ -68,28 +68,28 @@ class SelfConsumptionPolicy:
     name = "self_consumption"
 
     def decide(self, state: IntervalState) -> FlowDecision:
-        d = FlowDecision()
-        d.pv_to_load = min(state.pv_energy_kwh, state.load_energy_kwh)
-        pv_surplus = state.pv_energy_kwh - d.pv_to_load
-        load_deficit = state.load_energy_kwh - d.pv_to_load
+        return local_msc_decision(state)
 
-        # Charge battery from PV surplus (SoC-side, respecting headroom and power limit).
-        charge_headroom = max(0.0, state.soc_max_kwh - state.soc_kwh)
-        charge_power_cap = state.max_charge_kw * state.dt_hours
-        pv_available_soc = pv_surplus * state.eta_charge
-        d.pv_to_battery = min(charge_headroom, charge_power_cap, pv_available_soc)
-        pv_consumed_for_charge = d.pv_to_battery / state.eta_charge if state.eta_charge else 0.0
-        pv_surplus -= pv_consumed_for_charge
-        d.pv_to_grid = max(0.0, pv_surplus)
 
-        # Discharge battery to cover the remaining load (SoC-side).
-        discharge_avail = max(0.0, state.soc_kwh - state.soc_min_kwh)
-        discharge_power_cap = state.max_discharge_kw * state.dt_hours
-        needed_soc = load_deficit / state.eta_discharge if state.eta_discharge else 0.0
-        d.battery_to_load = min(discharge_avail, discharge_power_cap, needed_soc)
-        load_served = d.battery_to_load * state.eta_discharge
-        d.grid_to_load = max(0.0, load_deficit - load_served)
-        return d
+def local_msc_decision(state: IntervalState) -> FlowDecision:
+    """Apply the inverter's deterministic local maximum-self-consumption recurrence."""
+    d = FlowDecision()
+    d.pv_to_load = min(state.pv_energy_kwh, state.load_energy_kwh)
+    pv_surplus = state.pv_energy_kwh - d.pv_to_load
+    load_deficit = state.load_energy_kwh - d.pv_to_load
+
+    charge_headroom = max(0.0, state.soc_max_kwh - state.soc_kwh)
+    charge_power_cap = state.max_charge_kw * state.dt_hours
+    d.pv_to_battery = min(charge_headroom, charge_power_cap, pv_surplus * state.eta_charge)
+    pv_for_charge = d.pv_to_battery / state.eta_charge if state.eta_charge else 0.0
+    d.pv_to_grid = max(0.0, pv_surplus - pv_for_charge)
+
+    discharge_avail = max(0.0, state.soc_kwh - state.soc_min_kwh)
+    discharge_power_cap = state.max_discharge_kw * state.dt_hours
+    needed_soc = load_deficit / state.eta_discharge if state.eta_discharge else 0.0
+    d.battery_to_load = min(discharge_avail, discharge_power_cap, needed_soc)
+    d.grid_to_load = max(0.0, load_deficit - d.battery_to_load * state.eta_discharge)
+    return d
 
 
 BASELINE_POLICIES: dict[str, Policy] = {

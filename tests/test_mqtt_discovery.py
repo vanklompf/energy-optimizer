@@ -12,7 +12,7 @@ def test_discovery_configs_shape() -> None:
     pub = MqttPublisher(MqttConfig(host="localhost", node_id="energy_optimizer"))
     configs = pub.build_discovery_configs()
     # Recommendation sensors/binary + battery control sensors/binary.
-    assert len(configs) == 16
+    assert len(configs) == 10
     next_action_topic = "homeassistant/sensor/energy_optimizer/next_action/config"
     assert next_action_topic in configs
     cfg = configs[next_action_topic]
@@ -27,11 +27,6 @@ def test_discovery_configs_shape() -> None:
     battery_state = "homeassistant/sensor/energy_optimizer/battery_control_state/config"
     assert battery_state in configs
     assert configs[battery_state]["state_topic"] == "energy_optimizer/battery_control/state"
-
-    armed = "homeassistant/binary_sensor/energy_optimizer/battery_control_armed/config"
-    assert armed in configs
-    assert configs[armed]["state_topic"] == "energy_optimizer/battery_control/state"
-
 
 def test_recommendation_payload() -> None:
     state = RecommendationState(
@@ -51,7 +46,7 @@ def test_recommendation_payload() -> None:
     assert payload["control_enabled"] == "OFF"
 
 
-def test_battery_control_mqtt_payload_never_claims_watchdog_by_default() -> None:
+def test_battery_control_mqtt_payload_is_a_minimal_status() -> None:
     state = BatteryControlMqttState(
         battery_control_state="DISARMED",
         battery_control_effective="DRY_RUN",
@@ -61,5 +56,4 @@ def test_battery_control_mqtt_payload_never_claims_watchdog_by_default() -> None
         battery_control_lease_held=False,
     )
     payload = state.as_payload()
-    assert payload["battery_control_watchdog_healthy"] == "OFF"
-    assert payload["battery_control_armed"] == "OFF"
+    assert payload == {"battery_control_state": "DISARMED"}

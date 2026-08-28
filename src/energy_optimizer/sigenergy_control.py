@@ -26,6 +26,7 @@ from .battery_control import (
 from .config import SIGENERGY_DISCHARGE_MODES, Settings
 from .ha_client import (
     ENTITY_BATTERY_POWER,
+    ENTITY_EMS_MODE,
     ENTITY_GRID_EXPORT_POWER,
     ENTITY_GRID_IMPORT_POWER,
     ENTITY_PV_POWER,
@@ -135,11 +136,17 @@ class SigenergyController:
         if intent.direction == ControlDirection.FALLBACK:
             return await self.fallback("intent_fallback", command_id=command_id)
 
-        if intent.direction == ControlDirection.DISCHARGE or intent.export:
-            if not (
-                self._settings.battery_control_authorize_discharge
-                and "DISCHARGE" in self._settings.battery_control_supported_directions
-            ):
+        if intent.direction == ControlDirection.DISCHARGE and not intent.export:
+            return self._fail(
+                command_id,
+                ControllerState.ARMED_IDLE,
+                "non_export_discharge_unsupported",
+                t0,
+                lockout=False,
+            )
+
+        if intent.export:
+            if not self._settings.battery_control_enabled:
                 return self._fail(
                     command_id,
                     ControllerState.ARMED_IDLE,
@@ -147,7 +154,7 @@ class SigenergyController:
                     t0,
                     lockout=False,
                 )
-            if intent.export and not self._settings.battery_export_enabled:
+            if not self._settings.battery_export_enabled:
                 return self._fail(
                     command_id,
                     ControllerState.ARMED_IDLE,
@@ -342,11 +349,7 @@ class SigenergyController:
         cancel_event: asyncio.Event | None,
     ) -> SigenergyControlResult:
         s = self._settings
-        mode = (
-            await self._export_mode()
-            if intent.export
-            else s.battery_control_discharge_command_mode
-        )
+        mode = await self._export_mode()
         if mode not in SIGENERGY_DISCHARGE_MODES:
             return self._fail(command_id, ControllerState.ARMED_IDLE, "discharge_mode_invalid", t0)
 
@@ -447,6 +450,10 @@ class SigenergyController:
         t0 = time.perf_counter()
         evidence: dict[str, object] = {"attempted": True, "reason": reason}
 
+        if await self._local_configuration_correct():
+            evidence["already_local"] = True
+            return self._local_result(command_id, t0, evidence)
+
         remote = await self._ha.get_state(self.remote_switch)
         remote_already_off = remote is not None and remote.state == "off"
         evidence["remote_already_off"] = remote_already_off
@@ -523,6 +530,11 @@ class SigenergyController:
             )
 
         self._last_direction = ControlDirection.FALLBACK
+        return self._local_result(command_id, t0, evidence)
+
+    def _local_result(
+        self, command_id: str, t0: float, evidence: dict[str, object]
+    ) -> SigenergyControlResult:
         return SigenergyControlResult(
             control=ControlResult(
                 command_id=command_id,
@@ -538,13 +550,34 @@ class SigenergyController:
                 physical_verified=True,
                 retries=0,
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
-                failure_reason=reason,
+                failure_reason=None,
                 lockout_reason=None,
             ),
             service_calls=list(self._service_calls),
             ack_results=list(self._ack_results),
             phase_timings_ms=dict(self._phase_timings_ms),
         )
+
+    async def _local_configuration_correct(self) -> bool:
+        """Read-only fast path for the healthy LOCAL_MSC steady state."""
+        entity_ids = [
+            self.remote_switch,
+            ENTITY_EMS_MODE,
+            *(entity_id for entity_id, _ in self._local_restore_pairs()),
+        ]
+        states = await self._ha.get_states(entity_ids)
+        remote = states.get(self.remote_switch)
+        work_mode = states.get(ENTITY_EMS_MODE)
+        if remote is None or remote.state != "off":
+            return False
+        if work_mode is None or work_mode.state != "Maximum Self Consumption":
+            return False
+        for entity_id, expected in self._local_restore_pairs():
+            state = states.get(entity_id)
+            value = state.as_float() if state else None
+            if value is None or abs(value - expected) > 0.05:
+                return False
+        return True
 
     async def _write_configured_limits(
         self, *, cancel_event: asyncio.Event | None
@@ -619,7 +652,10 @@ class SigenergyController:
             (s.battery_control_charge_cutoff_entity, s.battery_control_local_charge_cutoff_pct),
             (
                 s.battery_control_discharge_cutoff_entity,
-                s.battery_control_local_discharge_cutoff_pct,
+                max(
+                    s.battery_control_local_discharge_cutoff_pct,
+                    s.battery_control_min_soc_pct,
+                ),
             ),
         )
 
@@ -666,6 +702,7 @@ class SigenergyController:
                 await self._sleep(0.2)
                 continue
             physical = await self._read_physical()
+            work_mode = await self._ha.get_state(ENTITY_EMS_MODE)
             # Local Maximum Self Consumption is not idle: overnight the battery covers
             # house load (~0.3-0.5 kW here), which is above the Standby deadband. That is
             # restored local behaviour. Continued grid-import charging is not.
@@ -676,7 +713,12 @@ class SigenergyController:
             importing = (
                 physical.grid_import_kw is not None and physical.grid_import_kw > band
             )
-            if physical.battery_power_kw is not None and not (charging and importing):
+            if (
+                physical.battery_power_kw is not None
+                and not (charging and importing)
+                and work_mode is not None
+                and work_mode.state == "Maximum Self Consumption"
+            ):
                 good += 1
                 if good >= _STABLE_GOOD_SAMPLES:
                     return True

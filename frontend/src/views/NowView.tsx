@@ -1,5 +1,4 @@
 import ReactECharts from "echarts-for-react";
-import { useState } from "react";
 import { api, PlanStep } from "../api";
 import { usePolling } from "../hooks";
 
@@ -71,28 +70,58 @@ function PriceChart() {
   );
 }
 
-function planChartOption(steps: PlanStep[]) {
-  const x = steps.map((s) => s.interval_start.slice(5, 16).replace("T", " "));
+type ChartTooltipPoint = {
+  axisValueLabel: string;
+  seriesName: string;
+  value: number | [string, number];
+};
+
+function planChartOption(steps: PlanStep[], nowIso: string) {
   const soc = steps.map((s) => +s.soc_pct_end.toFixed(1));
-  const gridImport = steps.map((s) => +(s.grid_to_load_kwh + s.grid_to_battery_kwh).toFixed(3));
-  const gridExport = steps.map((s) => +(s.pv_to_grid_kwh + s.battery_to_grid_kwh).toFixed(3));
-  const battCharge = steps.map((s) => +(s.pv_to_battery_kwh + s.grid_to_battery_kwh).toFixed(3));
-  const battDischarge = steps.map((s) => +(s.battery_to_load_kwh + s.battery_to_grid_kwh).toFixed(3));
-  const evCharge = steps.map((s) => +s.ev_charge_kwh.toFixed(3));
+  const powerData = (field: keyof Pick<PlanStep, "grid_import_kw" | "grid_export_kw" | "battery_charge_kw" | "battery_discharge_kw" | "ev_charge_kw">) =>
+    steps.map((s) => [s.interval_start, s[field]] as [string, number]);
+  const socData = steps.map((s, index) => [s.interval_start, soc[index]] as [string, number]);
 
   return {
-    tooltip: { trigger: "axis" },
+    tooltip: {
+      trigger: "axis",
+      formatter: (points: ChartTooltipPoint[]) => {
+        const time = points[0]?.axisValueLabel ?? "";
+        const values = points.flatMap((point) => {
+          const value = Array.isArray(point.value) ? point.value[1] : point.value;
+          if (value === 0) return [];
+          const unit = point.seriesName === "SoC %" ? "%" : "kW";
+          const direction = {
+            "Grid import": "import",
+            "Grid export": "export",
+            "Battery charge": "charge",
+            "Battery discharge": "discharge",
+            "EV charge": "charge",
+          }[point.seriesName];
+          return [`${point.seriesName}: ${Math.abs(value).toFixed(point.seriesName === "SoC %" ? 1 : 2)} ${unit}${direction ? ` ${direction}` : ""}`];
+        });
+        return [time, ...values].join("<br/>");
+      },
+    },
     legend: {
-      data: ["SoC %", "Grid import", "Grid export", "Charge", "Discharge", "Car charge"],
+      data: ["SoC %", "Grid import", "Grid export", "Battery charge", "Battery discharge", "EV charge"],
       textStyle: { color: TEXT_COLOR },
       inactiveColor: INACTIVE_COLOR,
     },
     grid: { left: 48, right: 48, top: 40, bottom: 60 },
-    xAxis: { type: "category", data: x, axisLabel: { rotate: 45, fontSize: 9, color: AXIS_COLOR } },
+    xAxis: {
+      type: "time",
+      axisLabel: {
+        fontSize: 9,
+        color: AXIS_COLOR,
+        formatter: (value: string | number) => new Date(value).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }),
+      },
+      axisLine: { lineStyle: { color: "#ffffff22" } },
+    },
     yAxis: [
       {
         type: "value",
-        name: "kWh",
+        name: "kW",
         nameTextStyle: { color: AXIS_COLOR },
         axisLabel: { color: AXIS_COLOR },
         splitLine: { lineStyle: { color: SPLIT_COLOR } },
@@ -110,12 +139,24 @@ function planChartOption(steps: PlanStep[]) {
     ],
     dataZoom: [{ type: "inside" }, { type: "slider", height: 16, bottom: 8 }],
     series: [
-      { name: "Grid import", type: "bar", stack: "grid", data: gridImport, itemStyle: { color: "#e06c75" } },
-      { name: "Grid export", type: "bar", stack: "grid", data: gridExport.map((v) => -v), itemStyle: { color: "#98c379" } },
-      { name: "Charge", type: "bar", stack: "batt", data: battCharge, itemStyle: { color: "#61afef" } },
-      { name: "Discharge", type: "bar", stack: "batt", data: battDischarge.map((v) => -v), itemStyle: { color: "#c678dd" } },
-      { name: "Car charge", type: "bar", data: evCharge, itemStyle: { color: "#56b6c2" } },
-      { name: "SoC %", type: "line", yAxisIndex: 1, data: soc, smooth: true, symbol: "none", lineStyle: { width: 2, color: "#e5c07b" } },
+      {
+        name: "Grid import",
+        type: "bar",
+        stack: "grid",
+        data: powerData("grid_import_kw"),
+        itemStyle: { color: "#e06c75" },
+        markLine: {
+          symbol: "none",
+          data: [{ xAxis: nowIso }],
+          lineStyle: { color: "#e5c07b", type: "dashed" },
+          label: { formatter: "now", color: "#e5c07b" },
+        },
+      },
+      { name: "Grid export", type: "bar", stack: "grid", data: powerData("grid_export_kw").map(([time, value]) => [time, -value]), itemStyle: { color: "#98c379" } },
+      { name: "Battery charge", type: "bar", stack: "battery", data: powerData("battery_charge_kw"), itemStyle: { color: "#61afef" } },
+      { name: "Battery discharge", type: "bar", stack: "battery", data: powerData("battery_discharge_kw").map(([time, value]) => [time, -value]), itemStyle: { color: "#c678dd" } },
+      { name: "EV charge", type: "bar", data: powerData("ev_charge_kw"), itemStyle: { color: "#56b6c2" } },
+      { name: "SoC %", type: "line", yAxisIndex: 1, data: socData, smooth: true, symbol: "none", lineStyle: { width: 2, color: "#e5c07b" } },
     ],
   };
 }
@@ -126,16 +167,19 @@ function PlanChart() {
     <div className="grid-single" style={{ marginBottom: 16 }}>
       <section className="panel">
         <h2>
-          48h plan{" "}
+          Power plan{" "}
           {data?.run && (
             <span className="muted">
-              ({data.steps.length} steps, run {data.run.run_id.slice(0, 8)})
+              ({data.run.horizon_hours.toFixed(1)}h, {data.steps.length} steps, {Math.round((data.steps[0]?.dt_hours ?? 0) * 60)} min intervals, run {data.run.run_id.slice(0, 8)})
             </span>
           )}
         </h2>
         {error && <div className="badge badge-block">{error}</div>}
         {data && data.run && data.steps.length > 0 ? (
-          <ReactECharts option={planChartOption(data.steps)} style={{ height: 460 }} notMerge />
+          <>
+            <ReactECharts option={planChartOption(data.steps, new Date().toISOString())} style={{ height: 460 }} notMerge />
+            <p className="muted">Average planned power per interval. Import and charging are above zero; export and discharge are below zero.</p>
+          </>
         ) : (
           <p className="muted">No plan yet. Waiting for an optimiser run.</p>
         )}
@@ -162,36 +206,18 @@ const CONTROL_BADGE: Record<string, { label: string; className: string }> = {
   ARMED_IDLE: { label: "ARMED", className: "badge-ok" },
   ACTIVE_CHARGE: { label: "CHARGING", className: "badge-ok" },
   ACTIVE_DISCHARGE: { label: "DISCHARGING", className: "badge-ok" },
+  LOCAL_MSC: { label: "LOCAL MSC", className: "badge-ok" },
+  ENTERING_REMOTE: { label: "ENTERING REMOTE", className: "badge-warn" },
+  REMOTE_GRID_CHARGE: { label: "GRID CHARGING", className: "badge-ok" },
+  REMOTE_EXPORT: { label: "EXPORTING", className: "badge-ok" },
+  RESTORING_LOCAL: { label: "RESTORING LOCAL", className: "badge-warn" },
+  RECOVERY_REQUIRED: { label: "RECOVERY REQUIRED", className: "badge-block" },
   FALLBACK: { label: "FALLBACK", className: "badge-warn" },
   LOCKOUT: { label: "LOCKOUT", className: "badge-block" },
 };
 
 export default function NowView() {
   const { data, error, loading } = usePolling(api.status, 15000);
-  const [reentryDirection, setReentryDirection] = useState<"CHARGE" | "DISCHARGE" | "EXPORT">("CHARGE");
-  const [reentryPower, setReentryPower] = useState(0.5);
-  const [reentryDuration, setReentryDuration] = useState(120);
-  const [reentryAttended, setReentryAttended] = useState(false);
-  const [reentryBusy, setReentryBusy] = useState(false);
-  const [reentryError, setReentryError] = useState<string | null>(null);
-
-  async function submitReentry() {
-    setReentryBusy(true);
-    setReentryError(null);
-    try {
-      await api.supervisedReentry({
-        direction: reentryDirection,
-        target_kw: reentryPower,
-        duration_seconds: reentryDuration,
-        attended: true,
-      });
-      window.location.reload();
-    } catch (requestError) {
-      setReentryError(requestError instanceof Error ? requestError.message : String(requestError));
-    } finally {
-      setReentryBusy(false);
-    }
-  }
 
   if (loading && !data) return <div className="panel">Loading…</div>;
   if (error) return <div className="panel error">Error: {error}</div>;
@@ -236,6 +262,8 @@ export default function NowView() {
         </div>
         <ul className="metrics" style={{ marginTop: 12 }}>
           <li><span>Controller state</span><b>{bc.controller_state}</b></li>
+          <li><span>Steady state</span><b>{bc.steady_state}</b></li>
+          <li><span>Active action</span><b>{bc.active_action ? `${bc.active_action.kind} · ${bc.active_action.status}` : "none"}</b></li>
           <li><span>Lease</span><b>{bc.lease.held ? "held" : "free"}</b></li>
           <li><span>Requested power</span><b>{fmt(requestedPower, " kW")}</b></li>
           <li><span>Measured battery power</span><b>{fmt(measuredPower, " kW")}</b></li>
@@ -244,59 +272,6 @@ export default function NowView() {
           <li><span>Last fallback</span><b>{bc.last_fallback_at ? new Date(bc.last_fallback_at).toLocaleString() : "—"}</b></li>
           <li><span>Lockout</span><b>{bc.lockout.active ? bc.lockout.reason ?? "active" : "none"}</b></li>
         </ul>
-        {bc.lockout.active && (
-          <div style={{ marginTop: 16 }}>
-            <h3>Supervised re-entry</h3>
-            <p className="reason">
-              Primary failure: {bc.supervised_reentry?.primary_failure_reason ?? bc.lockout.reason ?? "unknown"}
-            </p>
-            <ul className="metrics">
-              <li><span>Phase</span><b>{bc.supervised_reentry?.phase ?? "A_BASELINE_PENDING"}</b></li>
-              <li><span>Final result</span><b>{bc.supervised_reentry?.final_result ?? "pending"}</b></li>
-              <li><span>Baseline</span><b>{bc.supervised_reentry?.baseline.ready ? "ready" : "not ready"}</b></li>
-              <li><span>Observed</span><b>{fmt(bc.supervised_reentry?.baseline.observed_seconds, " s", 0)}</b></li>
-              <li><span>Import headroom</span><b>{fmt(bc.supervised_reentry?.baseline.headroom_kw.import, " kW")}</b></li>
-              <li><span>Export headroom</span><b>{fmt(bc.supervised_reentry?.baseline.headroom_kw.export, " kW")}</b></li>
-            </ul>
-            {bc.supervised_reentry?.baseline.reason_codes.length ? (
-              <p className="reason">Baseline blockers: {bc.supervised_reentry.baseline.reason_codes.join(", ")}</p>
-            ) : null}
-            {bc.supervised_reentry?.fallback && (
-              <p className="muted">Fallback evidence: {JSON.stringify(bc.supervised_reentry.fallback)}</p>
-            )}
-            <div className="controls" style={{ marginTop: 12 }}>
-              <label>
-                Direction
-                <select value={reentryDirection} onChange={(event) => setReentryDirection(event.target.value as typeof reentryDirection)}>
-                  <option value="CHARGE">Charge</option>
-                  <option value="DISCHARGE">Discharge to load</option>
-                  <option value="EXPORT">Export</option>
-                </select>
-              </label>
-              <label>
-                Target kW
-                <input type="number" min="0.1" step="0.1" value={reentryPower} onChange={(event) => setReentryPower(Number(event.target.value))} />
-              </label>
-              <label>
-                Duration seconds
-                <input type="number" min="1" max="1800" step="1" value={reentryDuration} onChange={(event) => setReentryDuration(Number(event.target.value))} />
-              </label>
-              <label>
-                <input type="checkbox" checked={reentryAttended} onChange={(event) => setReentryAttended(event.target.checked)} />
-                I will remain present through verified fallback
-              </label>
-              <button
-                className="btn"
-                type="button"
-                disabled={reentryBusy || !reentryAttended || reentryPower <= 0 || reentryDuration <= 0 || reentryDuration > 1800}
-                onClick={() => void submitReentry()}
-              >
-                {reentryBusy ? "Evaluating 30-second baseline…" : "Start supervised re-entry"}
-              </button>
-            </div>
-            {reentryError && <p className="reason">{reentryError}</p>}
-          </div>
-        )}
         {bc.last_action?.blockers && bc.last_action.blockers.length > 0 && (
           <p className="reason">Blockers: {bc.last_action.blockers.join(", ")}</p>
         )}
@@ -362,7 +337,7 @@ export default function NowView() {
             <li><span>Net balance</span><b>{fmt(meter?.balance_kwh, " kWh", 3)}</b></li>
             <li><span>Source</span><b>{meter?.source ?? "waiting for settled data"}</b></li>
           </ul>
-          <p className="muted">Billing and load calibration use only settled Pstryk meter data. Inverter grid readings are retained solely for live control.</p>
+          <p className="muted">Settled hourly energy, not live power. Billing and load calibration use only Pstryk meter data; inverter grid readings are retained solely for live control.</p>
         </section>
 
         <section className="panel">

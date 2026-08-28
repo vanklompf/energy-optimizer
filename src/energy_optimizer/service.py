@@ -86,7 +86,8 @@ class Service(BatteryMixin, PlanningMixin):
         self.ev_grid_connection_sampled_at: dt.datetime | None = None
         self.controller_owner_id = str(uuid.uuid4())
         self._battery_control_lock = asyncio.Lock()
-        self._manual_command = None
+        self._battery_lease_healthy = False
+        self._last_battery_cycle_at: dt.datetime | None = None
 
     # --- lifecycle ---------------------------------------------------------
     def start_mqtt(self) -> None:
@@ -730,6 +731,7 @@ class Service(BatteryMixin, PlanningMixin):
             activation_margin_pln_kwh=s.battery_control_activation_margin_pln_kwh,
             grid_charge_margin_pln_kwh=s.grid_charge_margin_pln_kwh,
             minimum_export_spread_pln_kwh=s.minimum_export_spread_pln_kwh,
+            minimum_action_power_kw=s.battery_control_deadband_kw,
             terminal_soc_salvage_pln_kwh=s.terminal_soc_salvage_pln_kwh,
             terminal_soc_salvage_auto=s.terminal_soc_salvage_auto,
             ev_charge_power_kw=s.ev_charge_power_kw if ev else 0.0,
@@ -768,7 +770,7 @@ class Service(BatteryMixin, PlanningMixin):
         if row is None:
             return True, ["no telemetry collected yet"]
         age = (now - _aware(row.ts)).total_seconds()
-        if age > 600:
+        if age > self.settings.battery_control_max_telemetry_age_seconds:
             return True, [f"latest telemetry is {age / 60:.0f} min old"]
         return bool(row.stale), (["telemetry flagged stale"] if row.stale else [])
 

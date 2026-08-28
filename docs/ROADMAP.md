@@ -15,16 +15,17 @@ scripts (now in [`archive/`](./archive/)). Read [`DESIGN.md`](./DESIGN.md) first
   characterized (see `commissioning/`). Two Stage 1 items are carried rather
   than closed: 1d full-rate import (plateaued at ~6.4 kW; waived) and 4f
   Modbus-loss containment (failed; do not re-run).
-- **Stage 2 supervised live operation is the current stage.** Control runs
-  continuously with grid charge, discharge, and export enabled; the operator
-  reviews daily rather than attending each command. The operating document is
+- **Stage 3 unattended live operation is current.** Local Maximum Self
+  Consumption is the steady state; bounded grid-charge and export actions run
+  autonomously. The operating document is
   [`OPERATIONS.md`](./OPERATIONS.md).
 - HpeNas entered Stage 2 on 2026-08-22. The first autonomous interval selected
   discharge/export, completed with physical verification, and retained a healthy
   watchdog, active lease, and clear lockout state.
-- Live battery actuation is gated on `mode == "control"` and
-  `battery_control_enabled` only. Lockouts auto-expire after cooldown and can be
-  cleared from the API. Compose reads `EO_MODE` from `.env` (default `dry_run`)
+- Live battery actuation is gated by `battery_control_enabled`; bounded grid
+  charge and export have the independent `battery_control_grid_charge_enabled` and
+  `battery_export_enabled` feature gates. Lockouts auto-expire after cooldown.
+  Compose reads `EO_MODE` from `.env` (default `dry_run`)
   so a fresh checkout is inert; the HpeNas inventory sets the live mode.
 - EV relay control is implemented and opt-in.
 
@@ -47,8 +48,9 @@ These drive the plan. Correct any that are wrong.
    BMS hard floor (`battery_hard_soc_min_pct`). HpeNas currently deploys a **15%**
    operating and control-side reserve with a **10%** hard floor. The 2% values in
    dated Stage 1 notes are historical commissioning evidence.
-7. **EV and battery control should share one simple gating scheme:** an enable
-   flag per actuator plus `EO_MODE`. No arm tokens, no evidence IDs.
+7. **EV and battery control share one simple gating scheme:** an enable flag per
+   actuator/feature plus `EO_MODE`. No direction allowlist, generic discharge
+   authorization, arm tokens, or evidence IDs.
 8. **OIDC stays optional**; production runs behind the operator's reverse proxy.
 9. **The OFF-only watchdog stays.** It is cheap and genuinely useful: if the app
    dies, the inverter returns to local self-consumption.
@@ -89,8 +91,8 @@ Simplify the arming model in [`config.py`](../src/energy_optimizer/config.py):
   `battery_control_number_register_ack_evidence_id` settings.
 - Gate live battery actuation on exactly: `mode == "control"` **and**
   `battery_control_enabled`. Keep the real direction gates
-  (`battery_control_grid_charge_enabled`, `battery_control_authorize_discharge`,
-  `battery_export_enabled`) as simple on/off feature switches.
+  (`battery_control_grid_charge_enabled`, `battery_export_enabled`) as simple on/off
+  feature switches.
 - Keep the SoC ordering, limit, and timing validators (they protect against
   nonsense config, not ceremony).
 
@@ -117,8 +119,7 @@ Simplify runtime safety in
 [`safety.py`](../src/energy_optimizer/safety.py):
 
 - Replace persistent lockout-until-manual-DB-edit with an auto-recovering backoff
-  (fallback to local control, retry after a cooldown), plus an explicit
-  manual-clear control endpoint.
+  (fallback to local control, retry after a cooldown).
 - Keep the independent `control_authorized` blockers for stale/missing inputs,
   lease ownership, and watchdog health. The operator override is stopping the
   container, not application state.
@@ -221,19 +222,22 @@ post-command; SoC is now bounded by age instead
 (`battery_control_max_soc_age_seconds`, 300 s), which suits its actual role as a
 discharge-floor guard rather than a response signal.
 
-No checkpoint waits for the planner. `POST /api/control/manual-command`
-(`{"direction": "DISCHARGE", "target_kw": 2.0, "duration_seconds": 600}`) arms one attended
-request that the control loop prefers over the plan interval until it expires. `direction`
-is `CHARGE`, `DISCHARGE` (to house load), or `EXPORT` (to grid); `POST /api/control/manual-charge`
-remains as a charge-only alias. Each request is capped by `battery_control_max_charge_kw`
+During attended Stage 1, no checkpoint waited for the planner. The then-current
+`POST /api/control/manual-command`
+(`{"direction": "DISCHARGE", "target_kw": 2.0, "duration_seconds": 600}`) armed one attended
+request that the control loop preferred over the plan interval until it expired. `direction`
+was `CHARGE`, `DISCHARGE` (to house load), or `EXPORT` (to grid); `POST /api/control/manual-charge`
+was a charge-only alias. Each request was capped by `battery_control_max_charge_kw`
 (charge) or `battery_control_max_discharge_kw` (discharge/export), limited to 30 minutes,
-dropped on restart, and refused at arm time unless its per-direction gate is on — grid charge
-needs `EO_BATTERY_CONTROL_GRID_CHARGE_ENABLED`, discharge needs
+dropped on restart, and refused at arm time unless its per-direction gate was on: grid charge
+used `EO_BATTERY_CONTROL_GRID_CHARGE_ENABLED`, discharge used
 `EO_BATTERY_CONTROL_AUTHORIZE_DISCHARGE` plus `DISCHARGE` in the supported directions, and
-export needs `EO_BATTERY_EXPORT_ENABLED` on top. It changes *what* the loop commands, not
+export used `EO_BATTERY_EXPORT_ENABLED` on top. It changed *what* the loop commanded, not
 *whether* it may: gates, authorization blockers, the 0.5 kW/cycle ramp, and physical
-verification all still apply. `DISCHARGE` declares no grid flow, so any measured export trips
-`unplanned_export`; `EXPORT` declares the export flow so the export bounds are verified.
+verification all still applied. These endpoints and gates are historical and no
+longer exist in the current API/configuration. `DISCHARGE` declared no grid flow, so any
+measured export tripped `unplanned_export`; `EXPORT` declared the export flow so the export
+bounds were verified.
 
 ### Sub-tests
 
@@ -270,7 +274,7 @@ more than `load - pv` exports and correctly trips `unplanned_export`. Prefer a
 window with little or no PV, or add a known resistive load, so cloud movement
 cannot turn a passing test into a spurious fallback.
 
-## Stage 2 — supervised live operation (current, short)
+## Stage 2 — daily-reviewed live operation (done)
 
 Run `EO_MODE=control` continuously with grid charge, discharge, and export
 enabled. Review daily until the data looks boring, then drop to a weekly
@@ -302,11 +306,11 @@ that cut-off.
 entry below; it is fixed rather than deferred, because the bias would have
 skewed a week of savings measurement.
 
-## Stage 3 — unattended live operation
+## Stage 3 — unattended live operation (current)
 
-Same configuration as Stage 2; the only change is the review cadence (weekly,
-not daily). Move as soon as a few days of armed operation look right — see
-[`OPERATIONS.md`](./OPERATIONS.md). Tuning of export spread and grid-charge
+Local MSC is the default, with only bounded `GRID_CHARGE` and `EXPORT` actions
+temporarily taking Remote EMS authority. The API exposes their lifecycle without
+offering manual command or supervised re-entry controls. Review weekly. Tuning of export spread and grid-charge
 margin belongs here, once enough settled data describes a single unchanged
 configuration.
 
@@ -315,11 +319,8 @@ configuration.
 - ~~Physically verified discharge and export (Stage 1).~~ Discharge-to-load
   (PV First), night battery export (ESS First), and daylight PV-surplus export
   (PV First only; ESS First curtails PV even at 4 kW) are characterized.
-- ~~A manual command path for discharge and export.~~ Done:
-  `POST /api/control/manual-command` arms a self-expiring `CHARGE`, `DISCHARGE`, or `EXPORT`
-  request, so checkpoints 1, 2, and 3 can each be scheduled instead of waiting for the planner
-  to independently choose the direction under test. It authorizes nothing; every gate and
-  blocker still applies.
+- Historical attended commissioning used a manual command path. It has been
+  removed from the current API; dated commissioning records remain unchanged.
 - ~~Terminal value for stored energy.~~ Fixed before Stage 2. `optimiser.py`
   derives the salvage price from the horizon's own prices when
   `terminal_soc_salvage_pln_kwh` is left at `0.0`: stored energy is worth the

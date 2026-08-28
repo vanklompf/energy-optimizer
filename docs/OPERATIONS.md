@@ -19,17 +19,12 @@ values that change from the dry-run posture:
 energy_optimizer_mode: control
 energy_optimizer_battery_control_enabled: true
 energy_optimizer_battery_control_grid_charge_enabled: true
-energy_optimizer_battery_control_authorize_discharge: true
 energy_optimizer_battery_export_enabled: true
-energy_optimizer_battery_control_supported_directions: '["FALLBACK","IDLE","CHARGE","DISCHARGE"]'
 ```
 
-`EXPORT` is not a direction; export is `DISCHARGE` plus
-`energy_optimizer_battery_export_enabled`. The ansible-nas role refuses to deploy
-`control` without the enable flag and both watchdog entity IDs, refuses
-`authorize_discharge` without `DISCHARGE` in the supported directions, and
-refuses export without discharge, so a half-configured inventory fails at deploy
-time rather than at the inverter.
+These are the complete battery-control gates. Ordinary battery discharge belongs
+to local Maximum Self Consumption and needs no PvOpti direction gate. Grid charge
+and export are bounded Remote EMS actions; their feature gates are independent.
 
 ```bash
 /mnt/nas/media/code/HomeLab/AnsibleNasConfigs/.cursor/skills/deploy-ansible-nas/deploy-ansible-nas.sh HpeNas energy_optimizer
@@ -42,7 +37,8 @@ watchdog automations are on with `initial_state: true`, and
 off. `/api/status` must report `watchdog_healthy`. After that, leave them that
 way.
 
-The operating and control reserve is **15%** on HpeNas
+The operating reserve, control minimum, and restored local discharge cut-off are
+**15%** on HpeNas
 (`energy_optimizer_battery_soc_min_pct` and
 `energy_optimizer_battery_control_min_soc_pct`); the configured hard floor is
 **10%**. These values match the deployed inventory. The dated Stage 1 notes that
@@ -85,27 +81,11 @@ operation:
 
 ## Lockout recovery
 
-Ordinary control failures retain their automatic cooldown. If a lockout needs an
-interpretable active probe, use the dashboard's **Supervised re-entry** panel or
-`POST /api/control/reentry`; do not clear the lockout and then arm a separate
-manual command. The endpoint serializes the whole operation, observes fresh local
-Maximum Self Consumption telemetry for 30 seconds, rejects abrupt or conflicting
-conditions, arms the bounded command before permitting it to bypass lockout, and
-tags all A/B/A actions with one request ID.
-
-Review the primary failure and prior fallback evidence first. Choose a direction,
-power, and duration with the displayed SoC and grid headroom, explicitly send
-`"attended": true`, and remain present until the command expires. Expiry always
-runs verified fallback, restores local control and configured limits, and leaves a
-non-expiring lockout pending operator acceptance. Baseline rejection changes no
-lockout state. Docker stop and the independent HA watchdog remain the failure
-overrides.
-
-```bash
-curl -X POST http://<host>:8320/api/control/reentry \
-  -H 'content-type: application/json' \
-  -d '{"direction":"CHARGE","target_kw":0.5,"duration_seconds":120,"attended":true}'
-```
+Ordinary failures end the active action, restore `LOCAL_MSC`, and retain their
+automatic cooldown. The dashboard and `/api/status` expose the active action's
+phase and timestamps plus the latest fallback evidence. There is no manual or
+supervised re-entry path. Investigate repeated failures; stopping the container
+is the operator override if an automatic cooldown itself is clearly stale.
 
 ## Residual risk
 
@@ -154,8 +134,8 @@ expected and are not a reason to intervene.
 
 Stage 3 is the same configuration with a weekly review instead of a daily one.
 Move as soon as a few consecutive days armed look right: fallbacks restore
-local control on their own, ordinary lockouts expire, supervised re-entry holds
-await explicit acceptance, daylight export keeps PV on, and
+local control on their own, ordinary lockouts expire, bounded actions return to
+`LOCAL_MSC`, daylight export keeps PV on, and
 settled Pstryk is close enough to the plan that you would rather tune later
 than watch more closely now.
 

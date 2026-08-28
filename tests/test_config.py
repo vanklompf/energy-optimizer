@@ -11,13 +11,13 @@ def test_derived_efficiencies_and_soc(monkeypatch) -> None:
     monkeypatch.setenv("EO_BATTERY_ROUND_TRIP_EFFICIENCY", "0.9")
     monkeypatch.setenv("EO_BATTERY_CAPACITY_KWH", "18.08")
     monkeypatch.setenv("EO_BATTERY_SOC_MIN_PCT", "20")
-    monkeypatch.setenv("EO_BATTERY_SOC_MAX_PCT", "98")
+    monkeypatch.setenv("EO_BATTERY_SOC_MAX_PCT", "100")
     s = Settings(db=":memory:")
     assert abs(s.eta_charge - math.sqrt(0.9)) < 1e-9
     assert abs(s.eta_discharge - math.sqrt(0.9)) < 1e-9
     assert abs(s.soc_min_kwh - 18.08 * 0.20) < 1e-9
     assert abs(s.hard_soc_min_kwh - 0.0) < 1e-9
-    assert abs(s.soc_max_kwh - 18.08 * 0.98) < 1e-9
+    assert abs(s.soc_max_kwh - 18.08) < 1e-9
 
 
 def test_step_hours() -> None:
@@ -47,7 +47,7 @@ def test_battery_soc_thresholds_must_be_ordered() -> None:
             db=":memory:",
             battery_hard_soc_min_pct=20,
             battery_soc_min_pct=15,
-            battery_soc_max_pct=98,
+            battery_soc_max_pct=100,
         )
 
 
@@ -96,15 +96,16 @@ def test_battery_control_defaults_are_non_actuating() -> None:
     assert s.battery_actuation_live is False
     assert s.battery_export_enabled is False
     assert s.battery_control_grid_charge_enabled is False
-    assert s.battery_control_authorize_discharge is False
-    assert "DISCHARGE" not in s.battery_control_supported_directions
+    assert "battery_control_authorize_discharge" not in Settings.model_fields
+    assert "battery_control_supported_directions" not in Settings.model_fields
     assert s.battery_control_remote_ems_switch_entity == (
         "switch.sigen_plant_remote_ems_controlled_by_home_assistant"
     )
     assert s.battery_control_mode_select_entity == ("select.sigen_plant_remote_ems_control_mode")
     assert s.battery_control_mode_standby == "Standby"
     assert s.battery_control_mode_charge_grid_first == "Command Charging (Grid First)"
-    assert s.battery_control_discharge_command_mode == "Command Discharging (PV First)"
+    assert "battery_control_discharge_command_mode" not in Settings.model_fields
+    assert "battery_control_max_power_step_kw" not in Settings.model_fields
     assert s.battery_control_export_command_mode == "Command Discharging (ESS First)"
     assert s.battery_control_export_pv_command_mode == "Command Discharging (PV First)"
     assert s.terminal_soc_salvage_auto is True
@@ -112,7 +113,9 @@ def test_battery_control_defaults_are_non_actuating() -> None:
     assert s.battery_control_local_charge_limit_kw == 8.8
     assert s.battery_control_local_discharge_limit_kw == 9.6
     assert s.battery_control_local_charge_cutoff_pct == 100.0
-    assert s.battery_control_local_discharge_cutoff_pct == 0.0
+    assert s.battery_control_local_discharge_cutoff_pct == 15.0
+    assert s.battery_soc_max_pct == 100.0
+    assert s.battery_control_max_soc_pct == 100.0
     assert s.battery_control_standby_neutral_band_kw == 0.12
     assert s.battery_control_physical_verify_timeout_seconds >= 15.0
     # Planner feasibility flags must stay independent of physical actuation gates.
@@ -127,7 +130,7 @@ def _armed_control_kwargs(**overrides: object) -> dict[str, object]:
         "mode": "control",
         "battery_control_enabled": True,
         "battery_control_grid_charge_enabled": True,
-        "battery_control_supported_directions": ["FALLBACK", "IDLE", "CHARGE"],
+        "battery_export_enabled": True,
     }
     base.update(overrides)
     return base
@@ -153,18 +156,12 @@ def test_control_mode_requires_enabled_gate() -> None:
         ("battery_control_mode_charge_grid_first", "Not A Real Mode", "mode|option"),
         ("battery_control_fallback_mode", "Unknown", "fallback|Unknown|mode"),
         ("battery_control_command_mode", "Standby", "command.*fallback|distinct|identical"),
-        (
-            "battery_control_discharge_command_mode",
-            "Command Charging (Grid First)",
-            "discharging mode",
-        ),
         ("battery_control_export_command_mode", "Maximum Self Consumption", "discharging mode"),
         (
             "battery_control_export_pv_command_mode",
             "Maximum Self Consumption",
             "discharging mode",
         ),
-        ("battery_control_discharge_command_mode", "Unknown", "mode|Unknown|option"),
         ("battery_control_max_charge_kw", 0.0, "charge.*kw|positive|non.?positive"),
         ("battery_control_max_discharge_kw", -1.0, "discharge.*kw|positive|non.?positive"),
         ("battery_control_physical_verify_timeout_seconds", 14.9, "15|physical|verify"),
@@ -173,7 +170,7 @@ def test_control_mode_requires_enabled_gate() -> None:
         ("battery_control_max_grid_export_kw", 100.0, "export.*limit|capability|site|inverter"),
         (
             "battery_control_min_soc_pct",
-            99.0,
+            101.0,
             "SoC|soc|ordered|reserve|maximum|minimum",
         ),
     ],
@@ -189,20 +186,11 @@ def test_battery_control_startup_rejects_invalid_config(
         Settings(**kwargs)  # type: ignore[arg-type]
 
 
-def test_battery_control_rejects_unknown_supported_direction() -> None:
-    with pytest.raises(ValueError, match="supported.direction"):
-        Settings(
-            **_armed_control_kwargs(  # type: ignore[arg-type]
-                battery_control_supported_directions=["FALLBACK", "IDLE", "TELEPORT"],
-            )
-        )
+def test_direction_gates_use_canonical_environment_names(monkeypatch) -> None:
+    monkeypatch.setenv("EO_BATTERY_CONTROL_GRID_CHARGE_ENABLED", "true")
+    monkeypatch.setenv("EO_BATTERY_EXPORT_ENABLED", "true")
 
+    settings = Settings(db=":memory:")
 
-def test_authorize_discharge_requires_discharge_in_allowlist() -> None:
-    with pytest.raises(ValueError, match="DISCHARGE|authorize_discharge|supported"):
-        Settings(
-            **_armed_control_kwargs(  # type: ignore[arg-type]
-                battery_control_authorize_discharge=True,
-                battery_control_supported_directions=["FALLBACK", "IDLE", "CHARGE"],
-            )
-        )
+    assert settings.battery_control_grid_charge_enabled is True
+    assert settings.battery_export_enabled is True

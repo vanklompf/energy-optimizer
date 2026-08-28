@@ -52,18 +52,11 @@ def build_scheduler(service: Service) -> AsyncIOScheduler:
 
         return _run
 
-    async def _battery_fallback(reason: str) -> None:
-        try:
-            await service.fallback_battery(reason)
-        except Exception:  # pragma: no cover - defensive
-            logger.exception("battery fallback failed (%s)", reason)
-
     async def _collect() -> None:
         try:
             await service.collect_telemetry()
         except Exception:  # pragma: no cover - defensive
             logger.exception("collect_telemetry job failed")
-            await _battery_fallback("collect_telemetry_failed")
 
     async def _prices() -> None:
         try:
@@ -90,7 +83,16 @@ def build_scheduler(service: Service) -> AsyncIOScheduler:
                     await service.control_ev_charging()
             except Exception:  # pragma: no cover
                 logger.exception("EV control job failed")
-                await _battery_fallback("ev_control_failed")
+
+    async def _run_battery_control(context: str) -> None:
+        try:
+            await service.control_battery()
+        except Exception:  # pragma: no cover
+            logger.exception("%s battery control failed; restoring local control", context)
+            try:
+                await service.fallback_battery(f"{context}_exception")
+            except Exception:
+                logger.exception("%s battery control exception fallback failed", context)
 
     async def _battery_control() -> None:
         local_now = dt.datetime.now(tz=dt.UTC)
@@ -98,11 +100,7 @@ def build_scheduler(service: Service) -> AsyncIOScheduler:
             # The optimiser is due at the same instant; let its fresh-plan pipeline lead.
             await asyncio.sleep(0.05)
         async with plan_pipeline_lock:
-            try:
-                await service.control_battery()
-            except Exception:  # pragma: no cover
-                logger.exception("battery control job failed")
-                await _battery_fallback("battery_control_failed")
+            await _run_battery_control("control_job")
 
     async def _battery_heartbeat() -> None:
         try:
@@ -126,14 +124,8 @@ def build_scheduler(service: Service) -> AsyncIOScheduler:
                     await service.control_ev_charging()
             except Exception:  # pragma: no cover
                 logger.exception("post-optimise EV control failed")
-            if failed:
-                await _battery_fallback("optimise_failed")
-            else:
-                try:
-                    await service.control_battery()
-                except Exception:  # pragma: no cover
-                    logger.exception("post-optimise battery control failed")
-                    await _battery_fallback("post_optimise_battery_control_failed")
+            if not failed:
+                await _run_battery_control("post_optimise")
 
     async def _bootstrap() -> None:
         async with plan_pipeline_lock, ev_pipeline_lock:
@@ -153,14 +145,8 @@ def build_scheduler(service: Service) -> AsyncIOScheduler:
                     await service.control_ev_charging()
             except Exception:  # pragma: no cover
                 logger.exception("post-bootstrap EV control failed")
-            if failed:
-                await _battery_fallback("bootstrap_failed")
-            else:
-                try:
-                    await service.control_battery()
-                except Exception:  # pragma: no cover
-                    logger.exception("post-bootstrap battery control failed")
-                    await _battery_fallback("post_bootstrap_battery_control_failed")
+            if not failed:
+                await _run_battery_control("post_bootstrap")
 
     # One-shot backfill at startup (no trigger => runs once, immediately) so reports and
     # the price chart have history right away rather than only after live collection.

@@ -16,6 +16,7 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     Float,
+    Integer,
     String,
     UniqueConstraint,
     create_engine,
@@ -237,6 +238,40 @@ class ControllerLease(Base):
     acquired_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     renewed_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     expires_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True))
+
+
+class BatteryActionRow(Base):
+    """Durable, bounded planner action. Exactly one row may own an interval."""
+
+    __tablename__ = "battery_actions"
+    __table_args__ = (
+        UniqueConstraint("interval_start", name="uq_battery_actions_interval_start"),
+    )
+
+    action_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    interval_start: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), index=True)
+    interval_end: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True))
+    source_run_id: Mapped[str] = mapped_column(String(64))
+    kind: Mapped[str] = mapped_column(String(24))
+    status: Mapped[str] = mapped_column(String(24), default="QUEUED", index=True)
+    requested_power_kw: Mapped[float] = mapped_column(Float)
+    target_energy_kwh: Mapped[float] = mapped_column(Float)
+    cutoff_soc_pct: Mapped[float] = mapped_column(Float)
+    delivered_energy_kwh: Mapped[float] = mapped_column(Float, default=0.0)
+    initial_soc_pct: Mapped[float | None] = mapped_column(Float)
+    last_soc_pct: Mapped[float | None] = mapped_column(Float)
+    last_power_kw: Mapped[float | None] = mapped_column(Float)
+    last_sample_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    restore_terminal_status: Mapped[str | None] = mapped_column(String(24))
+    reason: Mapped[str | None] = mapped_column(SAText)
+    failure_reason: Mapped[str | None] = mapped_column(SAText)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    started_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    active_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    restore_started_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    terminal_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Store:

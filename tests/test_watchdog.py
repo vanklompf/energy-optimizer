@@ -27,10 +27,10 @@ def _settings() -> Settings:
         battery_control_local_charge_limit_kw=8.8,
         battery_control_local_discharge_limit_kw=9.6,
         battery_control_local_charge_cutoff_pct=100.0,
-        battery_control_local_discharge_cutoff_pct=0.0,
+        battery_control_local_discharge_cutoff_pct=15.0,
         battery_control_heartbeat_expiry_seconds=60.0,
-        battery_soc_min_pct=20.0,
-        battery_soc_max_pct=98.0,
+        battery_soc_min_pct=15.0,
+        battery_soc_max_pct=100.0,
         battery_round_trip_efficiency=0.90,
         degradation_cost_pln_per_kwh=0.05,
         site_import_limit_kw=14.0,
@@ -76,7 +76,7 @@ def test_fake_watchdog_fallback_on_heartbeat_expiry_uses_configured_restores() -
         for call in watchdog.service_calls
         if call[0] == "number" and call[1] == "set_value"
     ]
-    assert values == [8.8, 9.6, 100.0, 0.0]
+    assert values == [8.8, 9.6, 100.0, 15.0]
     assert (
         "switch",
         "turn_off",
