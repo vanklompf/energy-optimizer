@@ -74,6 +74,17 @@ def test_native_transition_discharges_only_to_operating_reserve() -> None:
     assert result.grid_import_kwh == pytest.approx(5.0 - math.sqrt(0.9))
 
 
+def test_native_spill_penalty_is_not_reported_as_economic_cost() -> None:
+    result = optimise_modes(
+        [interval(0, pv_energy_kwh=5.0, price_is_real=False)],
+        9.8,
+        params(allow_battery_export=False, allow_grid_charging=False),
+    )
+    assert result.status == "optimal"
+    assert result.steps[0].mode is Mode.LOCAL_MSC
+    assert result.objective_pln == pytest.approx(result.steps[0].expected_cost_pln)
+
+
 def test_transition_respects_site_limit_and_reports_shortfall() -> None:
     result = predict_transition(
         soc_start_kwh=2.0,
