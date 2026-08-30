@@ -151,27 +151,29 @@ def _plan_step_dict(
     dt_hours = s.dt_hours
     divisor = dt_hours if dt_hours > 0 else 1.0
     ev_charge_kwh = s.ev_charge_kwh
+    try:
+        reason_codes = json.loads(s.reason_codes) if s.reason_codes else []
+    except json.JSONDecodeError:
+        reason_codes = []
     return {
         "interval_start": _iso(s.interval_start),
         "dt_hours": dt_hours,
-        "pv_to_load_kwh": s.pv_to_load_kwh,
-        "pv_to_battery_kwh": s.pv_to_battery_kwh,
-        "pv_to_grid_kwh": s.pv_to_grid_kwh,
-        "grid_to_load_kwh": s.grid_to_load_kwh,
-        "grid_to_battery_kwh": s.grid_to_battery_kwh,
-        "battery_to_load_kwh": s.battery_to_load_kwh,
-        "battery_to_grid_kwh": s.battery_to_grid_kwh,
-        "curtail_kwh": s.curtail_kwh,
+        "mode": s.planner_mode,
+        "commanded_battery_kwh": s.commanded_battery_kwh,
+        "battery_charge_kwh": s.battery_charge_kwh,
+        "battery_discharge_kwh": s.battery_discharge_kwh,
+        "grid_import_kwh": s.grid_import_kwh,
+        "grid_export_kwh": s.grid_export_kwh,
+        "soc_kwh_end": s.soc_kwh_end,
         "soc_pct_end": s.soc_pct_end,
-        "marginal_value": s.marginal_value,
+        "expected_cost_pln": s.expected_cost_pln,
+        "reason_codes": reason_codes,
         "ev_charge_kwh": ev_charge_kwh,
         "ev_planned_on": s.ev_planned_on,
-        # Plan flows are stored as interval energies. Expose average terminal power
-        # for charts and control-oriented displays while preserving the raw flows.
-        "grid_import_kw": (s.grid_to_load_kwh + s.grid_to_battery_kwh / eta_charge) / divisor,
-        "grid_export_kw": (s.pv_to_grid_kwh + s.battery_to_grid_kwh * eta_discharge) / divisor,
-        "battery_charge_kw": (s.pv_to_battery_kwh + s.grid_to_battery_kwh) / divisor,
-        "battery_discharge_kw": (s.battery_to_load_kwh + s.battery_to_grid_kwh) / divisor,
+        "grid_import_kw": s.grid_import_kwh / divisor,
+        "grid_export_kw": s.grid_export_kwh / divisor,
+        "battery_charge_kw": s.battery_charge_kwh / divisor,
+        "battery_discharge_kw": s.battery_discharge_kwh / divisor,
         "ev_charge_kw": ev_charge_kwh / divisor,
     }
 

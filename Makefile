@@ -4,7 +4,7 @@
 COMPOSE_DEV := docker compose -f compose.dev.yml
 IMAGE := energy-optimizer
 
-.PHONY: help build build-dev up down logs dev test lint typecheck fe-build shell clean
+.PHONY: help build build-dev up down logs dev test replay lint typecheck fe-build shell clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -30,6 +30,9 @@ dev: ## Run the hot-reloading dev server
 
 test: build-dev ## Run the test suite in Docker
 	$(COMPOSE_DEV) run --rm --no-deps app pytest -q
+
+replay: build-dev ## Run deterministic non-actuating economic replay tests
+	$(COMPOSE_DEV) run --rm --no-deps app pytest -q tests/test_replay.py
 
 lint: build-dev ## Run ruff in Docker
 	$(COMPOSE_DEV) run --rm --no-deps app ruff check src tests

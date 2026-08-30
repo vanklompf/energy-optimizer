@@ -8,6 +8,8 @@ timezone-aware UTC datetimes.
 from __future__ import annotations
 
 import datetime as dt
+import json
+import math
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -22,6 +24,7 @@ from sqlalchemy import (
     UniqueConstraint,
     create_engine,
     inspect,
+    text,
 )
 from sqlalchemy import (
     Text as SAText,
@@ -29,7 +32,7 @@ from sqlalchemy import (
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def utcnow() -> dt.datetime:
@@ -143,6 +146,17 @@ class PlanStep(Base):
     run_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     interval_start: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
     dt_hours: Mapped[float] = mapped_column(Float)
+    planner_mode: Mapped[str] = mapped_column(String(16), default="LOCAL_MSC")
+    commanded_battery_kwh: Mapped[float] = mapped_column(Float, default=0.0)
+    battery_charge_kwh: Mapped[float] = mapped_column(Float, default=0.0)
+    battery_discharge_kwh: Mapped[float] = mapped_column(Float, default=0.0)
+    grid_import_kwh: Mapped[float] = mapped_column(Float, default=0.0)
+    grid_export_kwh: Mapped[float] = mapped_column(Float, default=0.0)
+    soc_kwh_end: Mapped[float] = mapped_column(Float, default=0.0)
+    expected_cost_pln: Mapped[float] = mapped_column(Float, default=0.0)
+    reason_codes: Mapped[str | None] = mapped_column(SAText)
+    # Retained for the lifetime of existing SQLite databases. New planner code does not
+    # infer or expose these source-attribution columns.
     pv_to_load_kwh: Mapped[float] = mapped_column(Float, default=0.0)
     pv_to_battery_kwh: Mapped[float] = mapped_column(Float, default=0.0)
     pv_to_grid_kwh: Mapped[float] = mapped_column(Float, default=0.0)
@@ -289,6 +303,9 @@ class Store:
             metadata = session.get(SchemaMetadata, "schema")
             if metadata is None:
                 session.add(SchemaMetadata(key="schema", version=SCHEMA_VERSION))
+            elif metadata.version == 1:
+                _migrate_v1_to_v2(session)
+                metadata.version = SCHEMA_VERSION
             elif metadata.version != SCHEMA_VERSION:
                 raise RuntimeError(
                     f"unsupported database schema {metadata.version}; expected {SCHEMA_VERSION}"
@@ -306,6 +323,57 @@ class Store:
         finally:
             session.close()
 
+
+def _migrate_v1_to_v2(session: Session) -> None:
+    """Add mode-level plan columns while retaining historical flow columns."""
+    additions = (
+        "planner_mode VARCHAR(16) NOT NULL DEFAULT 'LOCAL_MSC'",
+        "commanded_battery_kwh FLOAT NOT NULL DEFAULT 0.0",
+        "battery_charge_kwh FLOAT NOT NULL DEFAULT 0.0",
+        "battery_discharge_kwh FLOAT NOT NULL DEFAULT 0.0",
+        "grid_import_kwh FLOAT NOT NULL DEFAULT 0.0",
+        "grid_export_kwh FLOAT NOT NULL DEFAULT 0.0",
+        "soc_kwh_end FLOAT NOT NULL DEFAULT 0.0",
+        "expected_cost_pln FLOAT NOT NULL DEFAULT 0.0",
+        "reason_codes TEXT",
+    )
+    existing = {
+        row[1] for row in session.execute(text("PRAGMA table_info(plan_steps)")).all()
+    }
+    for definition in additions:
+        column = definition.split()[0]
+        if column not in existing:
+            session.execute(text(f"ALTER TABLE plan_steps ADD COLUMN {definition}"))
+    config_row = session.execute(
+        text("SELECT values_json FROM site_configurations ORDER BY effective_at DESC LIMIT 1")
+    ).scalar_one_or_none()
+    config = json.loads(config_row) if config_row else {}
+    eta = math.sqrt(float(config.get("battery_round_trip_efficiency", 1.0)))
+    capacity = float(config.get("battery_capacity_kwh", 0.0))
+    session.execute(
+        text(
+            """
+            UPDATE plan_steps SET
+                planner_mode = CASE
+                    WHEN grid_to_battery_kwh > 0 THEN 'GRID_CHARGE'
+                    WHEN battery_to_grid_kwh > 0 THEN 'EXPORT'
+                    ELSE 'LOCAL_MSC'
+                END,
+                commanded_battery_kwh = CASE
+                    WHEN grid_to_battery_kwh > 0 THEN grid_to_battery_kwh
+                    WHEN battery_to_grid_kwh > 0
+                        THEN battery_to_load_kwh + battery_to_grid_kwh
+                    ELSE 0
+                END,
+                battery_charge_kwh = pv_to_battery_kwh + grid_to_battery_kwh,
+                battery_discharge_kwh = battery_to_load_kwh + battery_to_grid_kwh,
+                grid_import_kwh = grid_to_load_kwh + grid_to_battery_kwh / :eta,
+                grid_export_kwh = pv_to_grid_kwh + battery_to_grid_kwh * :eta,
+                soc_kwh_end = soc_pct_end * :capacity / 100.0
+            """
+        ),
+        {"eta": eta, "capacity": capacity},
+    )
 
 def _make_engine(db_path: str, echo: bool = False) -> Engine:
     connect_args = {"check_same_thread": False, "timeout": 30}

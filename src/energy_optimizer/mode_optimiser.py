@@ -1,0 +1,597 @@
+"""Compact rolling-horizon optimiser for controllable battery modes.
+
+Battery charge and discharge energies are measured on the SoC side. Grid exchange is
+measured at the meter. Ordinary local dispatch is an approximation of Sigen Maximum Self
+Consumption and is corrected from measured SoC on every planning cycle.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass, field
+from enum import StrEnum
+
+import pulp
+
+logger = logging.getLogger(__name__)
+
+
+class Mode(StrEnum):
+    LOCAL_MSC = "LOCAL_MSC"
+    GRID_CHARGE = "GRID_CHARGE"
+    EXPORT = "EXPORT"
+
+
+@dataclass(frozen=True, slots=True)
+class ModeIntervalInput:
+    interval_start: str
+    dt_hours: float
+    pv_energy_kwh: float
+    load_energy_kwh: float
+    buy_price: float
+    sell_price: float
+    price_is_real: bool = True
+    ev_available: bool = False
+    ev_required_soon: bool = False
+    ev_opportunistic_allowed: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class ModeOptimiserParams:
+    battery_capacity_kwh: float
+    soc_min_kwh: float
+    battery_hard_min_kwh: float
+    soc_max_kwh: float
+    max_charge_kw: float
+    max_discharge_kw: float
+    eta_charge: float
+    eta_discharge: float
+    site_import_limit_kw: float
+    site_export_limit_kw: float
+    inverter_limit_kw: float | None
+    degradation_cost_pln_per_kwh: float
+    import_price_adjustment_pln_kwh: float = 0.0
+    allow_battery_export: bool = True
+    allow_grid_charging: bool = True
+    activation_margin_pln_kwh: float = 0.0
+    grid_charge_margin_pln_kwh: float = 0.0
+    minimum_export_spread_pln_kwh: float = 0.0
+    minimum_action_power_kw: float = 0.12
+    terminal_soc_salvage_pln_kwh: float = 0.0
+    terminal_soc_salvage_auto: bool = False
+    preserve_terminal_soc: bool = False
+    ev_charge_power_kw: float = 0.0
+    ev_target_slots: int = 0
+    ev_minimum_slots: int = 0
+    ev_early_start_value_pln_per_hour: float = 10.0
+    ev_opportunistic_terminal_soc_kwh: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class NativeTransition:
+    soc_kwh_end: float
+    battery_charge_kwh: float
+    battery_discharge_kwh: float
+    grid_import_kwh: float
+    grid_export_kwh: float
+    spill_kwh: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class ModeStepResult:
+    interval_start: str
+    dt_hours: float
+    mode: Mode
+    commanded_battery_kwh: float
+    battery_charge_kwh: float
+    battery_discharge_kwh: float
+    grid_import_kwh: float
+    grid_export_kwh: float
+    soc_kwh_end: float
+    soc_pct_end: float
+    expected_cost_pln: float
+    ev_charge_kwh: float = 0.0
+    ev_minimum_charge_kwh: float = 0.0
+    ev_opportunistic_charge_kwh: float = 0.0
+    reason_codes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ModeOptimiseResult:
+    status: str
+    objective_pln: float | None
+    steps: list[ModeStepResult] = field(default_factory=list)
+    solve_ms: float = 0.0
+    solver: str = "unknown"
+
+
+def predict_transition(
+    *,
+    soc_start_kwh: float,
+    net_demand_kwh: float,
+    dt_hours: float,
+    mode: Mode,
+    commanded_battery_kwh: float,
+    params: ModeOptimiserParams,
+) -> NativeTransition:
+    """Predict one interval without source attribution or solver state."""
+    if dt_hours <= 0:
+        raise ValueError("dt_hours must be positive")
+    soc = min(params.battery_capacity_kwh, max(params.battery_hard_min_kwh, soc_start_kwh))
+    upper_soc = min(params.battery_capacity_kwh, params.soc_max_kwh)
+    floor = min(soc, params.soc_min_kwh)
+    charge = discharge = 0.0
+
+    if mode is Mode.LOCAL_MSC:
+        if net_demand_kwh < 0:
+            surplus = -net_demand_kwh
+            charge = min(
+                surplus * params.eta_charge,
+                params.max_charge_kw * dt_hours,
+                max(0.0, upper_soc - soc),
+            )
+            exchange = net_demand_kwh + charge / params.eta_charge
+        else:
+            discharge = min(
+                net_demand_kwh / params.eta_discharge,
+                params.max_discharge_kw * dt_hours,
+                max(0.0, soc - floor),
+            )
+            exchange = net_demand_kwh - discharge * params.eta_discharge
+    elif mode is Mode.GRID_CHARGE:
+        charge = min(
+            max(0.0, commanded_battery_kwh),
+            params.max_charge_kw * dt_hours,
+            max(0.0, params.soc_max_kwh - soc),
+        )
+        exchange = net_demand_kwh + charge / params.eta_charge
+    else:
+        discharge = min(
+            max(0.0, commanded_battery_kwh),
+            params.max_discharge_kw * dt_hours,
+            max(0.0, soc - floor),
+        )
+        exchange = net_demand_kwh - discharge * params.eta_discharge
+
+    import_cap = params.site_import_limit_kw * dt_hours
+    export_cap = params.site_export_limit_kw * dt_hours
+    if params.inverter_limit_kw is not None:
+        import_cap = min(import_cap, params.inverter_limit_kw * dt_hours)
+        export_cap = min(export_cap, params.inverter_limit_kw * dt_hours)
+    spill = 0.0
+    if exchange > import_cap:
+        spill = exchange - import_cap
+        if mode is Mode.GRID_CHARGE:
+            reduction = min(charge, spill * params.eta_charge)
+            charge -= reduction
+            exchange -= reduction / params.eta_charge
+    elif exchange < -export_cap:
+        spill = -exchange - export_cap
+        if mode is Mode.EXPORT:
+            reduction = min(discharge, spill / params.eta_discharge)
+            discharge -= reduction
+            exchange += reduction * params.eta_discharge
+
+    return NativeTransition(
+        soc_kwh_end=soc + charge - discharge,
+        battery_charge_kwh=charge,
+        battery_discharge_kwh=discharge,
+        grid_import_kwh=min(import_cap, max(0.0, exchange)),
+        grid_export_kwh=min(export_cap, max(0.0, -exchange)),
+        spill_kwh=spill,
+    )
+
+
+def terminal_salvage_price(
+    params: ModeOptimiserParams, intervals: list[ModeIntervalInput]
+) -> float:
+    """Value of terminal stored energy using the established cheapest-real-import rule."""
+    if params.terminal_soc_salvage_pln_kwh:
+        return params.terminal_soc_salvage_pln_kwh
+    if not params.terminal_soc_salvage_auto:
+        return 0.0
+    buys = [
+        interval.buy_price + params.import_price_adjustment_pln_kwh
+        for interval in intervals
+        if interval.price_is_real
+    ]
+    if not buys:
+        return 0.0
+    return max(
+        0.0, min(buys) * params.eta_discharge - params.degradation_cost_pln_per_kwh
+    )
+
+
+def optimise_modes(
+    intervals: list[ModeIntervalInput],
+    soc_start_kwh: float,
+    params: ModeOptimiserParams,
+    *,
+    solver: pulp.LpSolver | None = None,
+    msg: bool = False,
+) -> ModeOptimiseResult:
+    """Solve the rolling horizon with only local, grid-charge, and export decisions."""
+    if not intervals or any(interval.dt_hours <= 0 for interval in intervals):
+        return ModeOptimiseResult(status="error", objective_pln=None, solver="none")
+
+    started = time.perf_counter()
+    problem = pulp.LpProblem("mode_energy_optimizer", pulp.LpMinimize)
+    soc: list[pulp.LpVariable] = []
+    local_charge: list[pulp.LpVariable] = []
+    local_discharge: list[pulp.LpVariable] = []
+    grid_charge: list[pulp.LpVariable] = []
+    export_discharge: list[pulp.LpVariable] = []
+    grid_import: list[pulp.LpVariable] = []
+    grid_export: list[pulp.LpVariable] = []
+    grid_charge_mode: list[pulp.LpVariable] = []
+    export_mode: list[pulp.LpVariable] = []
+    ev_minimum: list[pulp.LpVariable] = []
+    ev_opportunistic: list[pulp.LpVariable] = []
+    native_limiter: list[pulp.LpVariable] = []
+    reserve_available: list[pulp.LpVariable | float] = []
+
+    def variable(name: str, index: int, upper: float | None = None) -> pulp.LpVariable:
+        return pulp.LpVariable(f"{name}_{index}", lowBound=0, upBound=upper)
+
+    for i, interval in enumerate(intervals):
+        dt_h = interval.dt_hours
+        ev_energy = params.ev_charge_power_kw * dt_h
+        has_real_future = any(item.price_is_real for item in intervals[i + 1 :])
+        can_grid_charge = (
+            params.allow_grid_charging
+            and interval.price_is_real
+            and has_real_future
+            and interval.pv_energy_kwh <= interval.load_energy_kwh + ev_energy + 1e-9
+        )
+        can_export = params.allow_battery_export and interval.price_is_real
+        soc.append(
+            pulp.LpVariable(
+                f"soc_{i}",
+                lowBound=params.battery_hard_min_kwh,
+                upBound=min(params.battery_capacity_kwh, params.soc_max_kwh),
+            )
+        )
+        local_charge.append(variable("local_charge", i, params.max_charge_kw * dt_h))
+        local_discharge.append(variable("local_discharge", i, params.max_discharge_kw * dt_h))
+        grid_charge.append(variable("grid_charge", i, params.max_charge_kw * dt_h))
+        export_discharge.append(variable("export_discharge", i, params.max_discharge_kw * dt_h))
+        grid_import.append(variable("grid_import", i, params.site_import_limit_kw * dt_h))
+        grid_export.append(variable("grid_export", i, params.site_export_limit_kw * dt_h))
+        grid_charge_mode.append(
+            pulp.LpVariable(f"grid_charge_mode_{i}", cat="Binary")
+            if can_grid_charge
+            else _zero("grid_charge_mode", i)
+        )
+        export_mode.append(
+            pulp.LpVariable(f"export_mode_{i}", cat="Binary")
+            if can_export
+            else _zero("export_mode", i)
+        )
+        ev_minimum.append(
+            pulp.LpVariable(f"ev_minimum_{i}", cat="Binary")
+            if interval.ev_available
+            and interval.ev_required_soon
+            and params.ev_charge_power_kw > 0
+            and params.ev_minimum_slots > 0
+            else _zero("ev_minimum", i)
+        )
+        ev_opportunistic.append(
+            pulp.LpVariable(f"ev_opportunistic_{i}", cat="Binary")
+            if interval.ev_available
+            and interval.ev_opportunistic_allowed
+            and params.ev_charge_power_kw > 0
+            and params.ev_target_slots > params.ev_minimum_slots
+            else _zero("ev_opportunistic", i)
+        )
+        native_limiter.append(pulp.LpVariable(f"native_limiter_{i}", cat="Binary"))
+        if i == 0:
+            reserve_available.append(max(0.0, soc_start_kwh - params.soc_min_kwh))
+        else:
+            reserve_available.append(variable("reserve_available", i))
+
+    salvage = terminal_salvage_price(params, intervals)
+    objective_terms: list[pulp.LpAffineExpression] = []
+
+    for i, interval in enumerate(intervals):
+        dt_h = interval.dt_hours
+        ev_energy = params.ev_charge_power_kw * dt_h
+        ev_on = ev_minimum[i] + ev_opportunistic[i]
+        local_mode = 1 - grid_charge_mode[i] - export_mode[i]
+        previous = soc_start_kwh if i == 0 else soc[i - 1]
+        max_energy = max(
+            params.battery_capacity_kwh,
+            params.site_import_limit_kw * dt_h,
+            params.site_export_limit_kw * dt_h,
+            interval.pv_energy_kwh + interval.load_energy_kwh + ev_energy,
+            1.0,
+        )
+        big_m = 4.0 * max_energy + params.battery_capacity_kwh
+        net_demand = interval.load_energy_kwh + ev_energy * ev_on - interval.pv_energy_kwh
+
+        problem += grid_charge_mode[i] + export_mode[i] <= 1, f"one_mode_{i}"
+        problem += local_charge[i] <= params.max_charge_kw * dt_h * local_mode
+        problem += local_discharge[i] <= params.max_discharge_kw * dt_h * local_mode
+        problem += grid_charge[i] <= params.max_charge_kw * dt_h * grid_charge_mode[i]
+        problem += export_discharge[i] <= params.max_discharge_kw * dt_h * export_mode[i]
+        problem += grid_charge[i] >= params.minimum_action_power_kw * dt_h * grid_charge_mode[i]
+        problem += (
+            export_discharge[i]
+            >= params.minimum_action_power_kw * dt_h * export_mode[i]
+        )
+        problem += (
+            soc[i]
+            == previous
+            + local_charge[i]
+            + grid_charge[i]
+            - local_discharge[i]
+            - export_discharge[i]
+        ), f"soc_balance_{i}"
+        reserve_floor = min(soc_start_kwh, params.soc_min_kwh)
+        problem += soc[i] >= reserve_floor, f"operating_reserve_{i}"
+        available = reserve_available[i]
+        if i > 0:
+            above_reserve = pulp.LpVariable(f"above_reserve_{i}", cat="Binary")
+            reserve_gap = previous - params.soc_min_kwh
+            problem += available >= reserve_gap
+            problem += available <= reserve_gap + big_m * (1 - above_reserve)
+            problem += available <= big_m * above_reserve
+            problem += reserve_gap <= big_m * above_reserve
+            problem += reserve_gap >= -big_m * (1 - above_reserve)
+        problem += (
+            local_discharge[i] + export_discharge[i] <= available
+        ), f"discharge_above_reserve_{i}"
+        problem += (
+            soc[i]
+            <= params.soc_max_kwh + big_m * (1 - grid_charge_mode[i])
+        ), f"grid_charge_ceiling_{i}"
+
+        # Aggregate meter balance in local mode.
+        local_exchange = (
+            grid_import[i]
+            - grid_export[i]
+            - net_demand
+            - local_charge[i] / params.eta_charge
+            + local_discharge[i] * params.eta_discharge
+        )
+        problem += local_exchange <= big_m * (1 - local_mode)
+        problem += local_exchange >= -big_m * (1 - local_mode)
+
+        # One limiter binary selects whether forecast energy/power or available capacity
+        # binds native dispatch. The old optimiser required six such binaries plus
+        # separate charge and grid-direction binaries per interval.
+        for ev_state in (0, 1):
+            inactive = (
+                grid_charge_mode[i]
+                + export_mode[i]
+                + (ev_on if ev_state == 0 else 1 - ev_on)
+            )
+            fixed_net = interval.load_energy_kwh + ev_energy * ev_state - interval.pv_energy_kwh
+            if fixed_net >= 0:
+                fixed_discharge = min(
+                    fixed_net / params.eta_discharge,
+                    params.max_discharge_kw * dt_h,
+                )
+                problem += local_charge[i] <= big_m * inactive
+                problem += grid_export[i] <= big_m * inactive
+                problem += local_discharge[i] <= fixed_discharge + big_m * inactive
+                problem += (
+                    local_discharge[i]
+                    >= fixed_discharge
+                    - big_m * (1 - native_limiter[i])
+                    - big_m * inactive
+                )
+                problem += (
+                    local_discharge[i]
+                    >= available
+                    - big_m * native_limiter[i]
+                    - big_m * inactive
+                )
+            else:
+                fixed_charge = min(
+                    -fixed_net * params.eta_charge,
+                    params.max_charge_kw * dt_h,
+                )
+                problem += local_discharge[i] <= big_m * inactive
+                problem += grid_import[i] <= big_m * inactive
+                problem += local_charge[i] <= fixed_charge + big_m * inactive
+                problem += (
+                    local_charge[i]
+                    >= fixed_charge
+                    - big_m * (1 - native_limiter[i])
+                    - big_m * inactive
+                )
+                problem += (
+                    local_charge[i]
+                    >= min(params.battery_capacity_kwh, params.soc_max_kwh)
+                    - previous
+                    - big_m * native_limiter[i]
+                    - big_m * inactive
+                )
+
+        # Grid charging is permitted only when current PV does not create a site surplus.
+        grid_charge_exchange = (
+            grid_import[i]
+            - net_demand
+            - grid_charge[i] / params.eta_charge
+        )
+        problem += grid_export[i] <= big_m * (1 - grid_charge_mode[i])
+        problem += grid_charge_exchange <= big_m * (1 - grid_charge_mode[i])
+        problem += grid_charge_exchange >= -big_m * (1 - grid_charge_mode[i])
+        if interval.pv_energy_kwh > interval.load_energy_kwh + 1e-9:
+            problem += grid_charge_mode[i] <= ev_on
+
+        # Export command energy is total battery-side discharge. It first supplies net
+        # site demand, then produces meter export, matching the physical controller.
+        export_exchange = (
+            grid_export[i]
+            - export_discharge[i] * params.eta_discharge
+            + net_demand
+        )
+        problem += grid_import[i] <= big_m * (1 - export_mode[i])
+        problem += (
+            grid_export[i] >= params.minimum_action_power_kw * dt_h * export_mode[i]
+        )
+        problem += export_exchange <= big_m * (1 - export_mode[i])
+        problem += export_exchange >= -big_m * (1 - export_mode[i])
+
+        problem += ev_minimum[i] + ev_opportunistic[i] <= 1
+        problem += (
+            grid_import[i]
+            <= params.site_import_limit_kw * dt_h * (1 - ev_opportunistic[i])
+        ), f"opportunistic_ev_no_import_{i}"
+        if params.inverter_limit_kw is not None:
+            problem += (
+                grid_import[i] + grid_export[i]
+                <= params.inverter_limit_kw * dt_h
+            ), f"inverter_limit_{i}"
+
+        buy = interval.buy_price + params.import_price_adjustment_pln_kwh
+        throughput = local_charge[i] + local_discharge[i] + grid_charge[i] + export_discharge[i]
+        objective_terms.extend(
+            [
+                grid_import[i] * buy,
+                -grid_export[i] * interval.sell_price,
+                throughput * params.degradation_cost_pln_per_kwh,
+                (grid_charge[i] + export_discharge[i]) * params.activation_margin_pln_kwh,
+                grid_charge[i] * params.grid_charge_margin_pln_kwh,
+                export_discharge[i] * params.minimum_export_spread_pln_kwh,
+                ev_opportunistic[i]
+                * i
+                * dt_h
+                * params.ev_early_start_value_pln_per_hour,
+            ]
+        )
+
+    problem += pulp.lpSum(ev_minimum) == params.ev_minimum_slots, "ev_minimum_slots"
+    problem += (
+        pulp.lpSum(ev_opportunistic)
+        == max(0, params.ev_target_slots - params.ev_minimum_slots)
+    ), "ev_opportunistic_slots"
+    if params.preserve_terminal_soc:
+        problem += soc[-1] >= soc_start_kwh, "terminal_preserve"
+    if (
+        params.ev_opportunistic_terminal_soc_kwh > 0
+        and params.ev_target_slots > params.ev_minimum_slots
+    ):
+        problem += soc[-1] >= params.ev_opportunistic_terminal_soc_kwh
+        for charge in grid_charge:
+            problem += charge == 0
+    if salvage and not params.preserve_terminal_soc:
+        objective_terms.append(-soc[-1] * salvage)
+    problem += pulp.lpSum(objective_terms)
+
+    chosen_solver = solver or _default_solver(msg)
+    try:
+        problem.solve(chosen_solver)
+    except pulp.PulpSolverError as exc:  # pragma: no cover - environment-specific
+        logger.error("Mode optimiser solver error: %s", exc)
+        return ModeOptimiseResult(
+            status="error",
+            objective_pln=None,
+            solve_ms=_milliseconds(started),
+            solver=type(chosen_solver).__name__,
+        )
+    status = pulp.LpStatus[problem.status]
+    if status != "Optimal":
+        return ModeOptimiseResult(
+            status="infeasible" if status == "Infeasible" else "error",
+            objective_pln=None,
+            solve_ms=_milliseconds(started),
+            solver=type(chosen_solver).__name__,
+        )
+
+    steps: list[ModeStepResult] = []
+    for i, interval in enumerate(intervals):
+        is_grid_charge = _value(grid_charge_mode[i]) > 0.5
+        is_export = _value(export_mode[i]) > 0.5
+        mode = Mode.GRID_CHARGE if is_grid_charge else Mode.EXPORT if is_export else Mode.LOCAL_MSC
+        charge = _value(local_charge[i]) + _value(grid_charge[i])
+        discharge = _value(local_discharge[i]) + _value(export_discharge[i])
+        ev_minimum_kwh = _value(ev_minimum[i]) * params.ev_charge_power_kw * interval.dt_hours
+        ev_opportunistic_kwh = (
+            _value(ev_opportunistic[i]) * params.ev_charge_power_kw * interval.dt_hours
+        )
+        import_kwh = _value(grid_import[i])
+        export_kwh = _value(grid_export[i])
+        expected_cost = (
+            import_kwh * (interval.buy_price + params.import_price_adjustment_pln_kwh)
+            - export_kwh * interval.sell_price
+            + (charge + discharge) * params.degradation_cost_pln_per_kwh
+            + (_value(grid_charge[i]) + _value(export_discharge[i]))
+            * params.activation_margin_pln_kwh
+            + _value(grid_charge[i]) * params.grid_charge_margin_pln_kwh
+            + _value(export_discharge[i]) * params.minimum_export_spread_pln_kwh
+        )
+        soc_end = _value(soc[i])
+        codes: list[str] = []
+        if ev_minimum_kwh > 1e-3:
+            codes.append("ev_guaranteed")
+        if ev_opportunistic_kwh > 1e-3:
+            codes.append("ev_opportunistic")
+        if mode is Mode.GRID_CHARGE:
+            codes.append("grid_charge_arbitrage")
+        elif mode is Mode.EXPORT:
+            codes.append("battery_export_arbitrage")
+        elif charge > 1e-3 or discharge > 1e-3:
+            codes.append("self_consumption")
+        elif soc_end <= params.soc_min_kwh + 1e-3:
+            codes.append("reserve_hold")
+        steps.append(
+            ModeStepResult(
+                interval_start=interval.interval_start,
+                dt_hours=interval.dt_hours,
+                mode=mode,
+                commanded_battery_kwh=(
+                    _value(grid_charge[i]) if is_grid_charge else _value(export_discharge[i])
+                    if is_export
+                    else 0.0
+                ),
+                battery_charge_kwh=charge,
+                battery_discharge_kwh=discharge,
+                grid_import_kwh=import_kwh,
+                grid_export_kwh=export_kwh,
+                soc_kwh_end=soc_end,
+                soc_pct_end=(
+                    100.0 * soc_end / params.battery_capacity_kwh
+                    if params.battery_capacity_kwh
+                    else 0.0
+                ),
+                expected_cost_pln=round(expected_cost, 6),
+                ev_charge_kwh=ev_minimum_kwh + ev_opportunistic_kwh,
+                ev_minimum_charge_kwh=ev_minimum_kwh,
+                ev_opportunistic_charge_kwh=ev_opportunistic_kwh,
+                reason_codes=tuple(codes),
+            )
+        )
+    return ModeOptimiseResult(
+        status="optimal",
+        objective_pln=float(pulp.value(problem.objective)),
+        steps=steps,
+        solve_ms=_milliseconds(started),
+        solver=type(chosen_solver).__name__,
+    )
+
+
+def _zero(name: str, index: int) -> pulp.LpVariable:
+    return pulp.LpVariable(f"{name}_zero_{index}", lowBound=0, upBound=0)
+
+
+def _value(value: pulp.LpVariable) -> float:
+    result = value.value()
+    return round(float(result), 6) if result is not None else 0.0
+
+
+def _milliseconds(started: float) -> float:
+    return round((time.perf_counter() - started) * 1000.0, 3)
+
+
+def _default_solver(msg: bool) -> pulp.LpSolver:
+    for factory in (lambda: pulp.HiGHS(msg=msg), lambda: pulp.HiGHS_CMD(msg=msg)):
+        try:
+            candidate = factory()
+            if candidate.available():
+                return candidate
+        except (AttributeError, pulp.PulpSolverError):
+            continue
+    return pulp.PULP_CBC_CMD(msg=msg)

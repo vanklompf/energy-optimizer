@@ -140,3 +140,47 @@ def test_pre_versioned_database_is_recreated_cleanly(tmp_path) -> None:
     assert "daily_reports" not in tables
     assert "schema_metadata" in tables
     assert "telemetry" in tables
+
+
+def test_version_one_database_adds_mode_plan_columns(tmp_path) -> None:
+    db = tmp_path / "version-one.sqlite"
+    connection = sqlite3.connect(db)
+    connection.executescript(
+        """
+        CREATE TABLE schema_metadata (key VARCHAR(32) PRIMARY KEY, version INTEGER NOT NULL);
+        INSERT INTO schema_metadata VALUES ('schema', 1);
+        CREATE TABLE plan_steps (
+            run_id VARCHAR(64) NOT NULL,
+            interval_start DATETIME NOT NULL,
+            dt_hours FLOAT NOT NULL,
+            pv_to_load_kwh FLOAT NOT NULL DEFAULT 0,
+            pv_to_battery_kwh FLOAT NOT NULL DEFAULT 0,
+            pv_to_grid_kwh FLOAT NOT NULL DEFAULT 0,
+            grid_to_load_kwh FLOAT NOT NULL DEFAULT 0,
+            grid_to_battery_kwh FLOAT NOT NULL DEFAULT 0,
+            battery_to_load_kwh FLOAT NOT NULL DEFAULT 0,
+            battery_to_grid_kwh FLOAT NOT NULL DEFAULT 0,
+            curtail_kwh FLOAT NOT NULL DEFAULT 0,
+            soc_pct_end FLOAT NOT NULL DEFAULT 0,
+            marginal_value FLOAT,
+            ev_charge_kwh FLOAT NOT NULL DEFAULT 0,
+            ev_planned_on BOOLEAN NOT NULL DEFAULT 0,
+            PRIMARY KEY (run_id, interval_start)
+        );
+        INSERT INTO plan_steps (run_id, interval_start, dt_hours, grid_to_battery_kwh)
+        VALUES ('old-plan', '2026-08-01 00:00:00', 0.25, 1.0);
+        """
+    )
+    connection.commit()
+    connection.close()
+
+    store = Store(str(db))
+    store.create_all()
+
+    columns = {column["name"] for column in inspect(store.engine).get_columns("plan_steps")}
+    assert {"planner_mode", "commanded_battery_kwh", "grid_import_kwh"} <= columns
+    with store.session() as session:
+        row = session.scalar(select(PlanStep).where(PlanStep.run_id == "old-plan"))
+        assert row is not None
+        assert row.planner_mode == "GRID_CHARGE"
+        assert row.commanded_battery_kwh == 1.0

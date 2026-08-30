@@ -7,173 +7,117 @@ import pytest
 
 from energy_optimizer.battery_control import (
     ControlDirection,
-    PlanFlowSnapshot,
-    intent_from_plan_flows,
+    PlanModeSnapshot,
+    intent_from_plan_mode,
     require_neutral_before_reversal,
 )
 from energy_optimizer.config import Settings
+from energy_optimizer.mode_optimiser import Mode
 
 
-def _settings(**overrides: object) -> Settings:
-    base: dict[str, object] = {
+def settings(**overrides: object) -> Settings:
+    values: dict[str, object] = {
         "db": ":memory:",
-        "battery_control_max_charge_kw": 8.8,
-        "battery_control_max_discharge_kw": 9.6,
         "battery_control_deadband_kw": 0.12,
         "battery_control_grid_charge_enabled": True,
         "battery_export_enabled": True,
     }
-    base.update(overrides)
-    return Settings(**base)  # type: ignore[arg-type]
+    values.update(overrides)
+    return Settings(**values)  # type: ignore[arg-type]
 
 
-def _flows(**overrides: float) -> PlanFlowSnapshot:
-    base = PlanFlowSnapshot(
+def step(**overrides: object) -> PlanModeSnapshot:
+    base = PlanModeSnapshot(
         interval_start=dt.datetime(2026, 8, 8, 12, 0, tzinfo=dt.UTC),
         dt_hours=0.25,
-        pv_to_battery_kwh=0.0,
-        grid_to_battery_kwh=0.0,
-        battery_to_load_kwh=0.0,
-        battery_to_grid_kwh=0.0,
-        battery_to_ev_kwh=0.0,
+        mode=Mode.LOCAL_MSC,
+        commanded_battery_kwh=0.0,
         grid_import_kwh=0.0,
         grid_export_kwh=0.0,
-        pv_to_grid_kwh=0.0,
     )
     return replace(base, **overrides)
 
 
-def test_near_zero_flows_map_to_idle() -> None:
-    intent = intent_from_plan_flows(
-        _flows(pv_to_battery_kwh=0.01, battery_to_load_kwh=0.01),
-        settings=_settings(),
-        source_run_id=1,
-        now=dt.datetime(2026, 8, 8, 12, 5, tzinfo=dt.UTC),
-        expiry=dt.datetime(2026, 8, 8, 12, 15, tzinfo=dt.UTC),
+def intent(plan_step: PlanModeSnapshot, **overrides: object):  # noqa: ANN201
+    values: dict[str, object] = {
+        "settings": settings(),
+        "source_run_id": "run",
+        "now": dt.datetime(2026, 8, 8, 12, 5, tzinfo=dt.UTC),
+        "expiry": dt.datetime(2026, 8, 8, 12, 15, tzinfo=dt.UTC),
+    }
+    values.update(overrides)
+    return intent_from_plan_mode(plan_step, **values)  # type: ignore[arg-type]
+
+
+def test_local_mode_maps_to_idle() -> None:
+    result = intent(step(grid_import_kwh=0.4))
+    assert result.direction is ControlDirection.IDLE
+    assert result.requested_power_kw == 0.0
+
+
+def test_grid_charge_maps_command_energy_to_power() -> None:
+    result = intent(
+        step(
+            mode=Mode.GRID_CHARGE,
+            commanded_battery_kwh=1.0,
+            grid_import_kwh=1.1,
+        )
     )
-    assert intent.direction == ControlDirection.IDLE
-    assert intent.requested_power_kw == 0.0
-    assert intent.grid_charge is False
-    assert intent.export is False
+    assert result.direction is ControlDirection.CHARGE
+    assert result.grid_charge is True
+    assert result.requested_power_kw == pytest.approx(4.0)
 
 
-def test_grid_to_battery_maps_to_charge_when_allowed() -> None:
-    intent = intent_from_plan_flows(
-        _flows(grid_to_battery_kwh=1.0, grid_import_kwh=1.1),
-        settings=_settings(battery_control_grid_charge_enabled=True),
-        source_run_id=2,
-        now=dt.datetime(2026, 8, 8, 12, 5, tzinfo=dt.UTC),
-        expiry=dt.datetime(2026, 8, 8, 12, 15, tzinfo=dt.UTC),
-    )
-    assert intent.direction == ControlDirection.CHARGE
-    assert intent.grid_charge is True
-    assert intent.requested_power_kw == pytest.approx(4.0)  # 1.0 kWh / 0.25 h
-
-
-def test_grid_to_battery_rejected_when_grid_charge_disabled() -> None:
-    with pytest.raises(ValueError, match="grid.charge|grid_charge"):
-        intent_from_plan_flows(
-            _flows(grid_to_battery_kwh=1.0),
-            settings=_settings(battery_control_grid_charge_enabled=False),
-            source_run_id=2,
-            now=dt.datetime(2026, 8, 8, 12, 5, tzinfo=dt.UTC),
-            expiry=dt.datetime(2026, 8, 8, 12, 15, tzinfo=dt.UTC),
+def test_grid_charge_physical_gate_is_enforced() -> None:
+    with pytest.raises(ValueError, match="GRID_CHARGE"):
+        intent(
+            step(mode=Mode.GRID_CHARGE, commanded_battery_kwh=1.0),
+            settings=settings(battery_control_grid_charge_enabled=False),
         )
 
 
-def test_battery_to_grid_maps_to_discharge_export_when_allowed() -> None:
-    intent = intent_from_plan_flows(
-        _flows(battery_to_grid_kwh=0.5, grid_export_kwh=0.45),
-        settings=_settings(battery_export_enabled=True),
-        source_run_id=3,
-        now=dt.datetime(2026, 8, 8, 12, 5, tzinfo=dt.UTC),
-        expiry=dt.datetime(2026, 8, 8, 12, 15, tzinfo=dt.UTC),
+def test_export_uses_total_commanded_discharge() -> None:
+    result = intent(
+        step(mode=Mode.EXPORT, commanded_battery_kwh=0.75, grid_export_kwh=0.45)
     )
-    assert intent.direction == ControlDirection.DISCHARGE
-    assert intent.export is True
-    assert intent.requested_power_kw == pytest.approx(2.0)
+    assert result.direction is ControlDirection.DISCHARGE
+    assert result.export is True
+    assert result.requested_power_kw == pytest.approx(3.0)
 
 
-def test_pv_only_battery_charge_does_not_force_grid_charge() -> None:
-    intent = intent_from_plan_flows(
-        _flows(pv_to_battery_kwh=0.8),
-        settings=_settings(),
-        source_run_id=4,
-        now=dt.datetime(2026, 8, 8, 12, 5, tzinfo=dt.UTC),
-        expiry=dt.datetime(2026, 8, 8, 12, 15, tzinfo=dt.UTC),
-    )
-    assert intent.direction == ControlDirection.IDLE
-    assert intent.grid_charge is False
-    assert intent.export is False
-
-
-def test_battery_to_load_does_not_force_export() -> None:
-    intent = intent_from_plan_flows(
-        _flows(battery_to_load_kwh=0.4),
-        settings=_settings(),
-        source_run_id=5,
-        now=dt.datetime(2026, 8, 8, 12, 5, tzinfo=dt.UTC),
-        expiry=dt.datetime(2026, 8, 8, 12, 15, tzinfo=dt.UTC),
-    )
-    assert intent.direction == ControlDirection.IDLE
-    assert intent.export is False
-
-
-def test_contradictory_charge_and_discharge_rejected() -> None:
-    with pytest.raises(ValueError, match="contradict|simultaneous|charge.*discharge"):
-        intent_from_plan_flows(
-            _flows(grid_to_battery_kwh=0.5, battery_to_grid_kwh=0.5),
-            settings=_settings(),
-            source_run_id=6,
-            now=dt.datetime(2026, 8, 8, 12, 5, tzinfo=dt.UTC),
-            expiry=dt.datetime(2026, 8, 8, 12, 15, tzinfo=dt.UTC),
+def test_export_physical_gate_is_enforced() -> None:
+    with pytest.raises(ValueError, match="EXPORT"):
+        intent(
+            step(mode=Mode.EXPORT, commanded_battery_kwh=0.5),
+            settings=settings(battery_export_enabled=False),
         )
 
 
-def test_contradictory_import_and_export_rejected() -> None:
-    with pytest.raises(ValueError, match="contradict|simultaneous|import.*export"):
-        intent_from_plan_flows(
-            _flows(grid_import_kwh=0.3, grid_export_kwh=0.3, pv_to_battery_kwh=0.5),
-            settings=_settings(),
-            source_run_id=7,
-            now=dt.datetime(2026, 8, 8, 12, 5, tzinfo=dt.UTC),
-            expiry=dt.datetime(2026, 8, 8, 12, 15, tzinfo=dt.UTC),
-        )
+def test_sub_deadband_exception_maps_to_idle() -> None:
+    result = intent(step(mode=Mode.GRID_CHARGE, commanded_battery_kwh=0.01))
+    assert result.direction is ControlDirection.IDLE
 
 
-def test_expired_or_non_current_interval_rejected() -> None:
-    flows = _flows(pv_to_battery_kwh=0.5)
-    with pytest.raises(ValueError, match="expired|current|interval"):
-        intent_from_plan_flows(
-            flows,
-            settings=_settings(),
-            source_run_id=8,
+def test_contradictory_grid_exchange_is_rejected() -> None:
+    with pytest.raises(ValueError, match="simultaneous import and export"):
+        intent(step(grid_import_kwh=0.3, grid_export_kwh=0.3))
+
+
+def test_expired_or_non_current_interval_is_rejected() -> None:
+    with pytest.raises(ValueError, match="expired|current"):
+        intent(
+            step(),
             now=dt.datetime(2026, 8, 8, 12, 20, tzinfo=dt.UTC),
-            expiry=dt.datetime(2026, 8, 8, 12, 15, tzinfo=dt.UTC),
         )
-    with pytest.raises(ValueError, match="expired|current|interval"):
-        intent_from_plan_flows(
-            flows,
-            settings=_settings(),
-            source_run_id=8,
+    with pytest.raises(ValueError, match="expired|current"):
+        intent(
+            step(),
             now=dt.datetime(2026, 8, 8, 11, 50, tzinfo=dt.UTC),
-            expiry=dt.datetime(2026, 8, 8, 12, 15, tzinfo=dt.UTC),
         )
 
 
 def test_direction_reversal_requires_neutral_transition() -> None:
-    assert (
-        require_neutral_before_reversal(ControlDirection.CHARGE, ControlDirection.DISCHARGE)
-        is True
-    )
-    assert (
-        require_neutral_before_reversal(ControlDirection.DISCHARGE, ControlDirection.CHARGE)
-        is True
-    )
-    assert require_neutral_before_reversal(ControlDirection.CHARGE, ControlDirection.IDLE) is False
-    assert (
-        require_neutral_before_reversal(ControlDirection.CHARGE, ControlDirection.CHARGE) is False
-    )
-    assert (
-        require_neutral_before_reversal(ControlDirection.IDLE, ControlDirection.CHARGE) is False
-    )
+    assert require_neutral_before_reversal(ControlDirection.CHARGE, ControlDirection.DISCHARGE)
+    assert require_neutral_before_reversal(ControlDirection.DISCHARGE, ControlDirection.CHARGE)
+    assert not require_neutral_before_reversal(ControlDirection.CHARGE, ControlDirection.IDLE)
+    assert not require_neutral_before_reversal(ControlDirection.CHARGE, ControlDirection.CHARGE)

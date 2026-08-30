@@ -89,8 +89,10 @@ def _seed_plan(store: Store, now: dt.datetime, *, grid_to_batt: float = 0.5) -> 
                 run_id="int-run",
                 interval_start=step_start,
                 dt_hours=0.25,
-                grid_to_battery_kwh=grid_to_batt,
-                grid_to_load_kwh=0.2,
+                planner_mode="GRID_CHARGE",
+                commanded_battery_kwh=grid_to_batt,
+                battery_charge_kwh=grid_to_batt,
+                grid_import_kwh=grid_to_batt + 0.2,
             )
         )
 

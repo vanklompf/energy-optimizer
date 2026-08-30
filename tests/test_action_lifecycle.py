@@ -101,8 +101,9 @@ async def test_local_plan_flows_create_no_action_and_issue_no_writes() -> None:
                 run_id="local",
                 interval_start=now.replace(minute=0),
                 dt_hours=0.25,
-                pv_to_battery_kwh=0.5,
-                battery_to_load_kwh=0.25,
+                planner_mode="LOCAL_MSC",
+                battery_charge_kwh=0.5,
+                battery_discharge_kwh=0.25,
             )
         )
     result = await service.control_battery(now)
@@ -135,7 +136,10 @@ async def test_planner_action_is_not_cross_cycle_ramp_limited_in_shadow() -> Non
                 run_id="grid",
                 interval_start=now.replace(minute=0),
                 dt_hours=0.25,
-                grid_to_battery_kwh=1.0,
+                planner_mode="GRID_CHARGE",
+                commanded_battery_kwh=1.0,
+                battery_charge_kwh=1.0,
+                grid_import_kwh=1.0,
             )
         )
     result = await service.control_battery(now)

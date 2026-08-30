@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "energy-optimizer"
 version = "0.1.0"
-description = "Solar + battery optimisation app (dry-run first): collects telemetry and prices, plans battery/grid flows via MILP, publishes recommendations to Home Assistant."
+description = "Solar + battery optimiser selecting native MSC, grid charge, export, and EV modes."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }

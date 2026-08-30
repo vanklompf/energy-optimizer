@@ -310,7 +310,6 @@ def test_plan_includes_ev_charging_energy(client: TestClient) -> None:
 
 def test_plan_includes_average_terminal_power(client: TestClient) -> None:
     store = client.app.state.store
-    settings = client.app.state.settings
     now = dt.datetime.now(tz=dt.UTC).replace(second=0, microsecond=0)
     with store.session() as session:
         session.add(
@@ -328,12 +327,12 @@ def test_plan_includes_average_terminal_power(client: TestClient) -> None:
                 run_id="power-run",
                 interval_start=now,
                 dt_hours=0.5,
-                pv_to_battery_kwh=1.0,
-                pv_to_grid_kwh=0.5,
-                grid_to_load_kwh=0.4,
-                grid_to_battery_kwh=1.2,
-                battery_to_load_kwh=0.8,
-                battery_to_grid_kwh=0.6,
+                planner_mode="EXPORT",
+                commanded_battery_kwh=1.4,
+                battery_charge_kwh=2.2,
+                battery_discharge_kwh=1.4,
+                grid_import_kwh=2.4,
+                grid_export_kwh=1.1,
                 ev_charge_kwh=1.5,
                 ev_planned_on=True,
             )
@@ -341,12 +340,11 @@ def test_plan_includes_average_terminal_power(client: TestClient) -> None:
 
     step = client.get("/api/plan").json()["steps"][0]
 
-    assert step["grid_import_kw"] == pytest.approx(
-        (0.4 + 1.2 / settings.eta_charge) / 0.5
-    )
-    assert step["grid_export_kw"] == pytest.approx(
-        (0.5 + 0.6 * settings.eta_discharge) / 0.5
-    )
+    assert step["mode"] == "EXPORT"
+    assert step["commanded_battery_kwh"] == 1.4
+    assert "pv_to_battery_kwh" not in step
+    assert step["grid_import_kw"] == pytest.approx(4.8)
+    assert step["grid_export_kw"] == pytest.approx(2.2)
     assert step["battery_charge_kw"] == pytest.approx(4.4)
     assert step["battery_discharge_kw"] == pytest.approx(2.8)
     assert step["ev_charge_kw"] == pytest.approx(3.0)

@@ -14,7 +14,7 @@ from .config import Settings
 from .forecast.load import LoadForecaster, LoadSample
 from .forecast.pv import CORRECTION_MAX, CORRECTION_MIN, PvForecaster
 from .ha_client import HaState
-from .optimiser import IntervalInput
+from .mode_optimiser import ModeIntervalInput
 from .store import Forecast, Price, PstrykMeterInterval, Run, Store, Telemetry
 from .telemetry_energy import complete_hourly_energy
 
@@ -61,12 +61,12 @@ class PlanningMixin:
         now: dt.datetime | None = None,
         ev_available: bool = False,
         ev_departure_at: dt.datetime | None = None,
-    ) -> list[IntervalInput]:
+    ) -> list[ModeIntervalInput]:
         """Expand prices and attach forecasts plus EV availability/deadline flags."""
         step_h = self.settings.step_hours
         substeps = max(1, int(round(1.0 / step_h)))
         first_start = _next_interval_start(now, self.settings.step_minutes) if now else None
-        intervals: list[IntervalInput] = []
+        intervals: list[ModeIntervalInput] = []
         for p in sorted(prices, key=lambda x: x.interval_start):
             if p.buy_gross is None:
                 continue
@@ -76,7 +76,7 @@ class PlanningMixin:
                 if first_start is not None and start < first_start:
                     continue
                 intervals.append(
-                    IntervalInput(
+                    ModeIntervalInput(
                         interval_start=start.isoformat(),
                         dt_hours=step_h,
                         pv_energy_kwh=pv_map.get(start, 0.0),

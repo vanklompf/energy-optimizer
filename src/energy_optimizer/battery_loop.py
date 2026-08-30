@@ -21,8 +21,8 @@ from .action_store import (
 from .battery_control import (
     BatteryControlIntent,
     ControlDirection,
-    PlanFlowSnapshot,
-    intent_from_plan_flows,
+    PlanModeSnapshot,
+    intent_from_plan_mode,
 )
 from .config import Settings
 from .ha_client import (
@@ -33,6 +33,7 @@ from .ha_client import (
     ENTITY_SOC,
     HaClient,
 )
+from .mode_optimiser import Mode
 from .mqtt_publish import MqttPublisher
 from .notifications import send_battery_notification
 from .safety import SafetyReport, Status
@@ -79,7 +80,7 @@ class BatteryMixin:
     def build_battery_control_intent(
         self, now: dt.datetime | None = None
     ) -> tuple[BatteryControlIntent, str, dt.datetime, float]:
-        """Translate only grid-charge/export flow from the current planner interval."""
+        """Translate the current planner mode into a bounded control intent."""
         from .safety import select_current_interval
 
         now = now or utcnow()
@@ -109,21 +110,16 @@ class BatteryMixin:
             raise ValueError("no current plan interval")
         interval_start, interval_end = selected
         step = next(row for row in steps if _aware(row.interval_start) == interval_start)
-        flows = PlanFlowSnapshot(
+        plan_step = PlanModeSnapshot(
             interval_start=interval_start,
             dt_hours=step.dt_hours,
-            pv_to_battery_kwh=0.0,
-            grid_to_battery_kwh=step.grid_to_battery_kwh,
-            battery_to_load_kwh=(
-                step.battery_to_load_kwh if step.battery_to_grid_kwh > 0.0 else 0.0
-            ),
-            battery_to_grid_kwh=step.battery_to_grid_kwh,
-            battery_to_ev_kwh=0.0,
-            grid_import_kwh=step.grid_to_battery_kwh,
-            grid_export_kwh=step.pv_to_grid_kwh + step.battery_to_grid_kwh,
+            mode=Mode(step.planner_mode),
+            commanded_battery_kwh=step.commanded_battery_kwh,
+            grid_import_kwh=step.grid_import_kwh,
+            grid_export_kwh=step.grid_export_kwh,
         )
-        intent = intent_from_plan_flows(
-            flows,
+        intent = intent_from_plan_mode(
+            plan_step,
             settings=self.settings,
             source_run_id=run.run_id,
             now=now,

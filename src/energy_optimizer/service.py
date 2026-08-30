@@ -45,8 +45,8 @@ from .ha_client import (
     HaClient,
     _split_battery_power,
 )
+from .mode_optimiser import ModeOptimiserParams, optimise_modes
 from .mqtt_publish import MqttConfig, MqttPublisher, RecommendationState
-from .optimiser import OptimiserParams, optimise
 from .planning import (
     FORECAST_HISTORY_RETENTION_DAYS,
     PlanningMixin,
@@ -633,7 +633,7 @@ class Service(BatteryMixin, PlanningMixin):
         steps = []
         status = safety.status
         if intervals and safety.status != Status.BLOCKED:
-            result = optimise(intervals, soc_start_kwh, params)
+            result = optimise_modes(intervals, soc_start_kwh, params)
             objective = result.objective_pln
             solve_ms = result.solve_ms
             steps = result.steps
@@ -721,19 +721,16 @@ class Service(BatteryMixin, PlanningMixin):
                         run_id=run_id,
                         interval_start=step_start,
                         dt_hours=step.dt_hours,
-                        # Persist EV source flows in the legacy aggregate `*_to_load`
-                        # columns so stored plans remain energy-balanced without a DB
-                        # migration. The optimiser result keeps the sources separate.
-                        pv_to_load_kwh=step.pv_to_load_kwh + step.pv_to_ev_kwh,
-                        pv_to_battery_kwh=step.pv_to_battery_kwh,
-                        pv_to_grid_kwh=step.pv_to_grid_kwh,
-                        grid_to_load_kwh=step.grid_to_load_kwh + step.grid_to_ev_kwh,
-                        grid_to_battery_kwh=step.grid_to_battery_kwh,
-                        battery_to_load_kwh=step.battery_to_load_kwh + step.battery_to_ev_kwh,
-                        battery_to_grid_kwh=step.battery_to_grid_kwh,
-                        curtail_kwh=step.curtail_kwh,
+                        planner_mode=step.mode.value,
+                        commanded_battery_kwh=step.commanded_battery_kwh,
+                        battery_charge_kwh=step.battery_charge_kwh,
+                        battery_discharge_kwh=step.battery_discharge_kwh,
+                        grid_import_kwh=step.grid_import_kwh,
+                        grid_export_kwh=step.grid_export_kwh,
+                        soc_kwh_end=step.soc_kwh_end,
                         soc_pct_end=step.soc_pct_end,
-                        marginal_value=step.marginal_value,
+                        expected_cost_pln=step.expected_cost_pln,
+                        reason_codes=json.dumps(step.reason_codes),
                         ev_charge_kwh=step.ev_charge_kwh,
                         ev_planned_on=step.ev_charge_kwh > 1e-6,
                     )
@@ -761,9 +758,9 @@ class Service(BatteryMixin, PlanningMixin):
             "runs": int(getattr(run_result, "rowcount", 0) or 0),
         }
 
-    def optimiser_params(self, ev: EvRequirements | None = None) -> OptimiserParams:
+    def optimiser_params(self, ev: EvRequirements | None = None) -> ModeOptimiserParams:
         s = self.settings
-        return OptimiserParams(
+        return ModeOptimiserParams(
             battery_capacity_kwh=s.battery_capacity_kwh,
             soc_min_kwh=s.soc_min_kwh,
             battery_hard_min_kwh=s.hard_soc_min_kwh,

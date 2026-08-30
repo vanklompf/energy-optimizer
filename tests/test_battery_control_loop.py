@@ -19,6 +19,7 @@ from energy_optimizer.ha_client import (
     HaError,
     HaState,
 )
+from energy_optimizer.mode_optimiser import Mode
 from energy_optimizer.service import Service
 from energy_optimizer.store import BatteryActionRow, ControllerStateRow, PlanStep, Run, Store
 from energy_optimizer.watchdog import watchdog_health_from_ha
@@ -67,10 +68,24 @@ def _seed_plan(
                 run_id="run-1",
                 interval_start=start,
                 dt_hours=0.25,
-                pv_to_battery_kwh=pv_to_battery,
-                battery_to_load_kwh=battery_to_load,
-                grid_to_battery_kwh=grid_to_battery,
-                battery_to_grid_kwh=battery_to_grid,
+                planner_mode=(
+                    Mode.GRID_CHARGE.value
+                    if grid_to_battery > 0
+                    else Mode.EXPORT.value
+                    if battery_to_grid > 0
+                    else Mode.LOCAL_MSC.value
+                ),
+                commanded_battery_kwh=(
+                    grid_to_battery
+                    if grid_to_battery > 0
+                    else battery_to_load + battery_to_grid
+                    if battery_to_grid > 0
+                    else 0.0
+                ),
+                battery_charge_kwh=pv_to_battery + grid_to_battery,
+                battery_discharge_kwh=battery_to_load + battery_to_grid,
+                grid_import_kwh=grid_to_battery,
+                grid_export_kwh=battery_to_grid,
             )
         )
 
