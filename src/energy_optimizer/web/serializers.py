@@ -57,7 +57,7 @@ def _ev_control_dict(
         "battery_hard_floor_pct": settings.battery_hard_soc_min_pct,
         "battery_full_target_pct": settings.ev_battery_full_soc_pct,
         "policy_explanation": (
-            "After the guaranteed departure minimum, the Mercedes is prioritised over "
+            "After the guaranteed departure minimum, the EV is prioritised over "
             "charging the stationary battery. Forecast-backed charging may start before "
             "live PV surplus arrives only when the same forecast still fills the house "
             f"battery to {settings.ev_battery_full_soc_pct:.0f}% later. Stationary-battery "

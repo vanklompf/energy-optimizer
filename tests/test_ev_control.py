@@ -107,7 +107,7 @@ def test_immediate_override_forces_charging_ignoring_plan() -> None:
 
 
 @pytest.mark.parametrize("status", ["3", "4", "16", "99", "malformed"])
-def test_unverified_mercedes_status_never_permits_relay_on(status: str) -> None:
+def test_unverified_ev_status_never_permits_relay_on(status: str) -> None:
     now = dt.datetime(2026, 8, 2, 12, 0, tzinfo=dt.UTC)
     decision = _decide_ev_control(
         _settings(), _state(now, charging_status=status), planned_on=True, now=now
@@ -119,7 +119,7 @@ def test_unverified_mercedes_status_never_permits_relay_on(status: str) -> None:
 
 
 @pytest.mark.parametrize("status", ["4", "16", "99", "malformed"])
-def test_unverified_mercedes_status_forces_relay_off(status: str) -> None:
+def test_unverified_ev_status_forces_relay_off(status: str) -> None:
     now = dt.datetime(2026, 8, 2, 12, 0, tzinfo=dt.UTC)
     decision = _decide_ev_control(
         _settings(),

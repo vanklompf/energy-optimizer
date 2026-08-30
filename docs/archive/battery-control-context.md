@@ -154,11 +154,11 @@ Consequences for implementation:
 Current operating reserve is **15%**.
 
 - Ordinary household discharge, economic battery export, and ordinary opportunistic EV charging preserve the 15% operating reserve.
-- Guaranteed Mercedes departure charging may consume that operating reserve when necessary to meet the deadline; it remains bounded by the inverter/BMS hard floor.
+- Guaranteed EV departure charging may consume that operating reserve when necessary to meet the deadline; it remains bounded by the inverter/BMS hard floor.
 - A guaranteed departure minimum is a deadline-constrained energy requirement, not an immediate continuous-charge command.
-- Explicit one-shot Mercedes charging may use grid energy.
-- Normal opportunistic Mercedes charging must not deliberately import grid energy.
-- Normal opportunistic charging prioritizes the Mercedes over filling the stationary battery.
+- Explicit one-shot EV charging may use grid energy.
+- Normal opportunistic EV charging must not deliberately import grid energy.
+- Normal opportunistic charging prioritizes the EV over filling the stationary battery.
 - It may bridge a current PV deficit from stationary battery above reserve only when conservative same-day forecast surplus supports later recovery/filling of the stationary battery.
 - EV relay control and stationary-battery control are separate actuators with separate gates and failure handling.
 

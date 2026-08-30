@@ -308,7 +308,7 @@ export default function NowView() {
         </section>
 
         <section className="panel">
-          <h2>Mercedes charging</h2>
+          <h2>EV charging</h2>
           {ev?.fault && <div className="badge badge-block" style={{ marginBottom: 10 }}>Shelly protection fault</div>}
           {ev?.stale && <div className="badge badge-warn" style={{ marginBottom: 10 }}>vehicle telemetry stale</div>}
           <ul className="metrics">

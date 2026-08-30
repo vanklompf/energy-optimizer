@@ -2,7 +2,7 @@
 
 ## Purpose and boundary
 
-PvOpti optimizes household, PV, stationary-battery and Mercedes charging decisions.
+PvOpti optimizes household, PV, stationary-battery and EV charging decisions.
 It is a shadow planner by default. Battery actuation is a separately gated,
 charge-only control plane; it must fail closed and never infer that a lost command
 expires at the inverter.
