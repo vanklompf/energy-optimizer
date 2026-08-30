@@ -78,6 +78,7 @@ type ChartTooltipPoint = {
 
 function planChartOption(steps: PlanStep[], nowIso: string) {
   const soc = steps.map((s) => +s.soc_pct_end.toFixed(1));
+  const stepsByStart = new Map(steps.map((step) => [step.interval_start, step]));
   const powerData = (field: keyof Pick<PlanStep, "grid_import_kw" | "grid_export_kw" | "battery_charge_kw" | "battery_discharge_kw" | "ev_charge_kw">) =>
     steps.map((s) => [s.interval_start, s[field]] as [string, number]);
   const socData = steps.map((s, index) => [s.interval_start, soc[index]] as [string, number]);
@@ -87,6 +88,8 @@ function planChartOption(steps: PlanStep[], nowIso: string) {
       trigger: "axis",
       formatter: (points: ChartTooltipPoint[]) => {
         const time = points[0]?.axisValueLabel ?? "";
+        const timestamp = Array.isArray(points[0]?.value) ? points[0].value[0] : undefined;
+        const step = timestamp ? stepsByStart.get(timestamp) : undefined;
         const values = points.flatMap((point) => {
           const value = Array.isArray(point.value) ? point.value[1] : point.value;
           if (value === 0) return [];
@@ -100,7 +103,9 @@ function planChartOption(steps: PlanStep[], nowIso: string) {
           }[point.seriesName];
           return [`${point.seriesName}: ${Math.abs(value).toFixed(point.seriesName === "SoC %" ? 1 : 2)} ${unit}${direction ? ` ${direction}` : ""}`];
         });
-        return [time, ...values].join("<br/>");
+        const mode = step ? `Mode: ${step.mode.replace("_", " ")}` : "";
+        const cost = step ? `Expected cost: ${step.expected_cost_pln.toFixed(2)} PLN` : "";
+        return [time, mode, cost, ...values].filter(Boolean).join("<br/>");
       },
     },
     legend: {
@@ -178,7 +183,7 @@ function PlanChart() {
         {data && data.run && data.steps.length > 0 ? (
           <>
             <ReactECharts option={planChartOption(data.steps, new Date().toISOString())} style={{ height: 460 }} notMerge />
-            <p className="muted">Average planned power per interval. Import and charging are above zero; export and discharge are below zero.</p>
+            <p className="muted">Expected aggregate power per interval. Hover for mode and expected cost; measured live flows may differ after replanning.</p>
           </>
         ) : (
           <p className="muted">No plan yet. Waiting for an optimiser run.</p>

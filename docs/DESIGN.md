@@ -71,7 +71,8 @@ flowchart LR
 | `config.py` | Pydantic Settings (`EO_*`), site/battery limits, control gates |
 | `service.py` | Orchestration: collect telemetry/prices, optimise, EV + battery control, MQTT publish |
 | `scheduler.py` | Jobs: collect 1m, EV 1m, battery cadence, heartbeat, prices 15m, optimise on the quarter |
-| `optimiser.py` | Rolling-horizon MILP (PuLP/HiGHS) on 15-minute steps |
+| `mode_optimiser.py` | Rolling-horizon mode MILP and pure native-MSC transition |
+| `replay.py` | Planner-neutral realized-cost and native-MSC replay scoring |
 | `forecast/*` | PV (Forecast.Solar/Solcast), load (settled-history median), price padding |
 | `ev.py` / `ev_control.py` | EV flexible-load plan + fail-safe relay decisions |
 | `battery_control.py` | Turns the current plan interval into a bounded battery intent (no I/O) |
@@ -111,21 +112,24 @@ controller_state / controller_lease
 ```
 
 Actual history is retained indefinitely. A daily maintenance job removes only old
-forecasts, runs, and their plan steps. Schema version 1 is an intentional clean break:
-on first startup, a database from the previous schema is discarded and recreated.
+forecasts, runs, and their plan steps. Schema version 2 adds mode and aggregate plan
+columns through a tested v1-to-v2 SQLite migration. Legacy source-flow columns remain
+dormant for the lifetime of existing databases and are no longer exposed.
 
 ## Optimisation model
 
-Rolling-horizon MILP over aligned 15-minute steps, re-solved every 15 minutes.
-Hourly prices and forecasts are expanded to quarter-hours. Decision variables are
-non-negative interval energies split by source and destination (PV/grid/battery →
-house, EV, battery, or grid) plus curtailment, with binaries preventing
-simultaneous charge/discharge and simultaneous import/export.
+Rolling-horizon MILP over aligned 15-minute steps, re-solved every 15 minutes from
+measured SoC. Each interval selects `LOCAL_MSC`, `GRID_CHARGE`, or `EXPORT`, plus an
+exceptional battery-side command and optional EV slot. It predicts only aggregate
+battery and grid energy. A pure transition approximates native MSC by charging forecast
+surplus and serving forecast deficit down to the operating reserve.
 
-Objective (minimise): grid import cost − export revenue + battery-throughput
-degradation cost + reserve-shortfall penalty. One-way efficiencies are
-`√round_trip`. Site import/export/inverter limits are required config (defaults
-match the Sigen Hybrid 6.0 TP2).
+Objective (minimise): grid import cost - export revenue + battery-throughput
+degradation and exceptional-action margins - terminal stored-energy value. One-way
+efficiencies are `sqrt(round_trip)`. Mode constraints prohibit simultaneous exceptional
+charge/export and aggregate import/export, including at negative prices, while enforcing
+battery, site, inverter, reserve, hard-floor, and SoC limits. Terminal value uses the
+cheapest real import visible in the horizon after discharge loss and degradation.
 
 The model supports grid-import charging for price arbitrage
 (`allow_grid_charging`), battery discharge to house, and battery export to grid
@@ -214,7 +218,11 @@ GET  /api/control/actions
 GET  /healthz
 ```
 
-The SPA dashboard shows live flows, SoC, prices, the current plan, EV status,
+`GET /api/plan` exposes interval mode, commanded and aggregate battery energy,
+aggregate grid import/export, predicted SoC, expected interval cost, EV energy, and
+stable reason codes. It does not claim PV/grid/battery source attribution.
+
+The SPA dashboard shows measured live flows, SoC, prices, the aggregate expected plan, EV status,
 `LOCAL_MSC`, and the active bounded-action lifecycle. It has no manual or
 supervised-re-entry controls.
 

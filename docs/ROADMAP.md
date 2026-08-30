@@ -28,6 +28,8 @@ scripts (now in [`archive/`](./archive/)). Read [`DESIGN.md`](./DESIGN.md) first
   Compose reads `EO_MODE` from `.env` (default `dry_run`)
   so a fresh checkout is inert; the HpeNas inventory sets the live mode.
 - EV relay control is implemented and opt-in.
+- The acting planner is the compact mode-level MILP. Plans persist aggregate battery/grid
+  energy and `LOCAL_MSC`, `GRID_CHARGE`, or `EXPORT`; the explicit-flow optimizer is removed.
 
 ## Assumptions
 
@@ -320,7 +322,7 @@ configuration.
   (PV First only; ESS First curtails PV even at 4 kW) are characterized.
 - Historical attended commissioning used a manual command path. It has been
   removed from the current API; dated commissioning records remain unchanged.
-- ~~Terminal value for stored energy.~~ Fixed before Stage 2. `optimiser.py`
+- ~~Terminal value for stored energy.~~ Fixed before Stage 2. `mode_optimiser.py`
   derives the salvage price from the horizon's own prices when
   `terminal_soc_salvage_pln_kwh` is left at `0.0`: stored energy is worth the
   cheapest visible import, after discharge efficiency and degradation. Using the

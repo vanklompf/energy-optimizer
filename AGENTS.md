@@ -53,7 +53,7 @@ contain it in code that recovers on its own.
 ## Architecture
 
 - This is one `src`-layout Python package (`src/energy_optimizer`) plus a separate React/Vite package (`frontend`). Production starts `python -m energy_optimizer` with one Uvicorn worker because the process owns an in-process APScheduler.
-- `service.py` is the orchestration center; `scheduler.py` wires startup and periodic jobs; `optimiser.py` owns the MILP; `store.py` and `control_store.py` own SQLite persistence; `web/` owns FastAPI, OIDC, REST, and SPA serving.
+- `service.py` is the orchestration center; `scheduler.py` wires startup and periodic jobs; `mode_optimiser.py` owns the mode MILP; `store.py` and `control_store.py` own SQLite persistence; `web/` owns FastAPI, OIDC, REST, and SPA serving.
 - Vite writes generated assets directly to `src/energy_optimizer/web/static`; that directory and generated Vite JS/declaration files are ignored. Edit `frontend/vite.config.ts`, not generated `vite.config.js` or `.d.ts` files.
 - SQLite is the only datastore (`./data` mounted at `/data`). `schema_metadata` versions the clean history-ledger schema; the pre-versioned database is intentionally discarded once. Future changes require an explicit migration or deliberate version transition.
 - Settled Pstryk values are the sole source for billed import/export and historical load calibration. Do not silently substitute Sigen grid counters or fill incomplete settlement/telemetry intervals.

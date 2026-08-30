@@ -1,8 +1,8 @@
 # energy-optimizer
 
 Single-site home energy manager for a Sigen PV + battery system with optional EV/PHEV
-charging, on the Pstryk dynamic-pricing tariff. A MILP optimiser plans battery
-charge/discharge, grid import/export, and EV charging to minimise the electricity bill.
+charging, on the Pstryk dynamic-pricing tariff. A compact MILP selects native MSC,
+bounded grid charge, or bounded export per interval and schedules EV charging.
 
 The battery controller uses local Sigen Maximum Self Consumption (`LOCAL_MSC`) as
 its steady state and enters Remote EMS only for bounded grid-charge or export actions.
@@ -68,6 +68,7 @@ docker compose down
 docker compose -f compose.dev.yml up --build              # API :8320
 docker compose -f compose.dev.yml --profile frontend up frontend  # Vite :5173
 make test        # pytest
+make replay      # deterministic planner-neutral economic replay
 make lint        # ruff
 make typecheck   # mypy
 make shell

@@ -208,16 +208,16 @@ export interface PricesResponse {
 export interface PlanStep {
   interval_start: string;
   dt_hours: number;
-  pv_to_load_kwh: number;
-  pv_to_battery_kwh: number;
-  pv_to_grid_kwh: number;
-  grid_to_load_kwh: number;
-  grid_to_battery_kwh: number;
-  battery_to_load_kwh: number;
-  battery_to_grid_kwh: number;
-  curtail_kwh: number;
+  mode: "LOCAL_MSC" | "GRID_CHARGE" | "EXPORT";
+  commanded_battery_kwh: number;
+  battery_charge_kwh: number;
+  battery_discharge_kwh: number;
+  grid_import_kwh: number;
+  grid_export_kwh: number;
+  soc_kwh_end: number;
   soc_pct_end: number;
-  marginal_value: number | null;
+  expected_cost_pln: number;
+  reason_codes: string[];
   ev_charge_kwh: number;
   ev_planned_on: boolean;
   grid_import_kw: number;
