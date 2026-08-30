@@ -10,7 +10,14 @@ import time
 from sqlalchemy import select
 
 from .action_domain import ActionKind, ActionSample, ActionSpec, ActionStatus
-from .action_store import create_for_interval, get_in_flight, record_sample, transition
+from .action_store import (
+    create_for_interval,
+    get_in_flight,
+    record_authorization,
+    record_outcome,
+    record_sample,
+    transition,
+)
 from .battery_control import (
     BatteryControlIntent,
     ControlDirection,
@@ -27,6 +34,7 @@ from .ha_client import (
     HaClient,
 )
 from .mqtt_publish import MqttPublisher
+from .notifications import send_battery_notification
 from .safety import SafetyReport, Status
 from .store import (
     BatteryActionRow,
@@ -232,7 +240,9 @@ class BatteryMixin:
             intent = self._intent_from_action(action)
             with self.store.session() as session:
                 run = session.get(Run, action.source_run_id)
-            age = 0.0 if run is None else max(0.0, (now - _aware(run.ts)).total_seconds())
+            if run is None:
+                return self._cancel_queued_action(action_id, "source_plan_missing")
+            age = max(0.0, (now - _aware(run.ts)).total_seconds())
             return await self._start_action(action_id, intent, age, now, lease_lost)
         if status in {ActionStatus.STARTING, ActionStatus.RESTORING_LOCAL}:
             return await self._restore_action(
@@ -253,7 +263,7 @@ class BatteryMixin:
         now: dt.datetime,
         lease_lost: asyncio.Event,
     ) -> dict[str, object]:
-        from .control_store import ensure_controller_state, finalize_action, persist_pending_action
+        from .control_store import ensure_controller_state
         from .sigenergy_control import SigenergyController
 
         started = time.monotonic()
@@ -271,11 +281,9 @@ class BatteryMixin:
         )
         if not safety.control_authorized:
             with self.store.session() as session:
-                persist_pending_action(
+                record_authorization(
                     session,
-                    command_id=action_id,
-                    source_run_id=intent.source_run_id,
-                    interval_start=intent.interval_start,
+                    action_id,
                     intent={
                         "kind": "GRID_CHARGE" if intent.grid_charge else "EXPORT",
                         "requested_power_kw": intent.requested_power_kw,
@@ -284,9 +292,8 @@ class BatteryMixin:
                         "expiry": intent.expiry.isoformat(),
                         "evidence": evidence,
                     },
-                    authorization_allowed=False,
+                    allowed=False,
                     blockers=safety.control_blockers,
-                    requested_state=intent.direction.value,
                 )
             return self._cancel_queued_action(
                 action_id, "control_blocked:" + ",".join(safety.control_blockers)
@@ -305,11 +312,9 @@ class BatteryMixin:
                 now=now,
             ):
                 return {"result": "action_claim_lost", "action_id": action_id}
-            persist_pending_action(
+            record_authorization(
                 session,
-                command_id=action_id,
-                source_run_id=intent.source_run_id,
-                interval_start=intent.interval_start,
+                action_id,
                 intent={
                     "kind": "GRID_CHARGE" if intent.grid_charge else "EXPORT",
                     "requested_power_kw": intent.requested_power_kw,
@@ -318,9 +323,8 @@ class BatteryMixin:
                     "expiry": intent.expiry.isoformat(),
                     "evidence": evidence,
                 },
-                authorization_allowed=True,
+                allowed=True,
                 blockers=[],
-                requested_state=intent.direction.value,
             )
             state = ensure_controller_state(session)
             state.state = "ENTERING_REMOTE"
@@ -337,11 +341,39 @@ class BatteryMixin:
                     cancel_event=lease_lost,
                 )
         except Exception as exc:  # noqa: BLE001 - cleanup must run for every entry failure
+            with self.store.session() as session:
+                record_outcome(
+                    session,
+                    action_id,
+                    phase="ENTRY",
+                    observed_state="UNKNOWN",
+                    physical={"verified": False, "failure_reason": type(exc).__name__},
+                    reason="entry_exception",
+                    error_code=f"entry_exception:{type(exc).__name__}",
+                )
             return await self._restore_action(
                 action_id,
                 ActionStatus.FAILED,
                 f"entry_exception:{type(exc).__name__}",
                 lease_lost,
+            )
+        with self.store.session() as session:
+            record_outcome(
+                session,
+                action_id,
+                phase="ENTRY",
+                observed_state=(
+                    outcome.control.observed_state.value
+                    if outcome.control.observed_state
+                    else None
+                ),
+                physical={
+                    "verified": outcome.control.physical_verified,
+                    "entity_readback": outcome.control.entity_readback,
+                },
+                reason=outcome.trigger_failure_reason,
+                error_code=outcome.control.failure_reason,
+                latency_ms=outcome.control.latency_ms,
             )
         if outcome.trigger_failure_reason is not None:
             return await self._restore_action(
@@ -379,26 +411,21 @@ class BatteryMixin:
                 target=ActionStatus.ACTIVE,
                 now=utcnow(),
             )
-            finalize_action(
-                session,
-                action_id,
-                observed_state=(
-                    outcome.control.observed_state.value
-                    if outcome.control.observed_state
-                    else None
-                ),
-                physical={
-                    "verified": outcome.control.physical_verified,
-                    "entity_readback": outcome.control.entity_readback,
-                },
-                result="active",
-                latency_ms=outcome.control.latency_ms,
-            )
             state = ensure_controller_state(session)
             state.state = (
                 "REMOTE_GRID_CHARGE" if intent.grid_charge else "REMOTE_EXPORT"
             )
             state.updated_at = utcnow()
+        kind = "Grid import" if intent.grid_charge else "Battery export"
+        await send_battery_notification(
+            self.settings,
+            title=f"PvOpti: {kind} command active",
+            message=(
+                f"{kind} command issued at {intent.requested_power_kw:.1f} kW "
+                f"until {intent.expiry.isoformat()}."
+            ),
+            tags="battery,arrow_up" if intent.grid_charge else "battery,arrow_down",
+        )
         return {"result": "active", "action_id": action_id}
 
     async def _monitor_action(
@@ -595,8 +622,6 @@ class BatteryMixin:
 
     def _cancel_queued_action(self, action_id: str, reason: str) -> dict[str, object]:
         """Cancel before entry without writing to an already-local inverter."""
-        from .control_store import finalize_action
-
         with self.store.session() as session:
             transitioned = transition(
                 session,
@@ -606,12 +631,13 @@ class BatteryMixin:
                 reason=reason,
             )
             if transitioned:
-                finalize_action(
+                record_outcome(
                     session,
                     action_id,
+                    phase="CANCEL",
                     observed_state="LOCAL_MSC",
                     physical={"verified": False, "ha_writes": 0},
-                    result="cancelled",
+                    reason=reason,
                     error_code=reason,
                 )
         return {"result": "cancelled", "action_id": action_id, "reason": reason}
@@ -623,7 +649,7 @@ class BatteryMixin:
         reason: str,
         lease_lost: asyncio.Event,
     ) -> dict[str, object]:
-        from .control_store import ensure_controller_state, finalize_action
+        from .control_store import ensure_controller_state
         from .sigenergy_control import SigenergyController
 
         with self.store.session() as session:
@@ -672,12 +698,13 @@ class BatteryMixin:
                 target=target,
                 failure_reason=None if verified else str(physical.get("failure_reason")),
             )
-            finalize_action(
+            record_outcome(
                 session,
                 action_id,
+                phase="RESTORE",
                 observed_state="LOCAL_MSC" if verified else "RECOVERY_REQUIRED",
                 physical=physical,
-                result=target.value.lower(),
+                reason=reason,
                 error_code=None if verified else "local_restore_unverified",
             )
             state = ensure_controller_state(session)
@@ -693,6 +720,17 @@ class BatteryMixin:
                 state.lockout_reason = None
                 state.lockout_until = None
             state.updated_at = utcnow()
+        if verified and terminal_status is ActionStatus.FAILED:
+            await send_battery_notification(
+                self.settings,
+                title="PvOpti: battery control lockout",
+                message=(
+                    f"Battery control locked out after {reason}. "
+                    "Local Maximum Self Consumption was restored."
+                ),
+                priority="high",
+                tags="battery,rotating_light",
+            )
         return {
             "result": target.value.lower(),
             "action_id": action_id,
@@ -739,6 +777,7 @@ class BatteryMixin:
         if not self.settings.battery_actuation_live or not self.settings.ha_token:
             return {"result": "local_restore_not_live", "verified": False}
         failure_reason = None
+        physical: dict[str, object] = {"verified": False}
         try:
             async with HaClient(
                 self.settings.ha_url,
@@ -750,10 +789,25 @@ class BatteryMixin:
                 )
             verified = bool(outcome.control.physical_verified)
             failure_reason = outcome.control.failure_reason
+            physical = {
+                "verified": verified,
+                "entity_readback": outcome.control.entity_readback,
+                "failure_reason": failure_reason,
+            }
         except Exception as exc:  # noqa: BLE001 - persist recovery rather than admitting work
             verified = False
             failure_reason = f"local_restore_exception:{type(exc).__name__}"
+            physical["failure_reason"] = failure_reason
         with self.store.session() as session:
+            record_outcome(
+                session,
+                None,
+                phase="RESTORE",
+                observed_state="LOCAL_MSC" if verified else "RECOVERY_REQUIRED",
+                physical=physical,
+                reason=reason,
+                error_code=None if verified else "local_restore_unverified",
+            )
             state = ensure_controller_state(session)
             state.state = "LOCAL_MSC" if verified else "RECOVERY_REQUIRED"
             state.last_fallback_at = utcnow()

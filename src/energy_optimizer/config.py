@@ -81,6 +81,11 @@ class Settings(BaseSettings):
         case_sensitive=False,
     )
 
+    # --- Notifications ---
+    ntfy_url: str = "https://ntfy.sh"
+    ntfy_topic: str = ""
+    ntfy_token: str = ""
+
     # --- General ---
     mode: Literal["dry_run", "control"] = "dry_run"
     tz: str = "Europe/Warsaw"

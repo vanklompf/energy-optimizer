@@ -80,7 +80,11 @@ def _state(entity_id: str, value: str, now: dt.datetime) -> HaState:
 
 
 def _seed_active_action(
-    service: Service, now: dt.datetime, *, kind: ActionKind
+    service: Service,
+    now: dt.datetime,
+    *,
+    kind: ActionKind,
+    status: ActionStatus = ActionStatus.ACTIVE,
 ) -> str:
     start = now.replace(minute=(now.minute // 15) * 15, second=0, microsecond=0)
     with service.store.session() as session:
@@ -96,20 +100,22 @@ def _seed_active_action(
                 cutoff_soc_pct=100.0 if kind is ActionKind.GRID_CHARGE else 15.0,
             ),
         )
-        assert transition(
-            session,
-            action.action_id,
-            expected=ActionStatus.QUEUED,
-            target=ActionStatus.STARTING,
-            now=now,
-        )
-        assert transition(
-            session,
-            action.action_id,
-            expected=ActionStatus.STARTING,
-            target=ActionStatus.ACTIVE,
-            now=now,
-        )
+        if status is not ActionStatus.QUEUED:
+            assert transition(
+                session,
+                action.action_id,
+                expected=ActionStatus.QUEUED,
+                target=ActionStatus.STARTING,
+                now=now,
+            )
+        if status is ActionStatus.ACTIVE:
+            assert transition(
+                session,
+                action.action_id,
+                expected=ActionStatus.STARTING,
+                target=ActionStatus.ACTIVE,
+                now=now,
+            )
         return action.action_id
 
 
@@ -408,6 +414,126 @@ async def test_entry_failure_with_verified_internal_fallback_is_not_marked_activ
         action = session.get(BatteryActionRow, action_id)
         assert action.status == ActionStatus.FAILED.value
         assert session.get(ControllerStateRow, "current").state == "LOCAL_MSC"
+
+
+async def test_verified_command_notifies_after_becoming_active(monkeypatch) -> None:
+    base = _settings().model_dump()
+    base.update(mode="control", battery_control_enabled=True, ha_token="token")
+    service = _service(Settings.model_construct(**base))
+    now = dt.datetime(2026, 8, 27, 12, 5, tzinfo=dt.UTC)
+    action_id = _seed_active_action(
+        service, now, kind=ActionKind.GRID_CHARGE, status=ActionStatus.QUEUED
+    )
+    with service.store.session() as session:
+        action = session.get(BatteryActionRow, action_id)
+        intent = service._intent_from_action(action)
+
+    async def authorized(*args, **kwargs):
+        return SimpleNamespace(control_authorized=True, control_blockers=[]), {}
+
+    class FakeHa:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args) -> None:
+            return None
+
+    class VerifiedController:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def apply_intent(self, *args, **kwargs):
+            return SimpleNamespace(
+                trigger_failure_reason=None,
+                control=SimpleNamespace(
+                    failure_reason=None,
+                    physical_verified=True,
+                    observed_state=SimpleNamespace(value="REMOTE_GRID_CHARGE"),
+                    entity_readback={},
+                    latency_ms=1.0,
+                ),
+            )
+
+    notifications: list[dict[str, object]] = []
+
+    async def notify(*args, **kwargs) -> None:
+        notifications.append(kwargs)
+
+    monkeypatch.setattr(service, "_evaluate_battery_authorization", authorized)
+    monkeypatch.setattr("energy_optimizer.battery_loop.HaClient", FakeHa)
+    monkeypatch.setattr(
+        "energy_optimizer.sigenergy_control.SigenergyController", VerifiedController
+    )
+    monkeypatch.setattr("energy_optimizer.battery_loop.send_battery_notification", notify)
+
+    result = await service._start_action(action_id, intent, 0.0, now, asyncio.Event())
+
+    assert result["result"] == "active"
+    assert notifications == [
+        {
+            "title": "PvOpti: Grid import command active",
+            "message": "Grid import command issued at 2.0 kW until 2026-08-27T12:15:00+00:00.",
+            "tags": "battery,arrow_up",
+        }
+    ]
+
+
+async def test_verified_failed_action_notifies_lockout(monkeypatch) -> None:
+    base = _settings().model_dump()
+    base.update(mode="control", battery_control_enabled=True, ha_token="token")
+    service = _service(Settings.model_construct(**base))
+    now = dt.datetime(2026, 8, 27, 12, 5, tzinfo=dt.UTC)
+    action_id = _seed_active_action(service, now, kind=ActionKind.EXPORT)
+
+    class FakeHa:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args) -> None:
+            return None
+
+    class VerifiedFallbackController:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def fallback(self, *args, **kwargs):
+            return SimpleNamespace(
+                control=SimpleNamespace(
+                    physical_verified=True, entity_readback={}, failure_reason=None
+                )
+            )
+
+    notifications: list[dict[str, object]] = []
+
+    async def notify(*args, **kwargs) -> None:
+        notifications.append(kwargs)
+
+    monkeypatch.setattr("energy_optimizer.battery_loop.HaClient", FakeHa)
+    monkeypatch.setattr(
+        "energy_optimizer.sigenergy_control.SigenergyController", VerifiedFallbackController
+    )
+    monkeypatch.setattr("energy_optimizer.battery_loop.send_battery_notification", notify)
+
+    result = await service._restore_action(
+        action_id, ActionStatus.FAILED, "monitor_grid_flow_invalid", asyncio.Event()
+    )
+
+    assert result["result"] == "failed"
+    assert notifications == [
+        {
+            "title": "PvOpti: battery control lockout",
+            "message": "Battery control locked out after monitor_grid_flow_invalid. "
+            "Local Maximum Self Consumption was restored.",
+            "priority": "high",
+            "tags": "battery,rotating_light",
+        }
+    ]
 
 
 @pytest.mark.parametrize(
