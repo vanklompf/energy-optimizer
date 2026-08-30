@@ -7,7 +7,7 @@ Jobs (single Uvicorn process to avoid duplicate jobs):
 - EV control: every 1 minute
 - battery control: short cadence (serialized, coalesce)
 - battery heartbeat: independent of optimization
-- daily report: 00:15 local
+- operational-history cleanup: 00:15 local
 
 Each job wraps the async service method and swallows/logs exceptions so one failure never
 kills the scheduler.
@@ -25,7 +25,6 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
-from .reports import generate_recent_daily_reports
 from .service import Service
 
 logger = logging.getLogger(__name__)
@@ -148,8 +147,8 @@ def build_scheduler(service: Service) -> AsyncIOScheduler:
             if not failed:
                 await _run_battery_control("post_bootstrap")
 
-    # One-shot backfill at startup (no trigger => runs once, immediately) so reports and
-    # the price chart have history right away rather than only after live collection.
+    # One-shot backfill at startup (no trigger => runs once, immediately) so calibration
+    # and the price chart have history right away rather than only after live collection.
     scheduler.add_job(_instrument("bootstrap", _bootstrap), id="bootstrap", max_instances=1)
     scheduler.add_job(
         _instrument("collect", _collect),
@@ -191,16 +190,16 @@ def build_scheduler(service: Service) -> AsyncIOScheduler:
         max_instances=1,
         coalesce=True,
     )
-    async def _daily_report() -> None:
+    async def _cleanup_history() -> None:
         try:
-            generate_recent_daily_reports(service.store, service.settings)
+            service.cleanup_operational_history()
         except Exception:  # pragma: no cover - defensive
-            logger.exception("daily report job failed")
+            logger.exception("operational history cleanup failed")
 
     scheduler.add_job(
-        _instrument("daily_report", _daily_report),
+        _instrument("cleanup_history", _cleanup_history),
         CronTrigger(hour=0, minute=15),
-        id="daily_report",
+        id="cleanup_history",
         max_instances=1,
     )
 

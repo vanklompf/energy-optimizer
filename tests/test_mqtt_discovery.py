@@ -12,7 +12,7 @@ def test_discovery_configs_shape() -> None:
     pub = MqttPublisher(MqttConfig(host="localhost", node_id="energy_optimizer"))
     configs = pub.build_discovery_configs()
     # Recommendation sensors/binary + battery control sensors/binary.
-    assert len(configs) == 10
+    assert len(configs) == 8
     next_action_topic = "homeassistant/sensor/energy_optimizer/next_action/config"
     assert next_action_topic in configs
     cfg = configs[next_action_topic]
@@ -34,8 +34,6 @@ def test_recommendation_payload() -> None:
         next_action_power_kw=3.14159,
         target_soc=55.55,
         expected_profit_today=1.234,
-        actual_cost_today=0.0,
-        missed_opportunity_today=0.0,
         decision_reason="test",
         confidence="ok",
         control_enabled=False,

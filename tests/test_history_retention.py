@@ -1,0 +1,142 @@
+from __future__ import annotations
+
+import datetime as dt
+import sqlite3
+
+from sqlalchemy import inspect, select
+
+from energy_optimizer.action_domain import ActionKind, ActionSpec
+from energy_optimizer.action_store import create_for_interval
+from energy_optimizer.config import Settings
+from energy_optimizer.service import Service
+from energy_optimizer.store import (
+    BatteryActionRow,
+    BatteryCommandEvent,
+    Forecast,
+    PlanStep,
+    Price,
+    PstrykMeterInterval,
+    Run,
+    SiteConfiguration,
+    Store,
+    Telemetry,
+)
+
+
+def test_cleanup_bounds_plans_but_keeps_actual_history() -> None:
+    store = Store(":memory:")
+    store.create_all()
+    service = Service(Settings(db=":memory:", mqtt_enabled=False), store)
+    now = dt.datetime(2026, 8, 28, tzinfo=dt.UTC)
+    old = now - dt.timedelta(days=31)
+    with store.session() as session:
+        session.add(
+            Telemetry(
+                ts=old,
+                soc_pct=50.0,
+                pv_kw=1.0,
+                load_kw=2.0,
+                grid_import_kw=1.0,
+                grid_export_kw=0.0,
+                batt_charge_kw=0.0,
+                batt_discharge_kw=0.0,
+                stale=False,
+            )
+        )
+        session.add(Price(interval_start=old, buy_gross=1.0, sell_gross=0.5, source="api"))
+        session.add(
+            PstrykMeterInterval(
+                interval_start=old,
+                interval_end=old + dt.timedelta(hours=1),
+                import_kwh=1.0,
+                export_kwh=0.0,
+            )
+        )
+        session.add(
+            Run(
+                run_id="old-run",
+                ts=old,
+                mode="control",
+                horizon_hours=24,
+                known_price_hours=24,
+                status="ok",
+            )
+        )
+        session.add(PlanStep(run_id="old-run", interval_start=old, dt_hours=0.25))
+        session.add(
+            Forecast(
+                run_id="old-run",
+                interval_start=old,
+                kind="pv",
+                value=1.0,
+                confidence="ok",
+            )
+        )
+        create_for_interval(
+            session,
+            ActionSpec(
+                interval_start=old,
+                interval_end=old + dt.timedelta(minutes=15),
+                source_run_id="old-run",
+                kind=ActionKind.GRID_CHARGE,
+                requested_power_kw=2.0,
+                target_energy_kwh=0.5,
+                cutoff_soc_pct=100.0,
+            ),
+        )
+        session.add(
+            BatteryCommandEvent(
+                event_id="old-event",
+                action_id=None,
+                created_at=old,
+                phase="RESTORE",
+                reason="startup_reconcile",
+                observed_state="LOCAL_MSC",
+            )
+        )
+
+    service.cleanup_operational_history(now)
+
+    with store.session() as session:
+        assert session.get(Telemetry, old) is not None
+        assert session.get(Price, old) is not None
+        assert session.get(PstrykMeterInterval, old) is not None
+        assert session.get(BatteryActionRow, session.scalar(select(BatteryActionRow.action_id)))
+        assert session.get(BatteryCommandEvent, "old-event") is not None
+        assert session.get(Run, "old-run") is None
+        assert session.scalar(select(PlanStep)) is None
+        assert session.scalar(select(Forecast)) is None
+
+
+def test_site_configuration_is_recorded_only_when_values_change() -> None:
+    store = Store(":memory:")
+    store.create_all()
+    settings = Settings(db=":memory:", mqtt_enabled=False)
+
+    Service(settings, store)
+    Service(settings, store)
+    Service(settings.model_copy(update={"battery_capacity_kwh": 20.0}), store)
+
+    with store.session() as session:
+        rows = session.scalars(
+            select(SiteConfiguration).order_by(SiteConfiguration.effective_at)
+        ).all()
+    assert len(rows) == 2
+    assert '"battery_capacity_kwh":20.0' in rows[-1].values_json
+
+
+def test_pre_versioned_database_is_recreated_cleanly(tmp_path) -> None:
+    db = tmp_path / "legacy.sqlite"
+    connection = sqlite3.connect(db)
+    connection.execute("CREATE TABLE daily_reports (date TEXT PRIMARY KEY)")
+    connection.execute("INSERT INTO daily_reports VALUES ('2026-08-01')")
+    connection.commit()
+    connection.close()
+
+    store = Store(str(db))
+    store.create_all()
+
+    tables = set(inspect(store.engine).get_table_names())
+    assert "daily_reports" not in tables
+    assert "schema_metadata" in tables
+    assert "telemetry" in tables

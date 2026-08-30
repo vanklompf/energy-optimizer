@@ -16,14 +16,10 @@ from ..control_store import (
     expire_lockout_if_due,
     is_locked_out,
 )
-from ..shadow_observation import ShadowAction, TelemetrySample, observe_shadow_action
 from ..store import (
     BatteryActionRow,
-    ControlAction,
     ControllerLease,
-    DailyReport,
     EvControlStatus,
-    EvPlanStep,
     EvTelemetry,
     PlanStep,
     Price,
@@ -67,16 +63,12 @@ async def _battery_control_status(request: Request, now: dt.datetime) -> dict:
         lockout_active = is_locked_out(session, now=now)
         lease = session.get(ControllerLease, DEFAULT_SITE_KEY)
         last_action = session.execute(
-            select(ControlAction).order_by(ControlAction.created_at.desc()).limit(1)
+            select(BatteryActionRow).order_by(BatteryActionRow.created_at.desc()).limit(1)
         ).scalar_one_or_none()
         verified_candidates = session.execute(
-            select(ControlAction)
-            .where(
-                ControlAction.result.in_(
-                    ("active", "completed", "cancelled", "failed", "aborted")
-                )
-            )
-            .order_by(ControlAction.updated_at.desc())
+            select(BatteryActionRow)
+            .where(BatteryActionRow.physical_json.is_not(None))
+            .order_by(BatteryActionRow.updated_at.desc())
             .limit(20)
         ).scalars()
         last_verified = next(
@@ -149,8 +141,8 @@ async def _battery_control_status(request: Request, now: dt.datetime) -> dict:
         "current_intent": intent,
         "steady_state": "LOCAL_MSC",
         "active_action": active_action,
-        "last_action": _control_action_dict(last_action),
-        "last_verified_action": _control_action_dict(last_verified),
+        "last_action": _action_dict(last_action),
+        "last_verified_action": _action_dict(last_verified),
         "last_fallback_at": (
             _aware(state.last_fallback_at).isoformat() if state.last_fallback_at else None
         ),
@@ -200,7 +192,7 @@ def _status_dict(value: object) -> dict | None:
     return None
 
 
-def _control_action_dict(action: ControlAction | None) -> dict | None:
+def _action_dict(action: BatteryActionRow | None) -> dict | None:
     if action is None:
         return None
     blockers = None
@@ -222,37 +214,7 @@ def _control_action_dict(action: ControlAction | None) -> dict | None:
         except json.JSONDecodeError:
             intent = {"raw": action.intent_json}
     return {
-        "command_id": action.command_id,
-        "created_at": _aware(action.created_at).isoformat(),
-        "updated_at": _aware(action.updated_at).isoformat(),
-        "source_run_id": action.source_run_id,
-        "interval_start": (
-            _aware(action.interval_start).isoformat() if action.interval_start else None
-        ),
-        "authorization_allowed": action.authorization_allowed,
-        "intent": intent,
-        "blockers": blockers,
-        "requested_state": action.requested_state,
-        "observed_state": action.observed_state,
-        "physical_verification": physical,
-        "result": action.result,
-        "error_code": action.error_code,
-        "latency_ms": action.latency_ms,
-    }
-
-
-def _physical_verified(action: ControlAction) -> bool:
-    if not action.physical_json:
-        return False
-    try:
-        physical = json.loads(action.physical_json)
-    except json.JSONDecodeError:
-        return False
-    return isinstance(physical, dict) and physical.get("verified") is True
-
-
-def _battery_action_dict(action: BatteryActionRow) -> dict:
-    return {
+        "command_id": action.action_id,
         "action_id": action.action_id,
         "created_at": _aware(action.created_at).isoformat(),
         "updated_at": _aware(action.updated_at).isoformat(),
@@ -261,6 +223,14 @@ def _battery_action_dict(action: BatteryActionRow) -> dict:
         "interval_end": _aware(action.interval_end).isoformat(),
         "kind": action.kind,
         "status": action.status,
+        "authorization_allowed": action.authorization_allowed,
+        "intent": intent,
+        "blockers": blockers,
+        "observed_state": action.observed_state,
+        "physical_verification": physical,
+        "result": action.status.lower(),
+        "error_code": action.error_code,
+        "latency_ms": action.latency_ms,
         "requested_power_kw": action.requested_power_kw,
         "target_energy_kwh": action.target_energy_kwh,
         "delivered_energy_kwh": action.delivered_energy_kwh,
@@ -270,6 +240,16 @@ def _battery_action_dict(action: BatteryActionRow) -> dict:
         "failure_reason": action.failure_reason,
         "terminal_at": _iso(action.terminal_at),
     }
+
+
+def _physical_verified(action: BatteryActionRow) -> bool:
+    if not action.physical_json:
+        return False
+    try:
+        physical = json.loads(action.physical_json)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(physical, dict) and physical.get("verified") is True
 
 
 @router.get("/status")
@@ -321,13 +301,6 @@ def get_control_actions(request: Request, limit: int = 20) -> dict:
     with store.session() as session:
         rows = (
             session.execute(
-                select(ControlAction).order_by(ControlAction.created_at.desc()).limit(limit)
-            )
-            .scalars()
-            .all()
-        )
-        battery_actions = (
-            session.execute(
                 select(BatteryActionRow)
                 .order_by(BatteryActionRow.created_at.desc())
                 .limit(limit)
@@ -335,91 +308,7 @@ def get_control_actions(request: Request, limit: int = 20) -> dict:
             .scalars()
             .all()
         )
-    return {
-        "actions": [_control_action_dict(row) for row in rows],
-        "battery_actions": [_battery_action_dict(row) for row in battery_actions],
-    }
-
-
-@router.get("/control/shadow-observations")
-def get_shadow_observations(request: Request, limit: int = 96) -> dict:
-    """Compare completed shadow intents with later passive Sigen telemetry.
-
-    This endpoint is evidence for Stage B only. It never makes a Home Assistant
-    request, sends an MQTT command, or treats a local-EMS match as actuation proof.
-    """
-    store = _store(request)
-    settings = _settings(request)
-    now = dt.datetime.now(tz=dt.UTC)
-    limit = max(1, min(limit, 500))
-    with store.session() as session:
-        actions = (
-            session.execute(
-                select(ControlAction)
-                .where(ControlAction.result == "shadow")
-                .where(ControlAction.interval_start.is_not(None))
-                .order_by(ControlAction.created_at.desc())
-                .limit(limit)
-            )
-            .scalars()
-            .all()
-        )
-        observations = []
-        for action in actions:
-            if action.interval_start is None:
-                continue
-            start = _aware(action.interval_start)
-            end = start + dt.timedelta(hours=settings.step_hours)
-            if end > now or not action.intent_json:
-                continue
-            try:
-                intent = json.loads(action.intent_json)
-            except json.JSONDecodeError:
-                continue
-            if not intent.get("shadow"):
-                continue
-            telemetry = (
-                session.execute(
-                    select(Telemetry)
-                    .where(Telemetry.ts >= start)
-                    .where(Telemetry.ts < end)
-                    .where(Telemetry.stale.is_(False))
-                    .order_by(Telemetry.ts)
-                )
-                .scalars()
-                .all()
-            )
-            observation = observe_shadow_action(
-                ShadowAction(
-                    command_id=action.command_id,
-                    interval_start=start,
-                    dt_hours=settings.step_hours,
-                    direction=str(intent.get("direction", "IDLE")),
-                    requested_power_kw=float(intent.get("requested_power_kw", 0.0)),
-                ),
-                [
-                    TelemetrySample(
-                        ts=_aware(sample.ts),
-                        batt_charge_kw=sample.batt_charge_kw,
-                        batt_discharge_kw=sample.batt_discharge_kw,
-                    )
-                    for sample in telemetry
-                ],
-            )
-            observations.append(
-                {
-                    "command_id": observation.command_id,
-                    "source_run_id": action.source_run_id,
-                    "interval_start": start.isoformat(),
-                    "planned_direction": str(intent.get("direction", "IDLE")),
-                    "requested_power_kw": float(intent.get("requested_power_kw", 0.0)),
-                    "status": observation.status,
-                    "actual_direction": observation.actual_direction,
-                    "average_battery_kw": observation.average_battery_kw,
-                    "sample_count": observation.sample_count,
-                }
-            )
-    return {"observations": observations}
+    return {"actions": [_action_dict(row) for row in rows]}
 
 
 @router.get("/prices")
@@ -467,17 +356,10 @@ def get_plan(request: Request) -> dict:
             .scalars()
             .all()
         )
-        ev_steps = (
-            session.execute(select(EvPlanStep).where(EvPlanStep.run_id == last_run.run_id))
-            .scalars()
-            .all()
-        )
-        ev_by_start = {_aware(step.interval_start): step for step in ev_steps}
         run_dict = _run_dict(last_run)
         step_dicts = [
             _plan_step_dict(
                 step,
-                ev_by_start.get(_aware(step.interval_start)),
                 eta_charge=settings.eta_charge,
                 eta_discharge=settings.eta_discharge,
             )
@@ -502,18 +384,3 @@ def get_runs(request: Request, date: str | None = None) -> dict:
         rows = session.execute(stmt.limit(500)).scalars().all()
         runs = [_run_dict(r) for r in rows]
     return {"runs": runs}
-
-
-@router.get("/reports/daily")
-def get_daily_reports(request: Request) -> dict:
-    store = _store(request)
-    with store.session() as session:
-        rows = (
-            session.execute(select(DailyReport).order_by(DailyReport.date.desc()).limit(365))
-            .scalars()
-            .all()
-        )
-        reports = [
-            {c.name: getattr(r, c.name) for c in DailyReport.__table__.columns} for r in rows
-        ]
-    return {"reports": reports}

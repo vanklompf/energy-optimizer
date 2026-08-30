@@ -3,22 +3,18 @@
 from __future__ import annotations
 
 import datetime as dt
-import json
 import uuid
-from dataclasses import asdict, is_dataclass
 from typing import Any, cast
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import or_, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
-from .store import ControlAction, ControllerLease, ControllerStateRow, utcnow
+from .store import ControllerLease, ControllerStateRow, utcnow
 
 DEFAULT_SITE_KEY = "sigen_plant"
 CONTROLLER_STATE_KEY = "current"
-SUPERVISED_REENTRY_HOLD_PREFIX = "supervised_reentry_hold:"
-SUPERVISED_REENTRY_ACTIVE_PREFIX = "supervised_reentry_active:"
 
 
 def ensure_controller_state(session: Session) -> ControllerStateRow:
@@ -28,63 +24,6 @@ def ensure_controller_state(session: Session) -> ControllerStateRow:
         session.add(row)
         session.flush()
     return row
-
-
-def persist_pending_action(
-    session: Session,
-    *,
-    command_id: str,
-    source_run_id: str | None,
-    interval_start: dt.datetime | None,
-    intent: object | None,
-    authorization_allowed: bool,
-    blockers: list[str] | tuple[str, ...] | None,
-    requested_state: str | None,
-) -> ControlAction:
-    """Persist intent before any external write. Never stores secrets."""
-    action = ControlAction(
-        command_id=command_id,
-        source_run_id=source_run_id,
-        interval_start=interval_start,
-        intent_json=_safe_json(intent),
-        authorization_allowed=authorization_allowed,
-        blockers_json=_safe_json(list(blockers or [])),
-        requested_state=requested_state,
-        result="pending",
-    )
-    session.add(action)
-    session.flush()
-    return action
-
-
-def finalize_action(
-    session: Session,
-    command_id: str,
-    *,
-    observed_state: str | None,
-    physical: object | None,
-    result: str,
-    error_code: str | None = None,
-    latency_ms: float | None = None,
-) -> ControlAction | None:
-    action = session.get(ControlAction, command_id)
-    if action is None:
-        return None
-    action.observed_state = observed_state
-    action.physical_json = _safe_json(physical)
-    action.result = result
-    action.error_code = error_code
-    action.latency_ms = latency_ms
-    action.updated_at = utcnow()
-    return action
-
-
-def list_pending_actions(session: Session) -> list[ControlAction]:
-    return list(
-        session.execute(select(ControlAction).where(ControlAction.result == "pending"))
-        .scalars()
-        .all()
-    )
 
 
 def try_acquire_lease(
@@ -191,42 +130,6 @@ def set_lockout(
     return row
 
 
-def set_supervised_reentry_hold(
-    session: Session,
-    *,
-    request_id: str,
-    fallback_verified: bool,
-    now: dt.datetime | None = None,
-) -> ControllerStateRow:
-    """Hold a completed re-entry in lockout until explicit operator acceptance."""
-    now = _aware(now or utcnow())
-    row = ensure_controller_state(session)
-    row.state = "LOCKOUT"
-    row.lockout_reason = (
-        f"{SUPERVISED_REENTRY_HOLD_PREFIX}{request_id}:"
-        f"{'verified' if fallback_verified else 'unverified'}"
-    )
-    row.lockout_until = None
-    row.updated_at = now
-    return row
-
-
-def set_supervised_reentry_active(
-    session: Session,
-    *,
-    request_id: str,
-    now: dt.datetime | None = None,
-) -> ControllerStateRow:
-    """Persist the sole planner bypass after its in-memory command is armed."""
-    now = _aware(now or utcnow())
-    row = ensure_controller_state(session)
-    row.state = "LOCKOUT"
-    row.lockout_reason = f"{SUPERVISED_REENTRY_ACTIVE_PREFIX}{request_id}"
-    row.lockout_until = None
-    row.updated_at = now
-    return row
-
-
 def clear_lockout(session: Session, *, now: dt.datetime | None = None) -> ControllerStateRow:
     """Drop backoff only. Do not DISARM a live command.
 
@@ -240,7 +143,6 @@ def clear_lockout(session: Session, *, now: dt.datetime | None = None) -> Contro
         row.state = "DISARMED"
     row.lockout_reason = None
     row.lockout_until = None
-    row.consecutive_failures = 0
     row.updated_at = now
     return row
 
@@ -278,7 +180,6 @@ def expire_lockout_if_due(
         return row
     row.lockout_until = None
     row.lockout_reason = None
-    row.consecutive_failures = 0
     if row.state == "LOCKOUT":
         row.state = "DISARMED"
     row.updated_at = now
@@ -288,10 +189,6 @@ def expire_lockout_if_due(
 def is_locked_out(session: Session, *, now: dt.datetime | None = None) -> bool:
     now = _aware(now or utcnow())
     row = ensure_controller_state(session)
-    if row.lockout_reason and row.lockout_reason.startswith(
-        (SUPERVISED_REENTRY_ACTIVE_PREFIX, SUPERVISED_REENTRY_HOLD_PREFIX)
-    ):
-        return True
     return bool(row.lockout_until is not None and _aware(row.lockout_until) > now)
 
 
@@ -303,16 +200,3 @@ def _aware(value: dt.datetime) -> dt.datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=dt.UTC)
     return value.astimezone(dt.UTC)
-
-
-def _safe_json(value: object | None) -> str | None:
-    if value is None:
-        return None
-    if is_dataclass(value) and not isinstance(value, type):
-        value = asdict(value)
-    text = json.dumps(value, default=str, sort_keys=True)
-    lowered = text.lower()
-    for needle in ("bearer ", "ha_token", "authorization", "password", "arm_token"):
-        if needle in lowered:
-            raise ValueError("refusing to persist secret-like control payload")
-    return text

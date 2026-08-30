@@ -149,9 +149,8 @@ go-live if you would rather commission first.
 
 ## Stage 0c — known gaps (done)
 
-- Daily report job in [`scheduler.py`](../src/energy_optimizer/scheduler.py)
-  currently just re-runs `_optimise`; implement a real daily report or remove the
-  job.
+- Daily derived reports and counterfactual caches were removed. SQLite now retains
+  actual history indefinitely and bounds only forecasts and operational plans.
 - The SPA badge in
   [`frontend/src/App.tsx`](../frontend/src/App.tsx) is hardcoded to `dry_run`;
   drive it from `/api/status`.

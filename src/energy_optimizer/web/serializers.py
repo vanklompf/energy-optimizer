@@ -9,7 +9,6 @@ from ..config import Settings
 from ..ev import EV_FULL_TARGET_SOC_PCT
 from ..store import (
     EvControlStatus,
-    EvPlanStep,
     EvTelemetry,
     PlanStep,
     Price,
@@ -138,7 +137,6 @@ def _run_dict(r: Run | None) -> dict | None:
         "objective_pln": r.objective_pln,
         "horizon_hours": r.horizon_hours,
         "known_price_hours": r.known_price_hours,
-        "solver_input_sha256": r.solver_input_sha256,
         "solve_ms": r.solve_ms,
         "safety": safety,
     }
@@ -146,14 +144,13 @@ def _run_dict(r: Run | None) -> dict | None:
 
 def _plan_step_dict(
     s: PlanStep,
-    ev: EvPlanStep | None = None,
     *,
     eta_charge: float = 1.0,
     eta_discharge: float = 1.0,
 ) -> dict:
     dt_hours = s.dt_hours
     divisor = dt_hours if dt_hours > 0 else 1.0
-    ev_charge_kwh = ev.charge_kwh if ev else 0.0
+    ev_charge_kwh = s.ev_charge_kwh
     return {
         "interval_start": _iso(s.interval_start),
         "dt_hours": dt_hours,
@@ -168,7 +165,7 @@ def _plan_step_dict(
         "soc_pct_end": s.soc_pct_end,
         "marginal_value": s.marginal_value,
         "ev_charge_kwh": ev_charge_kwh,
-        "ev_planned_on": ev.planned_on if ev else False,
+        "ev_planned_on": s.ev_planned_on,
         # Plan flows are stored as interval energies. Expose average terminal power
         # for charts and control-oriented displays while preserving the raw flows.
         "grid_import_kw": (s.grid_to_load_kwh + s.grid_to_battery_kwh / eta_charge) / divisor,

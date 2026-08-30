@@ -41,7 +41,6 @@ export interface RunSummary {
   objective_pln: number | null;
   horizon_hours: number;
   known_price_hours: number;
-  solver_input_sha256: string | null;
   solve_ms: number | null;
   safety: RunSafety | null;
 }
@@ -99,11 +98,10 @@ export interface BatteryControlAction {
   created_at: string;
   updated_at: string;
   source_run_id: string | null;
-  interval_start: string | null;
-  authorization_allowed: boolean;
+  interval_start: string;
+  authorization_allowed: boolean | null;
   intent: Record<string, unknown> | null;
   blockers: string[] | null;
-  requested_state: string | null;
   observed_state: string | null;
   result: string;
   error_code: string | null;
@@ -266,5 +264,4 @@ export const api = {
   plan: () => getJSON<PlanResponse>("/api/plan"),
   prices: (pastHours = 12, futureHours = 24) =>
     getJSON<PricesResponse>(`/api/prices?past_hours=${pastHours}&future_hours=${futureHours}`),
-  dailyReports: () => getJSON<{ reports: Record<string, unknown>[] }>("/api/reports/daily"),
 };

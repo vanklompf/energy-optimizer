@@ -1,8 +1,8 @@
 """Application service: orchestrates collection, optimisation and publishing.
 
 Holds the long-lived dependencies (settings, store, MQTT publisher) and exposes the unit
-jobs the scheduler calls. Each optimise run writes an auditable ``runs`` + ``plan_steps``
-record including an immutable, hashed ``solver_input`` snapshot.
+jobs the scheduler calls. Optimiser runs and plan steps are bounded operational state;
+physical telemetry, prices, settlements, and actions are permanent history.
 """
 
 from __future__ import annotations
@@ -49,7 +49,6 @@ from .mqtt_publish import MqttConfig, MqttPublisher, RecommendationState
 from .optimiser import OptimiserParams, optimise
 from .planning import (
     FORECAST_HISTORY_RETENTION_DAYS,
-    SOLVER_INPUT_SCHEMA,
     PlanningMixin,
     has_complete_telemetry_coverage,
     hourly_from_map,
@@ -60,13 +59,13 @@ from .pstryk_client import PstrykClient
 from .safety import SafetyInputs, Status, evaluate
 from .store import (
     EvControlStatus,
-    EvPlanStep,
     EvTelemetry,
     Forecast,
     PlanStep,
     Price,
     PstrykMeterInterval,
     Run,
+    SiteConfiguration,
     Store,
     Telemetry,
     utcnow,
@@ -74,6 +73,7 @@ from .store import (
 from .watchdog import watchdog_health_from_ha as watchdog_health_from_ha
 
 logger = logging.getLogger(__name__)
+OPERATIONAL_HISTORY_DAYS = 30
 
 
 class Service(BatteryMixin, PlanningMixin):
@@ -88,6 +88,36 @@ class Service(BatteryMixin, PlanningMixin):
         self._battery_control_lock = asyncio.Lock()
         self._battery_lease_healthy = False
         self._last_battery_cycle_at: dt.datetime | None = None
+        self._record_site_configuration()
+
+    def _record_site_configuration(self) -> None:
+        """Record physical and economic assumptions only when they change."""
+        s = self.settings
+        values = {
+            "battery_capacity_kwh": s.battery_capacity_kwh,
+            "battery_max_charge_kw": s.battery_max_charge_kw,
+            "battery_max_discharge_kw": s.battery_max_discharge_kw,
+            "battery_hard_soc_min_pct": s.battery_hard_soc_min_pct,
+            "battery_soc_min_pct": s.battery_soc_min_pct,
+            "battery_soc_max_pct": s.battery_soc_max_pct,
+            "battery_round_trip_efficiency": s.battery_round_trip_efficiency,
+            "site_import_limit_kw": s.site_import_limit_kw,
+            "site_export_limit_kw": s.site_export_limit_kw,
+            "inverter_limit_kw": s.inverter_limit_kw,
+            "degradation_cost_pln_per_kwh": s.degradation_cost_pln_per_kwh,
+            "import_price_adjustment_pln_kwh": s.import_price_adjustment_pln_kwh,
+            "ev_capacity_kwh": s.ev_capacity_kwh,
+            "ev_charge_power_kw": s.ev_charge_power_kw,
+            "ev_charge_efficiency": s.ev_charge_efficiency,
+        }
+        payload = json.dumps(values, sort_keys=True, separators=(",", ":"))
+        config_hash = hashlib.sha256(payload.encode()).hexdigest()
+        with self.store.session() as session:
+            latest = session.execute(
+                select(SiteConfiguration).order_by(SiteConfiguration.effective_at.desc()).limit(1)
+            ).scalar_one_or_none()
+            if latest is None or latest.config_hash != config_hash:
+                session.add(SiteConfiguration(config_hash=config_hash, values_json=payload))
 
     # --- lifecycle ---------------------------------------------------------
     def start_mqtt(self) -> None:
@@ -223,16 +253,16 @@ class Service(BatteryMixin, PlanningMixin):
             run = session.execute(select(Run).order_by(Run.ts.desc()).limit(1)).scalar_one_or_none()
             if run is not None and (now - _aware(run.ts)).total_seconds() <= 30 * 60:
                 step = session.execute(
-                    select(EvPlanStep)
-                    .where(EvPlanStep.run_id == run.run_id)
-                    .where(EvPlanStep.interval_start <= now)
-                    .order_by(EvPlanStep.interval_start.desc())
+                    select(PlanStep)
+                    .where(PlanStep.run_id == run.run_id)
+                    .where(PlanStep.interval_start <= now)
+                    .order_by(PlanStep.interval_start.desc())
                     .limit(1)
                 ).scalar_one_or_none()
                 if step is not None:
                     step_start = _aware(step.interval_start)
                     if now < step_start + dt.timedelta(minutes=s.step_minutes):
-                        planned_on = bool(step.planned_on)
+                        planned_on = bool(step.ev_planned_on)
 
         if force_off:
             planned_on = None
@@ -358,18 +388,7 @@ class Service(BatteryMixin, PlanningMixin):
         async with PstrykClient(s.pstryk_api_key, s.pstryk_base_url) as client:
             frames = await client.fetch_meter_values(start, end, resolution="hour")
         fetched_at = utcnow()
-        accepted_starts = [frame.interval_start for frame in frames]
         with self.store.session() as session:
-            stale_rows = (
-                delete(PstrykMeterInterval)
-                .where(PstrykMeterInterval.interval_start >= start)
-                .where(PstrykMeterInterval.interval_end <= now)
-            )
-            if accepted_starts:
-                stale_rows = stale_rows.where(
-                    PstrykMeterInterval.interval_start.not_in(accepted_starts)
-                )
-            session.execute(stale_rows)
             for frame in frames:
                 session.merge(
                     PstrykMeterInterval(
@@ -387,7 +406,7 @@ class Service(BatteryMixin, PlanningMixin):
         return len(frames)
 
     async def bootstrap(self) -> None:
-        """One-shot startup backfill so reports and the price chart have history
+        """One-shot startup backfill so load calibration and the price chart have history
         immediately instead of only after hours/days of live collection."""
         price_days = self.settings.pstryk_history_bootstrap_days
         if price_days > 0:
@@ -407,8 +426,10 @@ class Service(BatteryMixin, PlanningMixin):
             logger.exception("telemetry history bootstrap failed")
 
     async def bootstrap_telemetry_history(self, days: int) -> int:
-        """Backfill hourly telemetry from the Home Assistant recorder so reports have real
-        PV/load history. Idempotent: skipped when telemetry already reaches back far enough."""
+        """Backfill physical history from Home Assistant for calibration and replay.
+
+        Idempotent: skipped when telemetry already reaches back far enough.
+        """
         s = self.settings
         if not s.ha_token or days <= 0:
             return 0
@@ -443,17 +464,43 @@ class Service(BatteryMixin, PlanningMixin):
         with self.store.session() as session:
             for tick in ticks:
                 charge_kw, discharge_kw = _split_battery_power(histories["batt_power_kw"].get(tick))
-                session.merge(
-                    Telemetry(
+                row = session.get(Telemetry, tick)
+                if row is None:
+                    row = Telemetry(
                         ts=tick,
-                        soc_pct=histories["soc_pct"].get(tick),
-                        pv_kw=histories["pv_kw"].get(tick),
-                        load_kw=histories["load_kw"].get(tick),
-                        grid_import_kw=histories["grid_import_kw"].get(tick),
-                        grid_export_kw=histories["grid_export_kw"].get(tick),
-                        batt_charge_kw=charge_kw,
-                        batt_discharge_kw=discharge_kw,
-                        stale=False,
+                        soc_pct=None,
+                        pv_kw=None,
+                        load_kw=None,
+                        grid_import_kw=None,
+                        grid_export_kw=None,
+                        batt_charge_kw=None,
+                        batt_discharge_kw=None,
+                        stale=True,
+                    )
+                    session.add(row)
+                for field in (
+                    "soc_pct",
+                    "pv_kw",
+                    "load_kw",
+                    "grid_import_kw",
+                    "grid_export_kw",
+                ):
+                    value = histories[field].get(tick)
+                    if value is not None:
+                        setattr(row, field, value)
+                if charge_kw is not None and discharge_kw is not None:
+                    row.batt_charge_kw = charge_kw
+                    row.batt_discharge_kw = discharge_kw
+                row.stale = any(
+                    getattr(row, field) is None
+                    for field in (
+                        "soc_pct",
+                        "pv_kw",
+                        "load_kw",
+                        "grid_import_kw",
+                        "grid_export_kw",
+                        "batt_charge_kw",
+                        "batt_discharge_kw",
                     )
                 )
                 count += 1
@@ -594,10 +641,6 @@ class Service(BatteryMixin, PlanningMixin):
                 status = Status.BLOCKED
                 safety.blockers.append(f"solver status: {result.status}")
 
-        solver_input = self._solver_input_snapshot(intervals, soc_start_kwh, params)
-        blob = json.dumps(solver_input, sort_keys=True, default=str)
-        sha = hashlib.sha256(blob.encode()).hexdigest()
-
         decision = classify_next_action(
             steps,
             buy_price=intervals[0].buy_price if intervals else None,
@@ -655,10 +698,6 @@ class Service(BatteryMixin, PlanningMixin):
                     mode=s.mode,
                     horizon_hours=effective_horizon_hours,
                     known_price_hours=known_hours,
-                    input_state=json.dumps({"soc_pct": soc_start_pct}),
-                    solver_input=blob,
-                    solver_input_schema=SOLVER_INPUT_SCHEMA,
-                    solver_input_sha256=sha,
                     objective_pln=objective,
                     status=status.value,
                     reason=decision.reason,
@@ -695,20 +734,32 @@ class Service(BatteryMixin, PlanningMixin):
                         curtail_kwh=step.curtail_kwh,
                         soc_pct_end=step.soc_pct_end,
                         marginal_value=step.marginal_value,
-                    )
-                )
-                session.add(
-                    EvPlanStep(
-                        run_id=run_id,
-                        interval_start=step_start,
-                        charge_kwh=step.ev_charge_kwh,
-                        planned_on=step.ev_charge_kwh > 1e-6,
+                        ev_charge_kwh=step.ev_charge_kwh,
+                        ev_planned_on=step.ev_charge_kwh > 1e-6,
                     )
                 )
 
         self._publish_recommendation(decision, status, objective)
         logger.info("Optimise run %s status=%s objective=%s", run_id, status.value, objective)
         return run_id
+
+    def cleanup_operational_history(self, now: dt.datetime | None = None) -> dict[str, int]:
+        """Bound planner artifacts while retaining actual history indefinitely."""
+        now = now or utcnow()
+        forecast_cutoff = now - dt.timedelta(days=FORECAST_HISTORY_RETENTION_DAYS)
+        run_cutoff = now - dt.timedelta(days=OPERATIONAL_HISTORY_DAYS)
+        with self.store.session() as session:
+            forecast_result = session.execute(
+                delete(Forecast).where(Forecast.interval_start < forecast_cutoff)
+            )
+            old_run_ids = select(Run.run_id).where(Run.ts < run_cutoff)
+            session.execute(delete(PlanStep).where(PlanStep.run_id.in_(old_run_ids)))
+            session.execute(delete(Forecast).where(Forecast.run_id.in_(old_run_ids)))
+            run_result = session.execute(delete(Run).where(Run.ts < run_cutoff))
+        return {
+            "forecasts": int(getattr(forecast_result, "rowcount", 0) or 0),
+            "runs": int(getattr(run_result, "rowcount", 0) or 0),
+        }
 
     def optimiser_params(self, ev: EvRequirements | None = None) -> OptimiserParams:
         s = self.settings
@@ -819,8 +870,6 @@ class Service(BatteryMixin, PlanningMixin):
                     next_action_power_kw=decision.power_kw,
                     target_soc=decision.target_soc_pct,
                     expected_profit_today=-(objective or 0.0),
-                    actual_cost_today=0.0,
-                    missed_opportunity_today=0.0,
                     decision_reason=decision.reason,
                     confidence=status.value,
                     control_enabled=self.settings.battery_actuation_live,

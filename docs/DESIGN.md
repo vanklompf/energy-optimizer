@@ -79,11 +79,10 @@ flowchart LR
 | `safety.py` | Plan status + independent `control_authorized` gate |
 | `ha_client.py` | HA state/history reads and controlled service calls |
 | `pstryk_client.py` | Dynamic prices + settled meter intervals |
-| `control_store.py` | Control audit log, single-owner lease, lockout state |
+| `action_store.py` / `control_store.py` | Action history, single-owner lease, lockout state |
 | `watchdog.py` | Heartbeat health for the independent HA OFF-only fallback |
 | `store.py` | SQLAlchemy SQLite persistence |
 | `mqtt_publish.py` | HA MQTT discovery + recommendation/control sensors |
-| `simulator.py` / `policies.py` / `accounting.py` | Daily reporting and cost accounting |
 | `web/` | FastAPI REST + OIDC + SPA hosting |
 
 ## Data flows
@@ -92,9 +91,8 @@ flowchart LR
 - **Prices**: Pstryk dynamic prices (buy/sell) → `prices`; beyond the known
   horizon, prices are padded with a median-by-hour and flagged low-confidence.
 - **Billing truth**: settled Pstryk import/export is the *sole* source for billed
-  energy, daily reports, and historical load calibration. The app does not
-  substitute Sigen grid counters or zero-fill missing settled intervals; an
-  incomplete hour is reported as incomplete.
+  energy and historical load calibration. The app does not substitute Sigen grid
+  counters or zero-fill missing settled intervals.
 - **Forecasts**: PV from Forecast.Solar/Solcast with trailing error correction;
   load from a median by (hour, weekday/weekend) over ~28 days.
 
@@ -102,13 +100,19 @@ flowchart LR
 
 ```
 telemetry / ev_telemetry            # live plant + vehicle state
-prices                              # buy/sell components; source api|forecast
-forecasts
-runs / plan_steps / ev_plan_steps  # audit log; each run snapshots solver input (SHA-256)
+prices / pstryk_meter_intervals     # tariff and settled billing truth
+battery_actions                    # lifecycle + authorization + physical evidence
+battery_command_events             # append-only entry/fallback command evidence
+site_configurations                # dated physical/economic assumptions
+forecasts                          # 14-day calibration window
+runs / plan_steps                  # 30-day operational plan window, including EV
 ev_control_status                  # latest relay decision
-control_actions / controller_state / controller_lease
-daily_reports
+controller_state / controller_lease
 ```
+
+Actual history is retained indefinitely. A daily maintenance job removes only old
+forecasts, runs, and their plan steps. Schema version 1 is an intentional clean break:
+on first startup, a database from the previous schema is discarded and recreated.
 
 ## Optimisation model
 
@@ -205,8 +209,8 @@ The concrete code changes implementing this simplification are in
 FastAPI serves the SPA and a read-oriented REST API:
 
 ```
-GET  /api/status /api/prices /api/plan /api/runs /api/reports/daily
-GET  /api/control/actions /api/control/shadow-observations
+GET  /api/status /api/prices /api/plan /api/runs
+GET  /api/control/actions
 GET  /healthz
 ```
 

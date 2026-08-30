@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import uuid
+from dataclasses import asdict, is_dataclass
 from typing import cast
 
 from sqlalchemy import select, update
@@ -20,7 +22,7 @@ from .action_domain import (
     can_transition,
     integrated_energy_kwh,
 )
-from .store import BatteryActionRow, utcnow
+from .store import BatteryActionRow, BatteryCommandEvent, utcnow
 
 
 def create_for_interval(session: Session, spec: ActionSpec) -> tuple[BatteryActionRow, bool]:
@@ -126,5 +128,74 @@ def record_sample(session: Session, action_id: str, sample: ActionSample) -> Bat
     return row
 
 
+def record_authorization(
+    session: Session,
+    action_id: str,
+    *,
+    intent: object,
+    allowed: bool,
+    blockers: list[str] | tuple[str, ...],
+) -> BatteryActionRow:
+    """Commit redacted command intent before any external write."""
+    row = session.get(BatteryActionRow, action_id)
+    if row is None:
+        raise ValueError("action not found")
+    row.intent_json = _safe_json(intent)
+    row.authorization_allowed = allowed
+    row.blockers_json = _safe_json(list(blockers))
+    row.updated_at = utcnow()
+    session.flush()
+    return row
+
+
+def record_outcome(
+    session: Session,
+    action_id: str | None,
+    *,
+    phase: str,
+    observed_state: str | None,
+    physical: object | None,
+    reason: str | None = None,
+    error_code: str | None = None,
+    latency_ms: float | None = None,
+) -> BatteryActionRow | None:
+    """Append physical evidence and update the action's latest-outcome summary."""
+    physical_json = _safe_json(physical)
+    session.add(
+        BatteryCommandEvent(
+            event_id=str(uuid.uuid4()),
+            action_id=action_id,
+            phase=phase,
+            reason=reason,
+            observed_state=observed_state,
+            physical_json=physical_json,
+            error_code=error_code,
+            latency_ms=latency_ms,
+        )
+    )
+    row = session.get(BatteryActionRow, action_id) if action_id is not None else None
+    if row is None:
+        return None
+    row.observed_state = observed_state
+    row.physical_json = physical_json
+    row.error_code = error_code
+    row.latency_ms = latency_ms
+    row.updated_at = utcnow()
+    return row
+
+
 def _aware(value: dt.datetime) -> dt.datetime:
     return value.replace(tzinfo=dt.UTC) if value.tzinfo is None else value.astimezone(dt.UTC)
+
+
+def _safe_json(value: object | None) -> str | None:
+    if value is None:
+        return None
+    if is_dataclass(value) and not isinstance(value, type):
+        value = asdict(value)
+    text = json.dumps(value, default=str, sort_keys=True)
+    lowered = text.lower()
+    for needle in ("bearer ", "ha_token", "authorization", "password", "arm_token"):
+        if needle in lowered:
+            raise ValueError("refusing to persist secret-like control payload")
+    return text

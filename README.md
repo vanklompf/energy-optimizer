@@ -12,12 +12,12 @@ it defaults to `dry_run` (plan + MQTT recommendations, no inverter writes). Sett
 to a small fail-closed safety layer. EV relay control is a separate opt-in
 (`EO_EV_CONTROL_ENABLED`) with fail-safe OFF and anti-cycling delays.
 
-Settled Pstryk meter values are the sole source for billed import/export, daily reports,
-and historical load calibration. PvOpti deliberately does not fall back to
+Settled Pstryk meter values are the sole source for billed import/export and historical
+load calibration. PvOpti deliberately does not fall back to
 Sigen grid counters when Pstryk has not settled an interval. Sigen is used only for
-live behind-the-meter power, PV, battery, and SoC telemetry. Reports require contiguous
-hourly settlement and price data plus coverage-checked, time-integrated telemetry;
-incomplete hours are reported instead of being zero-filled.
+live behind-the-meter power, PV, battery, and SoC telemetry. Actual telemetry, prices,
+settlements, actions, and dated site assumptions are retained indefinitely in SQLite;
+forecasts and plans are bounded operational state.
 
 Documentation:
 

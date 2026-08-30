@@ -1,8 +1,8 @@
 """SQLite persistence via SQLAlchemy 2.0 (declarative).
 
-Schema mirrors the design's storage section. ``runs`` + ``plan_steps`` form the audit
-log; ``runs.solver_input`` is an immutable versioned snapshot whose SHA-256 detects
-mutation. Timestamps are stored as timezone-aware UTC datetimes.
+Schema mirrors the design's storage section. Actual physical history is permanent;
+``runs`` + ``plan_steps`` are bounded operational state. Timestamps are stored as
+timezone-aware UTC datetimes.
 """
 
 from __future__ import annotations
@@ -17,15 +17,19 @@ from sqlalchemy import (
     DateTime,
     Float,
     Integer,
+    MetaData,
     String,
     UniqueConstraint,
     create_engine,
+    inspect,
 )
 from sqlalchemy import (
     Text as SAText,
 )
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+
+SCHEMA_VERSION = 1
 
 
 def utcnow() -> dt.datetime:
@@ -34,6 +38,13 @@ def utcnow() -> dt.datetime:
 
 class Base(DeclarativeBase):
     pass
+
+
+class SchemaMetadata(Base):
+    __tablename__ = "schema_metadata"
+
+    key: Mapped[str] = mapped_column(String(32), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer)
 
 
 class Telemetry(Base):
@@ -119,10 +130,6 @@ class Run(Base):
     mode: Mapped[str] = mapped_column(String(16))
     horizon_hours: Mapped[float] = mapped_column(Float)
     known_price_hours: Mapped[float] = mapped_column(Float)
-    input_state: Mapped[str | None] = mapped_column(SAText)
-    solver_input: Mapped[str | None] = mapped_column(SAText)
-    solver_input_schema: Mapped[str | None] = mapped_column(String(32))
-    solver_input_sha256: Mapped[str | None] = mapped_column(String(64))
     objective_pln: Mapped[float | None] = mapped_column(Float)
     status: Mapped[str] = mapped_column(String(16))  # ok|blocked|low_confidence
     reason: Mapped[str | None] = mapped_column(SAText)
@@ -146,15 +153,8 @@ class PlanStep(Base):
     curtail_kwh: Mapped[float] = mapped_column(Float, default=0.0)
     soc_pct_end: Mapped[float] = mapped_column(Float, default=0.0)
     marginal_value: Mapped[float | None] = mapped_column(Float)
-
-
-class EvPlanStep(Base):
-    __tablename__ = "ev_plan_steps"
-
-    run_id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    interval_start: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
-    charge_kwh: Mapped[float] = mapped_column(Float, default=0.0)
-    planned_on: Mapped[bool] = mapped_column(Boolean, default=False)
+    ev_charge_kwh: Mapped[float] = mapped_column(Float, default=0.0)
+    ev_planned_on: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
 class EvControlStatus(Base):
@@ -168,48 +168,6 @@ class EvControlStatus(Base):
     reason: Mapped[str] = mapped_column(SAText)
 
 
-class DailyReport(Base):
-    __tablename__ = "daily_reports"
-    __table_args__ = (UniqueConstraint("date", name="uq_daily_reports_date"),)
-
-    date: Mapped[str] = mapped_column(String(10), primary_key=True)  # ISO date, local
-    actual_cost_pln: Mapped[float | None] = mapped_column(Float)
-    optimizer_sim_cost_pln: Mapped[float | None] = mapped_column(Float)
-    pvonly_cost_pln: Mapped[float | None] = mapped_column(Float)
-    selfcons_cost_pln: Mapped[float | None] = mapped_column(Float)
-    missed_opportunity_pln: Mapped[float | None] = mapped_column(Float)
-    actual_import_kwh: Mapped[float | None] = mapped_column(Float)
-    actual_export_kwh: Mapped[float | None] = mapped_column(Float)
-    battery_cycles: Mapped[float | None] = mapped_column(Float)
-    degradation_cost_pln: Mapped[float | None] = mapped_column(Float)
-    pv_forecast_mae_kwh: Mapped[float | None] = mapped_column(Float)
-    load_forecast_mae_kwh: Mapped[float | None] = mapped_column(Float)
-    forecast_error_cost_pln: Mapped[float | None] = mapped_column(Float)
-
-
-class ControlAction(Base):
-    """Append-only audit of battery control decisions and outcomes. Never stores secrets."""
-
-    __tablename__ = "control_actions"
-
-    command_id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    created_at: Mapped[dt.datetime] = mapped_column(
-        DateTime(timezone=True), default=utcnow, index=True
-    )
-    updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
-    source_run_id: Mapped[str | None] = mapped_column(String(64))
-    interval_start: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
-    intent_json: Mapped[str | None] = mapped_column(SAText)
-    authorization_allowed: Mapped[bool] = mapped_column(Boolean, default=False)
-    blockers_json: Mapped[str | None] = mapped_column(SAText)
-    requested_state: Mapped[str | None] = mapped_column(String(32))
-    observed_state: Mapped[str | None] = mapped_column(String(32))
-    physical_json: Mapped[str | None] = mapped_column(SAText)
-    result: Mapped[str] = mapped_column(String(32), default="pending")  # pending|ok|failed|fallback
-    error_code: Mapped[str | None] = mapped_column(String(64))
-    latency_ms: Mapped[float | None] = mapped_column(Float)
-
-
 class ControllerStateRow(Base):
     """Singleton controller state including lockout. key always ``current``."""
 
@@ -217,11 +175,8 @@ class ControllerStateRow(Base):
 
     key: Mapped[str] = mapped_column(String(16), primary_key=True, default="current")
     state: Mapped[str] = mapped_column(String(32), default="DISARMED")
-    armed_reason: Mapped[str | None] = mapped_column(SAText)
-    consecutive_failures: Mapped[int] = mapped_column(default=0)
     lockout_until: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     lockout_reason: Mapped[str | None] = mapped_column(SAText)
-    last_successful_command_id: Mapped[str | None] = mapped_column(String(64))
     last_fallback_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     last_fallback_verified: Mapped[bool] = mapped_column(Boolean, default=False)
     last_heartbeat_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
@@ -241,7 +196,7 @@ class ControllerLease(Base):
 
 
 class BatteryActionRow(Base):
-    """Durable, bounded planner action. Exactly one row may own an interval."""
+    """Durable action lifecycle and physical command audit for one interval."""
 
     __tablename__ = "battery_actions"
     __table_args__ = (
@@ -251,7 +206,9 @@ class BatteryActionRow(Base):
     action_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     interval_start: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), index=True)
     interval_end: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True))
-    source_run_id: Mapped[str] = mapped_column(String(64))
+    # Planning rows are operational and expire; this identifier remains useful context
+    # without making permanent action history depend on retained plans.
+    source_run_id: Mapped[str | None] = mapped_column(String(64))
     kind: Mapped[str] = mapped_column(String(24))
     status: Mapped[str] = mapped_column(String(24), default="QUEUED", index=True)
     requested_power_kw: Mapped[float] = mapped_column(Float)
@@ -272,6 +229,43 @@ class BatteryActionRow(Base):
     active_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     restore_started_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     terminal_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    intent_json: Mapped[str | None] = mapped_column(SAText)
+    authorization_allowed: Mapped[bool | None] = mapped_column(Boolean)
+    blockers_json: Mapped[str | None] = mapped_column(SAText)
+    observed_state: Mapped[str | None] = mapped_column(String(32))
+    physical_json: Mapped[str | None] = mapped_column(SAText)
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    latency_ms: Mapped[float | None] = mapped_column(Float)
+
+
+class BatteryCommandEvent(Base):
+    """Append-only evidence for every Remote EMS command transaction."""
+
+    __tablename__ = "battery_command_events"
+
+    event_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    action_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, index=True
+    )
+    phase: Mapped[str] = mapped_column(String(16))
+    reason: Mapped[str | None] = mapped_column(SAText)
+    observed_state: Mapped[str | None] = mapped_column(String(32))
+    physical_json: Mapped[str | None] = mapped_column(SAText)
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    latency_ms: Mapped[float | None] = mapped_column(Float)
+
+
+class SiteConfiguration(Base):
+    """Effective physical/economic assumptions, recorded only when they change."""
+
+    __tablename__ = "site_configurations"
+
+    effective_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), primary_key=True, default=utcnow
+    )
+    config_hash: Mapped[str] = mapped_column(String(64))
+    values_json: Mapped[str] = mapped_column(SAText)
 
 
 class Store:
@@ -283,7 +277,22 @@ class Store:
         self._session_factory = sessionmaker(bind=self.engine, expire_on_commit=False)
 
     def create_all(self) -> None:
+        tables = set(inspect(self.engine).get_table_names())
+        if tables and "schema_metadata" not in tables:
+            # One intentional clean break from the pre-history-ledger schema. The
+            # application owns this SQLite file and existing records are disposable.
+            legacy = MetaData()
+            legacy.reflect(bind=self.engine)
+            legacy.drop_all(bind=self.engine)
         Base.metadata.create_all(self.engine)
+        with self.session() as session:
+            metadata = session.get(SchemaMetadata, "schema")
+            if metadata is None:
+                session.add(SchemaMetadata(key="schema", version=SCHEMA_VERSION))
+            elif metadata.version != SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"unsupported database schema {metadata.version}; expected {SCHEMA_VERSION}"
+                )
 
     @contextmanager
     def session(self) -> Iterator[Session]:

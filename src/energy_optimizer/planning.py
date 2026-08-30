@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
-from dataclasses import asdict
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -15,7 +14,7 @@ from .config import Settings
 from .forecast.load import LoadForecaster, LoadSample
 from .forecast.pv import CORRECTION_MAX, CORRECTION_MIN, PvForecaster
 from .ha_client import HaState
-from .optimiser import IntervalInput, OptimiserParams
+from .optimiser import IntervalInput
 from .store import Forecast, Price, PstrykMeterInterval, Run, Store, Telemetry
 from .telemetry_energy import complete_hourly_energy
 
@@ -26,13 +25,11 @@ PV_CALIBRATION_MAX_HOURS = 12
 PV_CALIBRATION_MIN_HOURS = 3
 PV_CALIBRATION_MIN_HOURLY_KWH = 0.05
 PV_CALIBRATION_MIN_TOTAL_KWH = 1.0
-SOLVER_INPUT_SCHEMA = "2"
-
 logger = logging.getLogger(__name__)
 
 
 class PlanningMixin:
-    """Interval grid, forecasts, and solver-input snapshots for Service."""
+    """Interval grid and forecasts for Service."""
 
     settings: Settings
     store: Store
@@ -343,17 +340,6 @@ class PlanningMixin:
             },
         }
         return samples, diagnostics
-
-    def _solver_input_snapshot(
-        self, intervals: list[IntervalInput], soc_start_kwh: float, params: OptimiserParams
-    ) -> dict[str, object]:
-        return {
-            "schema": SOLVER_INPUT_SCHEMA,
-            "soc_start_kwh": soc_start_kwh,
-            "params": asdict(params),
-            "intervals": [asdict(i) for i in intervals],
-        }
-
 
 def _aware(value: dt.datetime) -> dt.datetime:
     return value if value.tzinfo else value.replace(tzinfo=dt.UTC)

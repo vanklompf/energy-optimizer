@@ -7,19 +7,16 @@ import pytest
 from fastapi.testclient import TestClient
 
 from energy_optimizer.action_domain import ActionKind, ActionSpec
-from energy_optimizer.action_store import create_for_interval
+from energy_optimizer.action_store import create_for_interval, record_authorization, record_outcome
 from energy_optimizer.config import Settings
 from energy_optimizer.store import (
-    ControlAction,
     ControllerStateRow,
     EvControlStatus,
-    EvPlanStep,
     EvTelemetry,
     PlanStep,
     Price,
     PstrykMeterInterval,
     Run,
-    Telemetry,
 )
 from energy_optimizer.web import create_app
 
@@ -144,28 +141,8 @@ def test_status_reports_recovery_required_as_active_lockout(client: TestClient) 
 def test_control_actions_history_is_read_only(client: TestClient) -> None:
     store = client.app.state.store
     with store.session() as session:
-        from energy_optimizer.control_store import finalize_action, persist_pending_action
-
-        persist_pending_action(
-            session,
-            command_id="hist-1",
-            source_run_id="shadow-run",
-            interval_start=None,
-            intent={"direction": "CHARGE", "shadow": True, "evidence": {"would_authorize": False}},
-            authorization_allowed=False,
-            blockers=["mode_not_control", "battery_control_disabled"],
-            requested_state="CHARGE",
-        )
-        finalize_action(
-            session,
-            "hist-1",
-            observed_state="DISARMED",
-            physical={"shadow": True, "ha_writes": 0},
-            result="shadow",
-            error_code="mode_not_control,battery_control_disabled",
-        )
         now = dt.datetime.now(tz=dt.UTC)
-        create_for_interval(
+        action, _ = create_for_interval(
             session,
             ActionSpec(
                 interval_start=now.replace(minute=0, second=0, microsecond=0),
@@ -178,17 +155,30 @@ def test_control_actions_history_is_read_only(client: TestClient) -> None:
                 cutoff_soc_pct=100.0,
             ),
         )
+        record_authorization(
+            session,
+            action.action_id,
+            intent={"direction": "CHARGE", "evidence": {"would_authorize": False}},
+            allowed=False,
+            blockers=["mode_not_control", "battery_control_disabled"],
+        )
+        record_outcome(
+            session,
+            action.action_id,
+            phase="CANCEL",
+            observed_state="LOCAL_MSC",
+            physical={"verified": True, "ha_writes": 0},
+            error_code="mode_not_control,battery_control_disabled",
+        )
 
     resp = client.get("/api/control/actions")
     assert resp.status_code == 200
     actions = resp.json()["actions"]
-    assert actions[0]["command_id"] == "hist-1"
-    assert actions[0]["result"] == "shadow"
-    assert actions[0]["requested_state"] == "CHARGE"
-    assert actions[0]["observed_state"] == "DISARMED"
-    assert actions[0]["physical_verification"] == {"shadow": True, "ha_writes": 0}
-    assert resp.json()["battery_actions"][0]["kind"] == "GRID_CHARGE"
-    assert resp.json()["battery_actions"][0]["status"] == "QUEUED"
+    assert actions[0]["command_id"] == action.action_id
+    assert actions[0]["result"] == "queued"
+    assert actions[0]["observed_state"] == "LOCAL_MSC"
+    assert actions[0]["physical_verification"] == {"verified": True, "ha_writes": 0}
+    assert actions[0]["kind"] == "GRID_CHARGE"
     # Actuation is deployment configuration; stopping the container is the override.
     assert client.post("/api/control/actuation", json={"enabled": False}).status_code == 405
     assert client.post("/api/control/lockout/clear").status_code == 405
@@ -302,13 +292,13 @@ def test_plan_includes_ev_charging_energy(client: TestClient) -> None:
                 status="ok",
             )
         )
-        session.add(PlanStep(run_id="r1", interval_start=now, dt_hours=0.25))
         session.add(
-            EvPlanStep(
+            PlanStep(
                 run_id="r1",
                 interval_start=now,
-                charge_kwh=0.45,
-                planned_on=True,
+                dt_hours=0.25,
+                ev_charge_kwh=0.45,
+                ev_planned_on=True,
             )
         )
 
@@ -344,14 +334,8 @@ def test_plan_includes_average_terminal_power(client: TestClient) -> None:
                 grid_to_battery_kwh=1.2,
                 battery_to_load_kwh=0.8,
                 battery_to_grid_kwh=0.6,
-            )
-        )
-        session.add(
-            EvPlanStep(
-                run_id="power-run",
-                interval_start=now,
-                charge_kwh=1.5,
-                planned_on=True,
+                ev_charge_kwh=1.5,
+                ev_planned_on=True,
             )
         )
 
@@ -390,41 +374,3 @@ def test_prices_window(client: TestClient) -> None:
     assert len(body["prices"]) == 7
     assert body["current_hour"] is not None
     assert all("buy_gross" in p for p in body["prices"])
-
-
-def test_shadow_observations_compare_finished_shadow_interval(client: TestClient) -> None:
-    store = client.app.state.store
-    start = dt.datetime.now(tz=dt.UTC).replace(second=0, microsecond=0) - dt.timedelta(minutes=30)
-    with store.session() as session:
-        session.add(
-            ControlAction(
-                command_id="shadow-observation-1",
-                source_run_id="run-1",
-                interval_start=start,
-                intent_json='{"direction":"CHARGE","requested_power_kw":0.5,"shadow":true}',
-                authorization_allowed=False,
-                blockers_json='["mode_not_control"]',
-                requested_state="CHARGE",
-                observed_state="DISARMED",
-                physical_json='{"shadow":true,"ha_writes":0}',
-                result="shadow",
-            )
-        )
-        for minute, charge in ((1, 0.45), (6, 0.52)):
-            session.add(
-                Telemetry(
-                    ts=start + dt.timedelta(minutes=minute),
-                    batt_charge_kw=charge,
-                    batt_discharge_kw=0.0,
-                    stale=False,
-                )
-            )
-
-    resp = client.get("/api/control/shadow-observations")
-
-    assert resp.status_code == 200
-    observation = resp.json()["observations"][0]
-    assert observation["command_id"] == "shadow-observation-1"
-    assert observation["status"] == "match"
-    assert observation["actual_direction"] == "CHARGE"
-    assert observation["sample_count"] == 2

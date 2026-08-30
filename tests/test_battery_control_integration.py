@@ -252,11 +252,12 @@ async def test_service_dry_run_and_lease_conflict_and_startup_fallback(monkeypat
     conflict = await conflict_service.control_battery(now=now)
     assert conflict["result"] == "lease_conflict"
 
+    armed_store = Store(":memory:")
+    armed_store.create_all()
     armed = Service(
         _settings(mode="control", battery_control_enabled=True, ha_token="token"),
-        Store(":memory:"),
+        armed_store,
     )
-    armed.store.create_all()
 
     async def recorded_restore(reason, lease_lost):
         return {"result": "local", "reason": reason, "verified": True}

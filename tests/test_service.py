@@ -15,7 +15,15 @@ from energy_optimizer.ev_control import (
     ev_live_state,
     relay_failure_backoff_decision,
 )
-from energy_optimizer.ha_client import HaState
+from energy_optimizer.ha_client import (
+    ENTITY_BATTERY_POWER,
+    ENTITY_CONSUMED_POWER,
+    ENTITY_GRID_EXPORT_POWER,
+    ENTITY_GRID_IMPORT_POWER,
+    ENTITY_PV_POWER,
+    ENTITY_SOC,
+    HaState,
+)
 from energy_optimizer.planning import (
     has_complete_telemetry_coverage,
     hourly_from_map,
@@ -27,7 +35,6 @@ from energy_optimizer.safety import SafetyReport, Status
 from energy_optimizer.service import Service
 from energy_optimizer.store import (
     EvControlStatus,
-    EvPlanStep,
     EvTelemetry,
     Forecast,
     PlanStep,
@@ -523,7 +530,9 @@ async def test_bootstrap_uses_separate_28_day_history_windows(monkeypatch) -> No
             "telemetry_history_bootstrap_days": 28,
         }
     )
-    service = Service(settings, Store(":memory:"))
+    store = Store(":memory:")
+    store.create_all()
+    service = Service(settings, store)
     calls: list[tuple[str, int]] = []
 
     async def prices(*, history_days: int) -> int:
@@ -603,7 +612,77 @@ async def test_refresh_meter_values_persists_authoritative_billing_intervals(mon
     assert await service.refresh_meter_values(days_back=7) == 0
     with store.session() as session:
         rows = session.execute(select(PstrykMeterInterval)).scalars().all()
-    assert rows == []
+    assert len(rows) == 1
+    assert rows[0].import_kwh == 0.1
+
+
+async def test_telemetry_bootstrap_preserves_existing_fields_when_history_is_partial(
+    monkeypatch,
+) -> None:
+    now = dt.datetime(2026, 8, 28, 12, 30, tzinfo=dt.UTC)
+    start = now.replace(minute=0, second=0, microsecond=0) - dt.timedelta(days=1)
+    settings = _settings().model_copy(update={"ha_token": "token"})
+    store = Store(":memory:")
+    store.create_all()
+    service = Service(settings, store)
+    with store.session() as session:
+        session.add(
+            Telemetry(
+                ts=start,
+                soc_pct=50.0,
+                pv_kw=1.0,
+                load_kw=2.0,
+                grid_import_kw=1.0,
+                grid_export_kw=0.0,
+                batt_charge_kw=0.0,
+                batt_discharge_kw=0.0,
+                ems_mode="Maximum Self Consumption",
+                stale=False,
+            )
+        )
+
+    class PartialHistoryHa:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args) -> None:
+            return None
+
+        async def get_history(self, entity_id, history_start, history_end):
+            assert history_start == start
+            if entity_id == ENTITY_PV_POWER:
+                return [HaState(entity_id, "1.5", start, {})]
+            if entity_id in {
+                ENTITY_SOC,
+                ENTITY_CONSUMED_POWER,
+                ENTITY_GRID_IMPORT_POWER,
+                ENTITY_GRID_EXPORT_POWER,
+                ENTITY_BATTERY_POWER,
+            }:
+                raise RuntimeError("partial recorder response")
+            raise AssertionError(entity_id)
+
+    monkeypatch.setattr("energy_optimizer.service.utcnow", lambda: now)
+    monkeypatch.setattr("energy_optimizer.service.HaClient", PartialHistoryHa)
+
+    assert await service.bootstrap_telemetry_history(1) > 0
+
+    with store.session() as session:
+        existing = session.get(Telemetry, start)
+        partial = session.get(Telemetry, start + dt.timedelta(minutes=5))
+    assert existing is not None
+    assert existing.pv_kw == 1.5
+    assert existing.load_kw == 2.0
+    assert existing.batt_charge_kw == 0.0
+    assert existing.ems_mode == "Maximum Self Consumption"
+    assert existing.stale is False
+    assert partial is not None
+    assert partial.pv_kw == 1.5
+    assert partial.load_kw is None
+    assert partial.stale is True
 
 
 def test_pstryk_meter_reconciles_load_history_used_for_forecasting() -> None:
@@ -868,10 +947,10 @@ async def test_run_optimise_adds_shadow_vehicle_slots_while_relay_control_is_dis
 
     with store.session() as session:
         ev_steps = (
-            session.execute(select(EvPlanStep).where(EvPlanStep.run_id == run_id)).scalars().all()
+            session.execute(select(PlanStep).where(PlanStep.run_id == run_id)).scalars().all()
         )
-    assert sum(step.charge_kwh for step in ev_steps) >= 10.9 * 0.10 / 0.9
-    assert any(step.planned_on for step in ev_steps)
+    assert sum(step.ev_charge_kwh for step in ev_steps) >= 10.9 * 0.10 / 0.9
+    assert any(step.ev_planned_on for step in ev_steps)
 
 
 @pytest.mark.parametrize(
@@ -963,11 +1042,12 @@ async def test_control_ev_charging_verifies_shelly_actuation_and_fails_safe(
             )
         )
         session.add(
-            EvPlanStep(
+            PlanStep(
                 run_id="ev-run",
                 interval_start=step_start,
-                charge_kwh=settings.ev_charge_power_kw * settings.step_hours,
-                planned_on=True,
+                dt_hours=settings.step_hours,
+                ev_charge_kwh=settings.ev_charge_power_kw * settings.step_hours,
+                ev_planned_on=True,
             )
         )
         session.add(
@@ -1066,11 +1146,12 @@ async def test_control_ev_charging_immediate_override_ignores_deferred_plan(monk
             )
         )
         session.add(
-            EvPlanStep(
+            PlanStep(
                 run_id="deferred-run",
                 interval_start=step_start,
-                charge_kwh=0.0,
-                planned_on=False,
+                dt_hours=settings.step_hours,
+                ev_charge_kwh=0.0,
+                ev_planned_on=False,
             )
         )
         session.add(
@@ -1150,11 +1231,12 @@ async def test_off_grid_interlock_bypasses_on_plan_and_override_to_force_relay_o
             )
         )
         session.add(
-            EvPlanStep(
+            PlanStep(
                 run_id="off-grid-run",
                 interval_start=step_start,
-                charge_kwh=settings.ev_charge_power_kw * settings.step_hours,
-                planned_on=True,
+                dt_hours=settings.step_hours,
+                ev_charge_kwh=settings.ev_charge_power_kw * settings.step_hours,
+                ev_planned_on=True,
             )
         )
         session.add(

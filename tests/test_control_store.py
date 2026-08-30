@@ -3,22 +3,21 @@ from __future__ import annotations
 import datetime as dt
 
 import pytest
+from sqlalchemy import select
 
+from energy_optimizer.action_domain import ActionKind, ActionSpec
+from energy_optimizer.action_store import create_for_interval, record_authorization, record_outcome
 from energy_optimizer.control_store import (
     claim_path_loss_recovery,
     clear_lockout,
     ensure_controller_state,
-    finalize_action,
     is_locked_out,
-    list_pending_actions,
-    persist_pending_action,
     release_lease,
     renew_lease,
     set_lockout,
-    set_supervised_reentry_hold,
     try_acquire_lease,
 )
-from energy_optimizer.store import ControlAction, Store
+from energy_optimizer.store import BatteryActionRow, BatteryCommandEvent, Store
 
 
 @pytest.fixture()
@@ -28,49 +27,100 @@ def store() -> Store:
     return s
 
 
-def test_append_only_audit_and_pending_recovery(store: Store) -> None:
+def test_action_row_records_authorization_and_physical_outcome(store: Store) -> None:
+    start = dt.datetime(2026, 8, 8, 12, 0, tzinfo=dt.UTC)
     with store.session() as session:
-        persist_pending_action(
+        action, _ = create_for_interval(
             session,
-            command_id="cmd-1",
-            source_run_id="run-1",
-            interval_start=dt.datetime(2026, 8, 8, 12, 0, tzinfo=dt.UTC),
-            intent={"direction": "CHARGE", "power_kw": 0.5},
-            authorization_allowed=True,
-            blockers=[],
-            requested_state="ACTIVE_CHARGE",
+            ActionSpec(
+                interval_start=start,
+                interval_end=start + dt.timedelta(minutes=15),
+                source_run_id="run-1",
+                kind=ActionKind.GRID_CHARGE,
+                requested_power_kw=0.5,
+                target_energy_kwh=0.125,
+                cutoff_soc_pct=100.0,
+            ),
         )
-        pending = list_pending_actions(session)
-        assert len(pending) == 1
-        assert pending[0].result == "pending"
-
-        finalize_action(
+        record_authorization(
             session,
-            "cmd-1",
+            action.action_id,
+            intent={"direction": "CHARGE", "power_kw": 0.5},
+            allowed=True,
+            blockers=[],
+        )
+        record_outcome(
+            session,
+            action.action_id,
+            phase="ENTRY",
             observed_state="ACTIVE_CHARGE",
             physical={"battery_power_kw": 0.5},
-            result="ok",
             latency_ms=120.0,
         )
-        assert list_pending_actions(session) == []
-        done = session.get(ControlAction, "cmd-1")
+        record_outcome(
+            session,
+            action.action_id,
+            phase="RESTORE",
+            observed_state="LOCAL_MSC",
+            physical={"verified": True},
+            reason="interval_expired",
+        )
+        done = session.get(BatteryActionRow, action.action_id)
+        events = session.scalars(
+            select(BatteryCommandEvent).order_by(BatteryCommandEvent.created_at)
+        ).all()
         assert done is not None
-        assert done.result == "ok"
+        assert done.authorization_allowed is True
+        assert done.observed_state == "LOCAL_MSC"
         assert done.error_code is None
+        assert [event.phase for event in events] == ["ENTRY", "RESTORE"]
+        assert events[0].observed_state == "ACTIVE_CHARGE"
+        assert events[1].reason == "interval_expired"
+
+
+def test_unowned_fallback_outcome_is_retained(store: Store) -> None:
+    with store.session() as session:
+        assert (
+            record_outcome(
+                session,
+                None,
+                phase="RESTORE",
+                observed_state="LOCAL_MSC",
+                physical={"verified": True},
+                reason="startup_reconcile",
+            )
+            is None
+        )
+
+    with store.session() as session:
+        event = session.scalar(select(BatteryCommandEvent))
+    assert event is not None
+    assert event.action_id is None
+    assert event.reason == "startup_reconcile"
 
 
 def test_refuses_secret_like_intent_payload(store: Store) -> None:
+    start = dt.datetime(2026, 8, 8, 12, 0, tzinfo=dt.UTC)
     with store.session() as session:
+        action, _ = create_for_interval(
+            session,
+            ActionSpec(
+                interval_start=start,
+                interval_end=start + dt.timedelta(minutes=15),
+                source_run_id="run-1",
+                kind=ActionKind.GRID_CHARGE,
+                requested_power_kw=0.5,
+                target_energy_kwh=0.125,
+                cutoff_soc_pct=100.0,
+            ),
+        )
         with pytest.raises(ValueError, match="secret"):
-            persist_pending_action(
+            record_authorization(
                 session,
-                command_id="cmd-secret",
-                source_run_id=None,
-                interval_start=None,
+                action.action_id,
                 intent={"ha_token": "should-not-store"},
-                authorization_allowed=False,
+                allowed=False,
                 blockers=[],
-                requested_state="DISARMED",
             )
 
 
@@ -145,22 +195,6 @@ def test_lockout_persistence(store: Store) -> None:
         assert is_locked_out(session, now=now + dt.timedelta(seconds=3601)) is False
         clear_lockout(session, now=now)
         assert is_locked_out(session, now=now) is False
-
-
-def test_supervised_reentry_hold_never_expires_implicitly(store: Store) -> None:
-    now = dt.datetime(2026, 8, 23, 12, 0, tzinfo=dt.UTC)
-    with store.session() as session:
-        row = set_supervised_reentry_hold(
-            session,
-            request_id="reentry-1",
-            fallback_verified=True,
-            now=now,
-        )
-        assert row.lockout_until is None
-        assert is_locked_out(session, now=now + dt.timedelta(days=365)) is True
-
-        clear_lockout(session, now=now + dt.timedelta(days=365))
-        assert is_locked_out(session, now=now + dt.timedelta(days=365)) is False
 
 
 def test_clear_lockout_from_lockout_state_disarms(store: Store) -> None:

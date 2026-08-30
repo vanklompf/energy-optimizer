@@ -36,8 +36,6 @@ RECOMMENDATION_SENSORS: list[tuple[str, str, str, str | None, str | None]] = [
     ("next_action_power_kw", "sensor", "Next action power", "power", "kW"),
     ("target_soc", "sensor", "Target SoC", "battery", "%"),
     ("expected_profit_today", "sensor", "Expected profit today", "monetary", "PLN"),
-    ("actual_cost_today", "sensor", "Actual cost today", "monetary", "PLN"),
-    ("missed_opportunity_today", "sensor", "Missed opportunity today", "monetary", "PLN"),
     ("decision_reason", "sensor", "Decision reason", None, None),
     ("confidence", "sensor", "Confidence", None, None),
 ]
@@ -64,8 +62,6 @@ class RecommendationState:
     next_action_power_kw: float
     target_soc: float
     expected_profit_today: float
-    actual_cost_today: float
-    missed_opportunity_today: float
     decision_reason: str
     confidence: str
     control_enabled: bool = False
@@ -76,8 +72,6 @@ class RecommendationState:
             "next_action_power_kw": round(self.next_action_power_kw, 3),
             "target_soc": round(self.target_soc, 1),
             "expected_profit_today": round(self.expected_profit_today, 2),
-            "actual_cost_today": round(self.actual_cost_today, 2),
-            "missed_opportunity_today": round(self.missed_opportunity_today, 2),
             "decision_reason": self.decision_reason,
             "confidence": self.confidence,
             "control_enabled": "ON" if self.control_enabled else "OFF",
