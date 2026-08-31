@@ -98,6 +98,9 @@ class Settings(BaseSettings):
     ha_url: str = "http://homeassistant.local:8123"
     ha_token: str = ""
     ha_verify_ssl: bool = True
+    capability_rated_capacity_entity: str = "sensor.sigen_plant_rated_energy_capacity"
+    capability_rated_charge_entity: str = "sensor.sigen_plant_ess_rated_charging_power"
+    capability_rated_discharge_entity: str = "sensor.sigen_plant_ess_rated_discharging_power"
 
     # --- Pstryk ---
     pstryk_api_key: str = ""
@@ -118,9 +121,12 @@ class Settings(BaseSettings):
     mqtt_client_id: str = "energy_optimizer"
 
     # --- Battery / site ---
-    battery_capacity_kwh: float = 18.08
-    battery_max_charge_kw: float = 8.8
-    battery_max_discharge_kw: float = 9.6
+    # One optional site value per discoverable rating: a ceiling when discovery is
+    # available and an explicit fallback when it is not. Site values belong in deployment
+    # inventory, not application defaults.
+    battery_capacity_kwh: float | None = Field(default=None, gt=0)
+    battery_max_charge_kw: float | None = Field(default=None, gt=0)
+    battery_max_discharge_kw: float | None = Field(default=None, gt=0)
     # Manufacturer/BMS protected usable-empty point. The ordinary operating reserve
     # is separate so EV charging can deliberately consume it without permitting
     # household discharge or economic export below the reserve.
@@ -130,10 +136,9 @@ class Settings(BaseSettings):
     battery_round_trip_efficiency: float = 0.90
     degradation_cost_pln_per_kwh: float = 0.05
 
-    # Sigen Hybrid 6.0 TP2: 16 A grid breaker @ 400 V 3-phase, 6600 VA AC, 6.0 kW nominal
-    site_import_limit_kw: float = 11.0
-    site_export_limit_kw: float = 6.6
-    inverter_limit_kw: float = 6.0
+    site_import_limit_kw: float | None = Field(default=None, gt=0)
+    site_export_limit_kw: float | None = Field(default=None, gt=0)
+    inverter_limit_kw: float | None = Field(default=None, gt=0)
 
     # --- Pricing model ---
     import_price_adjustment_pln_kwh: float = 0.0
@@ -250,11 +255,6 @@ class Settings(BaseSettings):
     battery_control_local_charge_cutoff_pct: float = 100.0
     battery_control_local_discharge_cutoff_pct: float = 15.0
 
-    battery_control_max_grid_import_kw: float = Field(default=11.0, ge=0)
-    # Capped by the inverter AC limit by default (site export rating alone is not enough).
-    battery_control_max_grid_export_kw: float = Field(default=6.0, ge=0)
-    battery_control_max_charge_kw: float = Field(default=8.8, ge=0)
-    battery_control_max_discharge_kw: float = Field(default=9.6, ge=0)
     battery_control_min_soc_pct: float = Field(default=15.0, ge=0, le=100)
     battery_control_max_soc_pct: float = Field(default=100.0, ge=0, le=100)
     battery_control_charge_cutoff_margin_pct: float = Field(default=0.5, ge=0, le=100)
@@ -307,15 +307,20 @@ class Settings(BaseSettings):
 
     @property
     def soc_min_kwh(self) -> float:
-        return self.battery_capacity_kwh * self.battery_soc_min_pct / 100.0
+        return self._configured_battery_capacity() * self.battery_soc_min_pct / 100.0
 
     @property
     def hard_soc_min_kwh(self) -> float:
-        return self.battery_capacity_kwh * self.battery_hard_soc_min_pct / 100.0
+        return self._configured_battery_capacity() * self.battery_hard_soc_min_pct / 100.0
 
     @property
     def soc_max_kwh(self) -> float:
-        return self.battery_capacity_kwh * self.battery_soc_max_pct / 100.0
+        return self._configured_battery_capacity() * self.battery_soc_max_pct / 100.0
+
+    def _configured_battery_capacity(self) -> float:
+        if self.battery_capacity_kwh is None:
+            raise ValueError("battery capacity is unresolved until capability discovery")
+        return self.battery_capacity_kwh
 
     @property
     def step_hours(self) -> float:
@@ -401,12 +406,6 @@ class Settings(BaseSettings):
             raise ValueError(f"battery control entity id(s) missing: {', '.join(missing)}")
 
     def _validate_battery_control_limits_and_timings(self) -> None:
-        if self.battery_control_max_charge_kw <= 0:
-            raise ValueError("battery_control_max_charge_kw must be positive")
-        if self.battery_control_max_discharge_kw <= 0:
-            raise ValueError("battery_control_max_discharge_kw must be positive")
-        if self.battery_control_max_grid_import_kw <= 0:
-            raise ValueError("battery_control_max_grid_import_kw must be positive")
         if self.battery_control_cadence_seconds <= 0:
             raise ValueError("battery_control_cadence_seconds must be positive")
         if self.battery_control_max_plan_age_seconds <= 0:
@@ -440,16 +439,17 @@ class Settings(BaseSettings):
                 "battery_control_physical_verify_timeout_seconds must be at least 15 "
                 "(Sigenergy physical verification contract)"
             )
-        export_cap = min(self.site_export_limit_kw, self.inverter_limit_kw)
-        if self.battery_control_max_grid_export_kw > export_cap + 1e-9:
-            raise ValueError(
-                "battery_control_max_grid_export_kw exceeds site/inverter export capability"
-            )
-        if self.battery_control_max_charge_kw > self.battery_max_charge_kw + 1e-9:
-            raise ValueError("battery_control_max_charge_kw exceeds battery_max_charge_kw")
-        if self.battery_control_max_discharge_kw > self.battery_max_discharge_kw + 1e-9:
-            raise ValueError("battery_control_max_discharge_kw exceeds battery_max_discharge_kw")
         if self.mode == "control" or self.battery_control_enabled:
+            missing_site_limits = [
+                name
+                for name in ("site_import_limit_kw", "site_export_limit_kw", "inverter_limit_kw")
+                if getattr(self, name) is None
+            ]
+            if missing_site_limits:
+                raise ValueError(
+                    "control requires explicit site/inverter limits: "
+                    + ", ".join(missing_site_limits)
+                )
             if not (
                 self.battery_hard_soc_min_pct
                 <= self.battery_control_min_soc_pct

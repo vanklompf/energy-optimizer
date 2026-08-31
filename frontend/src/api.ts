@@ -91,6 +91,26 @@ export interface StatusResponse {
   ev: EvTelemetry | null;
   ev_control: EvControl;
   battery_control: BatteryControlStatus;
+  capabilities: CapabilityStatus;
+}
+
+export interface CapabilityStatus {
+  state: "ok" | "cached" | "fallback" | "drift" | "unresolved";
+  configured: Record<string, number | null>;
+  effective: {
+    battery_capacity_kwh: number;
+    battery_max_charge_kw: number;
+    battery_max_discharge_kw: number;
+    inverter_ac_limit_kw: number;
+    site_import_limit_kw: number;
+    site_export_limit_kw: number;
+    grid_import_limit_kw: number;
+    grid_export_limit_kw: number;
+  } | null;
+  discovery_error: string | null;
+  drift: boolean;
+  errors: string[];
+  control_blockers: string[];
 }
 
 export interface BatteryControlAction {

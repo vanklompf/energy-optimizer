@@ -16,8 +16,6 @@ def settings() -> Settings:
         battery_capacity_kwh=10.0,
         battery_max_charge_kw=5.0,
         battery_max_discharge_kw=5.0,
-        battery_control_max_charge_kw=5.0,
-        battery_control_max_discharge_kw=5.0,
         battery_soc_min_pct=15.0,
         battery_soc_max_pct=100.0,
         battery_round_trip_efficiency=0.90,

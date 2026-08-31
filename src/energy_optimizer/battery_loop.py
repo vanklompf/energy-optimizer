@@ -24,6 +24,7 @@ from .battery_control import (
     PlanModeSnapshot,
     intent_from_plan_mode,
 )
+from .capabilities import EffectiveCapabilities
 from .config import Settings
 from .ha_client import (
     ENTITY_BATTERY_POWER,
@@ -61,6 +62,14 @@ class BatteryMixin:
     _battery_lease_healthy: bool
     _last_battery_cycle_at: dt.datetime | None
     _mqtt: MqttPublisher | None
+
+    @property
+    def effective_capabilities(self) -> EffectiveCapabilities:
+        raise NotImplementedError
+
+    @property
+    def capability_control_blockers(self) -> list[str]:
+        raise NotImplementedError
 
     def _latest_soc_with_age(self, now: dt.datetime) -> tuple[float | None, float | None]:
         raise NotImplementedError
@@ -121,6 +130,7 @@ class BatteryMixin:
         intent = intent_from_plan_mode(
             plan_step,
             settings=self.settings,
+            capabilities=self.effective_capabilities,
             source_run_id=run.run_id,
             now=now,
             expiry=interval_end,
@@ -180,24 +190,21 @@ class BatteryMixin:
             }
 
         kind = ActionKind.GRID_CHARGE if intent.grid_charge else ActionKind.EXPORT
+        capabilities = self.effective_capabilities
+        power_limit = (
+            capabilities.battery_max_charge_kw
+            if kind is ActionKind.GRID_CHARGE
+            else capabilities.battery_max_discharge_kw
+        )
+        requested_power = min(intent.requested_power_kw, power_limit)
         spec = ActionSpec(
             interval_start=interval_start,
             interval_end=intent.expiry,
             source_run_id=run_id,
             kind=kind,
-            requested_power_kw=min(
-                intent.requested_power_kw,
-                self.settings.battery_control_max_charge_kw
-                if kind is ActionKind.GRID_CHARGE
-                else self.settings.battery_control_max_discharge_kw,
-            ),
+            requested_power_kw=requested_power,
             target_energy_kwh=(
-                min(
-                    intent.requested_power_kw,
-                    self.settings.battery_control_max_charge_kw
-                    if kind is ActionKind.GRID_CHARGE
-                    else self.settings.battery_control_max_discharge_kw,
-                )
+                requested_power
                 * (intent.expiry - now).total_seconds()
                 / 3600.0
             ),
@@ -331,7 +338,9 @@ class BatteryMixin:
                 self.settings.ha_token,
                 verify_ssl=self.settings.ha_verify_ssl,
             ) as ha:
-                outcome = await SigenergyController(ha, self.settings).apply_intent(
+                outcome = await SigenergyController(
+                    ha, self.settings, capabilities=self.effective_capabilities
+                ).apply_intent(
                     intent,
                     previous_direction=ControlDirection.IDLE,
                     cancel_event=lease_lost,
@@ -572,14 +581,14 @@ class BatteryMixin:
                 relevant_power < deadband
                 or grid_import < deadband
                 or grid_export > deadband
-                or grid_import > self.settings.battery_control_max_grid_import_kw
+                or grid_import > self.effective_capabilities.grid_import_limit_kw
             )
         else:
             flow_invalid = (
                 relevant_power < deadband
                 or grid_export < deadband
                 or grid_import > deadband
-                or grid_export > self.settings.battery_control_max_grid_export_kw
+                or grid_export > self.effective_capabilities.grid_export_limit_kw
             )
         if flow_invalid:
             return await self._restore_action(
@@ -674,7 +683,9 @@ class BatteryMixin:
                 self.settings.ha_token,
                 verify_ssl=self.settings.ha_verify_ssl,
             ) as ha:
-                outcome = await SigenergyController(ha, self.settings).fallback(
+                outcome = await SigenergyController(
+                    ha, self.settings, capabilities=self.effective_capabilities
+                ).fallback(
                     reason, command_id=action_id, cancel_event=lease_lost
                 )
             verified = bool(outcome.control.physical_verified)
@@ -752,9 +763,9 @@ class BatteryMixin:
             expected_grid_direction="import" if kind is ActionKind.GRID_CHARGE else "export",
             expected_grid_kw_min=0.0,
             expected_grid_kw_max=(
-                self.settings.battery_control_max_grid_import_kw
+                self.effective_capabilities.grid_import_limit_kw
                 if kind is ActionKind.GRID_CHARGE
-                else self.settings.battery_control_max_grid_export_kw
+                else self.effective_capabilities.grid_export_limit_kw
             ),
             expected_financial_value_pln=None,
             reason_codes=(
@@ -780,7 +791,9 @@ class BatteryMixin:
                 self.settings.ha_token,
                 verify_ssl=self.settings.ha_verify_ssl,
             ) as ha:
-                outcome = await SigenergyController(ha, self.settings).fallback(
+                outcome = await SigenergyController(
+                    ha, self.settings, capabilities=self.effective_capabilities
+                ).fallback(
                     reason, cancel_event=lease_lost
                 )
             verified = bool(outcome.control.physical_verified)
@@ -1044,6 +1057,7 @@ class BatteryMixin:
         from .control_store import expire_lockout_if_due, is_locked_out
 
         blockers: list[str] = []
+        blockers.extend(self.capability_control_blockers)
         s = self.settings
         if s.mode != "control":
             blockers.append("mode_not_control")

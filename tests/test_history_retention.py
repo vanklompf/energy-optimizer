@@ -17,6 +17,7 @@ from energy_optimizer.store import (
     Price,
     PstrykMeterInterval,
     Run,
+    SchemaMetadata,
     SiteConfiguration,
     Store,
     Telemetry,
@@ -184,3 +185,25 @@ def test_version_one_database_adds_mode_plan_columns(tmp_path) -> None:
         assert row is not None
         assert row.planner_mode == "GRID_CHARGE"
         assert row.commanded_battery_kwh == 1.0
+        assert session.get(SchemaMetadata, "schema").version == 3
+    assert "capability_snapshot" in inspect(store.engine).get_table_names()
+
+
+def test_version_two_database_adds_capability_cache(tmp_path) -> None:
+    db = tmp_path / "version-two.sqlite"
+    connection = sqlite3.connect(db)
+    connection.executescript(
+        """
+        CREATE TABLE schema_metadata (key VARCHAR(32) PRIMARY KEY, version INTEGER NOT NULL);
+        INSERT INTO schema_metadata VALUES ('schema', 2);
+        """
+    )
+    connection.commit()
+    connection.close()
+
+    store = Store(str(db))
+    store.create_all()
+
+    assert "capability_snapshot" in inspect(store.engine).get_table_names()
+    with store.session() as session:
+        assert session.get(SchemaMetadata, "schema").version == 3

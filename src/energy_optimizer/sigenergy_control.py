@@ -23,9 +23,11 @@ from .battery_control import (
     ControlResult,
     require_neutral_before_reversal,
 )
+from .capabilities import EffectiveCapabilities, charge_command_limit_kw, resolve_capabilities
 from .config import SIGENERGY_DISCHARGE_MODES, Settings
 from .ha_client import (
     ENTITY_BATTERY_POWER,
+    ENTITY_CONSUMED_POWER,
     ENTITY_EMS_MODE,
     ENTITY_GRID_EXPORT_POWER,
     ENTITY_GRID_IMPORT_POWER,
@@ -55,6 +57,7 @@ class PhysicalSnapshot:
     grid_import_kw: float | None
     grid_export_kw: float | None
     soc_pct: float | None
+    load_power_kw: float | None = None
     ems_mode: str | None = None
     pv_power_kw: float | None = None
     sampled_at: dt.datetime | None = None
@@ -96,12 +99,14 @@ class SigenergyController:
         ha: HaClient,
         settings: Settings,
         *,
+        capabilities: EffectiveCapabilities | None = None,
         physical: PhysicalReader | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._ha = ha
         self._settings = settings
+        self._capabilities = capabilities or _configured_capabilities(settings)
         self._physical = physical
         self._sleep = sleep
         self._monotonic = monotonic
@@ -284,10 +289,28 @@ class SigenergyController:
             )
 
         # Write charge limit for this command from explicit config/intent power.
-        charge_limit = min(
+        # The effective import cap is an AC meter limit. House/EV demand is live state,
+        # not a capability, so remove it from the headroom immediately before the write.
+        physical = await self._read_physical()
+        if physical.load_power_kw is not None:
+            house_demand_kw = physical.load_power_kw
+            pv_power_kw = physical.pv_power_kw or 0.0
+        else:
+            house_demand_kw = max(
+                0.0, (physical.grid_import_kw or 0.0) - (physical.grid_export_kw or 0.0)
+            )
+            pv_power_kw = 0.0
+        capabilities = self._require_capabilities()
+        charge_limit = charge_command_limit_kw(
             intent.requested_power_kw,
-            self._settings.battery_control_max_charge_kw,
+            capabilities,
+            house_demand_kw=house_demand_kw,
+            pv_power_kw=pv_power_kw,
         )
+        if charge_limit < self._settings.battery_control_deadband_kw:
+            return await self._failure_fallback(
+                command_id, "site_import_headroom_exhausted", t0, cancel_event
+            )
         ack = await self._tracked_number(
             self._settings.battery_control_charge_limit_entity,
             charge_limit,
@@ -367,7 +390,9 @@ class SigenergyController:
                 command_id, "discharge_cutoff_unacknowledged", t0, cancel_event
             )
 
-        discharge_limit = min(intent.requested_power_kw, s.battery_control_max_discharge_kw)
+        discharge_limit = min(
+            intent.requested_power_kw, self._require_capabilities().battery_max_discharge_kw
+        )
         limit_ack = await self._tracked_number(
             s.battery_control_discharge_limit_entity,
             discharge_limit,
@@ -813,9 +838,10 @@ class SigenergyController:
                 and physical.grid_import_kw - 1e-9 > intent.expected_grid_kw_max
             ):
                 return "grid_import_above_expected"
-        if physical.grid_import_kw > s.battery_control_max_grid_import_kw + 1e-9:
+        capabilities = self._require_capabilities()
+        if physical.grid_import_kw > capabilities.grid_import_limit_kw + 1e-9:
             return "site_import_exceeded"
-        if physical.grid_export_kw > s.battery_control_max_grid_export_kw + 1e-9:
+        if physical.grid_export_kw > capabilities.grid_export_limit_kw + 1e-9:
             return "unexpected_export"
         if not intent.export and physical.grid_export_kw > deadband:
             return "unplanned_export"
@@ -927,9 +953,10 @@ class SigenergyController:
         elif physical.grid_export_kw > deadband:
             return "unplanned_export"
 
-        if physical.grid_export_kw > s.battery_control_max_grid_export_kw + 1e-9:
+        capabilities = self._require_capabilities()
+        if physical.grid_export_kw > capabilities.grid_export_limit_kw + 1e-9:
             return "site_export_exceeded"
-        if physical.grid_import_kw > s.battery_control_max_grid_import_kw + 1e-9:
+        if physical.grid_import_kw > capabilities.grid_import_limit_kw + 1e-9:
             return "site_import_exceeded"
         # Ignore HA displayed 0.0 (known number-register defect); a real non-zero
         # mismatch still fails closed.
@@ -1005,6 +1032,7 @@ class SigenergyController:
             return await self._physical.read_physical()
         entity_ids = [
             ENTITY_BATTERY_POWER,
+            ENTITY_CONSUMED_POWER,
             ENTITY_GRID_IMPORT_POWER,
             ENTITY_GRID_EXPORT_POWER,
             ENTITY_SOC,
@@ -1017,6 +1045,7 @@ class SigenergyController:
         ]
         states = await self._ha.get_states(entity_ids)
         batt = states.get(ENTITY_BATTERY_POWER)
+        load = states.get(ENTITY_CONSUMED_POWER)
         grid_in = states.get(ENTITY_GRID_IMPORT_POWER)
         grid_out = states.get(ENTITY_GRID_EXPORT_POWER)
         soc = states.get(ENTITY_SOC)
@@ -1029,6 +1058,7 @@ class SigenergyController:
         now = dt.datetime.now(tz=dt.UTC)
         return PhysicalSnapshot(
             battery_power_kw=batt.as_float() if batt else None,
+            load_power_kw=load.as_float() if load else None,
             grid_import_kw=grid_in.as_float() if grid_in else None,
             grid_export_kw=grid_out.as_float() if grid_out else None,
             soc_pct=soc.as_float() if soc else None,
@@ -1044,6 +1074,11 @@ class SigenergyController:
             charge_cutoff_pct=charge_cut.as_float() if charge_cut else None,
             discharge_cutoff_pct=discharge_cut.as_float() if discharge_cut else None,
         )
+
+    def _require_capabilities(self) -> EffectiveCapabilities:
+        if self._capabilities is None:
+            raise ValueError("effective capabilities are required for economic commands")
+        return self._capabilities
 
     async def _tracked_select(
         self, entity_id: str, option: str, *, cancel_event: asyncio.Event | None
@@ -1182,3 +1217,16 @@ class SigenergyController:
             lockout=lockout,
             phase_timings_ms=dict(self._phase_timings_ms),
         )
+
+
+def _configured_capabilities(settings: Settings) -> EffectiveCapabilities | None:
+    resolution = resolve_capabilities(
+        None,
+        battery_capacity_kwh=settings.battery_capacity_kwh,
+        battery_max_charge_kw=settings.battery_max_charge_kw,
+        battery_max_discharge_kw=settings.battery_max_discharge_kw,
+        inverter_ac_limit_kw=settings.inverter_limit_kw,
+        site_import_limit_kw=settings.site_import_limit_kw,
+        site_export_limit_kw=settings.site_export_limit_kw,
+    )
+    return resolution.effective

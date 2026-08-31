@@ -17,6 +17,12 @@ import uuid
 from sqlalchemy import delete, select
 
 from .battery_loop import BatteryMixin
+from .capabilities import (
+    CapabilityResolution,
+    EffectiveCapabilities,
+    EquipmentCapabilities,
+    resolve_capabilities,
+)
 from .config import Settings
 from .ev import (
     EV_FULL_TARGET_SOC_PCT,
@@ -57,7 +63,9 @@ from .planning import (
 )
 from .pstryk_client import PstrykClient
 from .safety import SafetyInputs, Status, evaluate
+from .sigen_adapter import SigenHaAdapter
 from .store import (
+    CapabilitySnapshotRow,
     EvControlStatus,
     EvTelemetry,
     Forecast,
@@ -88,7 +96,161 @@ class Service(BatteryMixin, PlanningMixin):
         self._battery_control_lock = asyncio.Lock()
         self._battery_lease_healthy = False
         self._last_battery_cycle_at: dt.datetime | None = None
+        self.discovered_capabilities: EquipmentCapabilities | None = None
+        self.accepted_capabilities = self._load_accepted_capabilities()
+        self.capability_discovery_error: str | None = None
+        self.capability_drift = False
+        self._capability_resolution = self._resolve_capabilities(self.accepted_capabilities)
         self._record_site_configuration()
+
+    @property
+    def effective_capabilities(self) -> EffectiveCapabilities:
+        effective = self._capability_resolution.effective
+        if effective is None:
+            raise ValueError(
+                "capabilities unresolved: " + ", ".join(self._capability_resolution.errors)
+            )
+        return effective
+
+    @property
+    def capability_control_blockers(self) -> list[str]:
+        blockers = ["capability_drift"] if self.capability_drift else []
+        if self._capability_resolution.effective is None:
+            blockers.append("capability_unresolved")
+        return blockers
+
+    def _resolve_capabilities(
+        self, equipment: EquipmentCapabilities | None
+    ) -> CapabilityResolution:
+        s = self.settings
+        return resolve_capabilities(
+            equipment,
+            battery_capacity_kwh=s.battery_capacity_kwh,
+            battery_max_charge_kw=s.battery_max_charge_kw,
+            battery_max_discharge_kw=s.battery_max_discharge_kw,
+            inverter_ac_limit_kw=s.inverter_limit_kw,
+            site_import_limit_kw=s.site_import_limit_kw,
+            site_export_limit_kw=s.site_export_limit_kw,
+        )
+
+    def _load_accepted_capabilities(self) -> EquipmentCapabilities | None:
+        with self.store.session() as session:
+            row = session.get(CapabilitySnapshotRow, "accepted")
+        if row is None:
+            return None
+        try:
+            return EquipmentCapabilities.from_dict(json.loads(row.snapshot_json))
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+            logger.exception("Stored capability snapshot is invalid; ignoring it")
+            return None
+
+    def _accept_capabilities(self, capabilities: EquipmentCapabilities) -> None:
+        fingerprint = capabilities.fingerprint
+        if fingerprint is None:
+            raise ValueError("cannot accept invalid capability discovery")
+        payload = json.dumps(capabilities.as_dict(), sort_keys=True, separators=(",", ":"))
+        with self.store.session() as session:
+            row = session.get(CapabilitySnapshotRow, "accepted")
+            if row is None:
+                session.add(
+                    CapabilitySnapshotRow(
+                        key="accepted", fingerprint=fingerprint, snapshot_json=payload
+                    )
+                )
+            else:
+                row.fingerprint = fingerprint
+                row.snapshot_json = payload
+                row.accepted_at = utcnow()
+        self.accepted_capabilities = capabilities
+
+    async def reconcile_capabilities(self) -> dict[str, object]:
+        """Refresh read-only discovery while retaining cache/fallback on any sensor blip."""
+        s = self.settings
+        self.capability_discovery_error = None
+        self.capability_drift = False
+        current: EquipmentCapabilities | None = None
+        if s.ha_token:
+            try:
+                required_modes = frozenset(
+                    {
+                        s.battery_control_mode_standby,
+                        s.battery_control_command_mode,
+                        s.battery_control_export_command_mode,
+                        s.battery_control_export_pv_command_mode,
+                    }
+                )
+                async with HaClient(s.ha_url, s.ha_token, verify_ssl=s.ha_verify_ssl) as ha:
+                    current = await SigenHaAdapter(
+                        ha,
+                        mode_select_entity=s.battery_control_mode_select_entity,
+                        required_modes=required_modes,
+                        rated_capacity_entity=s.capability_rated_capacity_entity,
+                        rated_charge_entity=s.capability_rated_charge_entity,
+                        rated_discharge_entity=s.capability_rated_discharge_entity,
+                    ).discover_capabilities()
+            except Exception as exc:  # noqa: BLE001 - cache/fallback is the recovery path
+                self.capability_discovery_error = f"{type(exc).__name__}: {exc}"
+        else:
+            self.capability_discovery_error = "ha_token_unset"
+
+        self.discovered_capabilities = current
+        if current is not None and current.valid:
+            if self.accepted_capabilities is None:
+                self._accept_capabilities(current)
+            elif current.fingerprint != self.accepted_capabilities.fingerprint:
+                self.capability_drift = True
+            else:
+                # Refresh the accepted evidence timestamp without changing its identity.
+                self._accept_capabilities(current)
+        elif current is not None:
+            self.capability_discovery_error = "; ".join(current.validation_errors)
+
+        selected = self.accepted_capabilities
+        self._capability_resolution = self._resolve_capabilities(selected)
+        return self.capability_status()
+
+    def capability_status(self) -> dict[str, object]:
+        s = self.settings
+        return {
+            "state": (
+                "drift"
+                if self.capability_drift
+                else "unresolved"
+                if self._capability_resolution.effective is None
+                else "cached"
+                if self.capability_discovery_error and self.accepted_capabilities is not None
+                else "fallback"
+                if self.capability_discovery_error
+                else "ok"
+            ),
+            "discovered": (
+                self.discovered_capabilities.as_dict()
+                if self.discovered_capabilities is not None
+                else None
+            ),
+            "accepted": (
+                self.accepted_capabilities.as_dict()
+                if self.accepted_capabilities is not None
+                else None
+            ),
+            "configured": {
+                "battery_capacity_kwh": s.battery_capacity_kwh,
+                "battery_max_charge_kw": s.battery_max_charge_kw,
+                "battery_max_discharge_kw": s.battery_max_discharge_kw,
+                "inverter_ac_limit_kw": s.inverter_limit_kw,
+                "site_import_limit_kw": s.site_import_limit_kw,
+                "site_export_limit_kw": s.site_export_limit_kw,
+            },
+            "effective": (
+                self._capability_resolution.effective.as_dict()
+                if self._capability_resolution.effective is not None
+                else None
+            ),
+            "errors": list(self._capability_resolution.errors),
+            "discovery_error": self.capability_discovery_error,
+            "drift": self.capability_drift,
+            "control_blockers": self.capability_control_blockers,
+        }
 
     def _record_site_configuration(self) -> None:
         """Record physical and economic assumptions only when they change."""
@@ -535,14 +697,17 @@ class Service(BatteryMixin, PlanningMixin):
             tz=s.tz,
             factor=s.ev_forecast_surplus_factor,
         )
-        battery_target_kwh = s.battery_capacity_kwh * s.ev_battery_full_soc_pct / 100.0
+        capabilities = self.effective_capabilities
+        battery_target_kwh = (
+            capabilities.battery_capacity_kwh * s.ev_battery_full_soc_pct / 100.0
+        )
         battery_fill_input_kwh = max(
             0.0,
             battery_target_kwh
             - (
                 soc_pct_or_reserve(soc_start_pct, s.battery_soc_min_pct)
                 / 100.0
-                * s.battery_capacity_kwh
+                * capabilities.battery_capacity_kwh
             ),
         ) / max(s.eta_charge, 1e-6)
         # Optional EV energy is backed only by surplus left after the
@@ -625,7 +790,7 @@ class Service(BatteryMixin, PlanningMixin):
         soc_start_kwh = (
             soc_pct_or_reserve(soc_start_pct, s.battery_soc_min_pct)
             / 100.0
-            * s.battery_capacity_kwh
+            * capabilities.battery_capacity_kwh
         )
 
         objective = None
@@ -705,6 +870,7 @@ class Service(BatteryMixin, PlanningMixin):
                         {
                             **safety.as_dict(),
                             "forecast_diagnostics": {"load": load_diagnostics},
+                            "capabilities": self.capability_status(),
                         }
                     ),
                     solve_ms=solve_ms,
@@ -760,18 +926,21 @@ class Service(BatteryMixin, PlanningMixin):
 
     def optimiser_params(self, ev: EvRequirements | None = None) -> ModeOptimiserParams:
         s = self.settings
+        capabilities = self.effective_capabilities
         return ModeOptimiserParams(
-            battery_capacity_kwh=s.battery_capacity_kwh,
-            soc_min_kwh=s.soc_min_kwh,
-            battery_hard_min_kwh=s.hard_soc_min_kwh,
-            soc_max_kwh=s.soc_max_kwh,
-            max_charge_kw=s.battery_max_charge_kw,
-            max_discharge_kw=s.battery_max_discharge_kw,
+            battery_capacity_kwh=capabilities.battery_capacity_kwh,
+            soc_min_kwh=capabilities.battery_capacity_kwh * s.battery_soc_min_pct / 100.0,
+            battery_hard_min_kwh=(
+                capabilities.battery_capacity_kwh * s.battery_hard_soc_min_pct / 100.0
+            ),
+            soc_max_kwh=capabilities.battery_capacity_kwh * s.battery_soc_max_pct / 100.0,
+            max_charge_kw=capabilities.battery_max_charge_kw,
+            max_discharge_kw=capabilities.battery_max_discharge_kw,
             eta_charge=s.eta_charge,
             eta_discharge=s.eta_discharge,
-            site_import_limit_kw=s.site_import_limit_kw,
-            site_export_limit_kw=s.site_export_limit_kw,
-            inverter_limit_kw=s.inverter_limit_kw,
+            site_import_limit_kw=capabilities.site_import_limit_kw,
+            site_export_limit_kw=capabilities.site_export_limit_kw,
+            inverter_limit_kw=capabilities.inverter_ac_limit_kw,
             degradation_cost_pln_per_kwh=s.degradation_cost_pln_per_kwh,
             import_price_adjustment_pln_kwh=s.import_price_adjustment_pln_kwh,
             allow_battery_export=s.allow_battery_export,
@@ -786,7 +955,7 @@ class Service(BatteryMixin, PlanningMixin):
             ev_target_slots=ev.target_slots if ev else 0,
             ev_minimum_slots=ev.minimum_slots if ev else 0,
             ev_opportunistic_terminal_soc_kwh=(
-                s.battery_capacity_kwh * s.ev_battery_full_soc_pct / 100.0
+                capabilities.battery_capacity_kwh * s.ev_battery_full_soc_pct / 100.0
             ),
         )
 

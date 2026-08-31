@@ -290,6 +290,7 @@ async def get_status(request: Request) -> dict:
             override_active=request.app.state.service.ev_charge_to_100_active,
         ),
         "battery_control": await _battery_control_status(request, now),
+        "capabilities": request.app.state.service.capability_status(),
     }
 
 

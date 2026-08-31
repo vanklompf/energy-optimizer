@@ -28,8 +28,6 @@ def _settings(**overrides) -> Settings:
         battery_capacity_kwh=18.0,
         battery_max_charge_kw=8.8,
         battery_max_discharge_kw=9.6,
-        battery_control_max_charge_kw=8.8,
-        battery_control_max_discharge_kw=9.6,
         battery_control_grid_charge_enabled=True,
         battery_control_physical_verify_timeout_seconds=15.0,
         battery_control_command_poll_seconds=0.01,

@@ -11,6 +11,7 @@ from energy_optimizer.battery_control import (
     intent_from_plan_mode,
     require_neutral_before_reversal,
 )
+from energy_optimizer.capabilities import EffectiveCapabilities
 from energy_optimizer.config import Settings
 from energy_optimizer.mode_optimiser import Mode
 
@@ -41,6 +42,7 @@ def step(**overrides: object) -> PlanModeSnapshot:
 def intent(plan_step: PlanModeSnapshot, **overrides: object):  # noqa: ANN201
     values: dict[str, object] = {
         "settings": settings(),
+        "capabilities": EffectiveCapabilities(10.0, 5.0, 5.0, 6.0, 11.0, 6.6),
         "source_run_id": "run",
         "now": dt.datetime(2026, 8, 8, 12, 5, tzinfo=dt.UTC),
         "expiry": dt.datetime(2026, 8, 8, 12, 15, tzinfo=dt.UTC),

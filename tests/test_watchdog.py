@@ -22,8 +22,6 @@ def _settings() -> Settings:
         battery_capacity_kwh=10.0,
         battery_max_charge_kw=8.8,
         battery_max_discharge_kw=9.6,
-        battery_control_max_charge_kw=8.8,
-        battery_control_max_discharge_kw=9.6,
         battery_control_local_charge_limit_kw=8.8,
         battery_control_local_discharge_limit_kw=9.6,
         battery_control_local_charge_cutoff_pct=100.0,

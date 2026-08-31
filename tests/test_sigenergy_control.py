@@ -119,6 +119,7 @@ class FakePhysical:
         now = dt.datetime.now(tz=dt.UTC)
         return PhysicalSnapshot(
             battery_power_kw=snap.battery_power_kw,
+            load_power_kw=snap.load_power_kw,
             grid_import_kw=snap.grid_import_kw,
             grid_export_kw=snap.grid_export_kw,
             soc_pct=snap.soc_pct,
@@ -156,10 +157,12 @@ def _phys(
     charge_limit_kw: float | None = None,
     discharge_limit_kw: float | None = None,
     pv_kw: float | None = None,
+    load_kw: float | None = None,
 ) -> PhysicalSnapshot:
     ts = updated_at or dt.datetime.now(tz=dt.UTC)
     return PhysicalSnapshot(
         battery_power_kw=battery,
+        load_power_kw=load_kw,
         grid_import_kw=grid_in,
         grid_export_kw=grid_out,
         soc_pct=soc,
@@ -178,6 +181,12 @@ def _phys(
 def _settings(**overrides: object) -> Settings:
     base: dict[str, object] = {
         "db": ":memory:",
+        "battery_capacity_kwh": 18.08,
+        "battery_max_charge_kw": 8.8,
+        "battery_max_discharge_kw": 9.6,
+        "site_import_limit_kw": 11.0,
+        "site_export_limit_kw": 6.6,
+        "inverter_limit_kw": 6.0,
         "battery_control_grid_charge_enabled": True,
         "battery_control_physical_verify_timeout_seconds": 15.0,
         "battery_control_standby_neutral_band_kw": 0.12,

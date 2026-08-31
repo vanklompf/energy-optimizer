@@ -1,0 +1,190 @@
+from __future__ import annotations
+
+import datetime as dt
+
+import pytest
+
+from energy_optimizer.capabilities import (
+    EquipmentCapabilities,
+    charge_command_limit_kw,
+    resolve_capabilities,
+)
+from energy_optimizer.config import Settings
+from energy_optimizer.ha_client import (
+    ENTITY_RATED_CAPACITY,
+    ENTITY_RATED_CHARGE,
+    ENTITY_RATED_DISCHARGE,
+)
+from energy_optimizer.service import Service
+from energy_optimizer.sigen_adapter import SigenHaAdapter
+from energy_optimizer.store import Store
+from ha_emulator import EmulatedHa, ha_state
+
+MODE_ENTITY = "select.sigen_plant_remote_ems_control_mode"
+REQUIRED_MODES = frozenset(
+    {
+        "Standby",
+        "Command Charging (Grid First)",
+        "Command Discharging (PV First)",
+        "Command Discharging (ESS First)",
+    }
+)
+
+
+def _equipment(*, charge_kw: float = 8.8) -> EquipmentCapabilities:
+    return EquipmentCapabilities(
+        battery_capacity_kwh=18.08,
+        battery_max_charge_kw=charge_kw,
+        battery_max_discharge_kw=9.6,
+        inverter_ac_limit_kw=None,
+        supported_control_modes=REQUIRED_MODES,
+        source="test",
+        observed_at=dt.datetime(2026, 8, 31, tzinfo=dt.UTC),
+        evidence={},
+        valid=True,
+    )
+
+
+def _settings(db: str = ":memory:") -> Settings:
+    return Settings(
+        db=db,
+        mqtt_enabled=False,
+        battery_capacity_kwh=18.08,
+        battery_max_charge_kw=8.8,
+        battery_max_discharge_kw=9.6,
+        site_import_limit_kw=11.0,
+        site_export_limit_kw=6.6,
+        inverter_limit_kw=6.0,
+    )
+
+
+def test_configured_rating_is_ceiling_and_fallback() -> None:
+    discovered = resolve_capabilities(
+        _equipment(charge_kw=9.2),
+        battery_capacity_kwh=18.08,
+        battery_max_charge_kw=8.8,
+        battery_max_discharge_kw=9.6,
+        inverter_ac_limit_kw=6.0,
+        site_import_limit_kw=11.0,
+        site_export_limit_kw=6.6,
+    )
+    fallback = resolve_capabilities(
+        None,
+        battery_capacity_kwh=18.08,
+        battery_max_charge_kw=8.8,
+        battery_max_discharge_kw=9.6,
+        inverter_ac_limit_kw=6.0,
+        site_import_limit_kw=11.0,
+        site_export_limit_kw=6.6,
+    )
+
+    assert discovered.effective is not None
+    assert discovered.effective.battery_max_charge_kw == 8.8
+    assert discovered.effective.grid_import_limit_kw == 6.0
+    assert discovered.effective.grid_export_limit_kw == 6.0
+    assert fallback.effective == discovered.effective
+
+
+def test_charge_command_subtracts_live_house_demand_from_ac_headroom() -> None:
+    resolution = resolve_capabilities(
+        None,
+        battery_capacity_kwh=18.08,
+        battery_max_charge_kw=8.8,
+        battery_max_discharge_kw=9.6,
+        inverter_ac_limit_kw=6.0,
+        site_import_limit_kw=11.0,
+        site_export_limit_kw=6.6,
+    )
+    assert resolution.effective is not None
+
+    assert charge_command_limit_kw(
+        8.8,
+        resolution.effective,
+        house_demand_kw=1.4,
+        pv_power_kw=0.4,
+    ) == pytest.approx(5.0)
+
+
+@pytest.mark.asyncio
+async def test_sigen_discovery_validates_dedicated_ratings_without_writes() -> None:
+    ha = EmulatedHa(
+        states={
+            ENTITY_RATED_CAPACITY: ha_state(
+                ENTITY_RATED_CAPACITY, "18.08", attributes={"unit_of_measurement": "kWh"}
+            ),
+            ENTITY_RATED_CHARGE: ha_state(
+                ENTITY_RATED_CHARGE, "8.8", attributes={"unit_of_measurement": "kW"}
+            ),
+            ENTITY_RATED_DISCHARGE: ha_state(
+                ENTITY_RATED_DISCHARGE, "9.6", attributes={"unit_of_measurement": "kW"}
+            ),
+            MODE_ENTITY: ha_state(
+                MODE_ENTITY, "Standby", attributes={"options": sorted(REQUIRED_MODES)}
+            ),
+        }
+    )
+
+    result = await SigenHaAdapter(
+        ha,  # type: ignore[arg-type]
+        mode_select_entity=MODE_ENTITY,
+        required_modes=REQUIRED_MODES,
+    ).discover_capabilities()
+
+    assert result.valid is True
+    assert result.battery_capacity_kwh == 18.08
+    assert result.fingerprint is not None
+    assert ha.calls == []
+
+
+@pytest.mark.asyncio
+async def test_sigen_discovery_rejects_wrong_unit_and_nonfinite_value() -> None:
+    ha = EmulatedHa(
+        states={
+            ENTITY_RATED_CAPACITY: ha_state(
+                ENTITY_RATED_CAPACITY, "18.08", attributes={"unit_of_measurement": "kW"}
+            ),
+            ENTITY_RATED_CHARGE: ha_state(
+                ENTITY_RATED_CHARGE, "nan", attributes={"unit_of_measurement": "kW"}
+            ),
+            ENTITY_RATED_DISCHARGE: ha_state(
+                ENTITY_RATED_DISCHARGE, "9.6", attributes={"unit_of_measurement": "kW"}
+            ),
+            MODE_ENTITY: ha_state(
+                MODE_ENTITY, "Standby", attributes={"options": sorted(REQUIRED_MODES)}
+            ),
+        }
+    )
+
+    result = await SigenHaAdapter(
+        ha,  # type: ignore[arg-type]
+        mode_select_entity=MODE_ENTITY,
+        required_modes=REQUIRED_MODES,
+    ).discover_capabilities()
+
+    assert result.valid is False
+    assert "unexpected_unit" in ";".join(result.validation_errors)
+    assert "not_positive_finite" in ";".join(result.validation_errors)
+
+
+def test_accepted_snapshot_is_cache_and_valid_change_is_drift(tmp_path) -> None:
+    db = str(tmp_path / "capabilities.sqlite")
+    store = Store(db)
+    store.create_all()
+    first = Service(_settings(db), store)
+    first._accept_capabilities(_equipment())
+
+    restarted = Service(_settings(db), store)
+    assert restarted.accepted_capabilities is not None
+    assert restarted.effective_capabilities.battery_max_charge_kw == 8.8
+
+    restarted.discovered_capabilities = _equipment(charge_kw=8.0)
+    restarted.capability_drift = (
+        restarted.discovered_capabilities.fingerprint
+        != restarted.accepted_capabilities.fingerprint
+    )
+    restarted._capability_resolution = restarted._resolve_capabilities(
+        restarted.accepted_capabilities
+    )
+
+    assert restarted.capability_control_blockers == ["capability_drift"]
+    assert restarted.effective_capabilities.battery_max_charge_kw == 8.8

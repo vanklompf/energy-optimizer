@@ -32,7 +32,7 @@ from sqlalchemy import (
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def utcnow() -> dt.datetime:
@@ -282,6 +282,17 @@ class SiteConfiguration(Base):
     values_json: Mapped[str] = mapped_column(SAText)
 
 
+class CapabilitySnapshotRow(Base):
+    """Last valid accepted equipment discovery; unavailable reads never replace it."""
+
+    __tablename__ = "capability_snapshot"
+
+    key: Mapped[str] = mapped_column(String(16), primary_key=True, default="accepted")
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    snapshot_json: Mapped[str] = mapped_column(SAText)
+    accepted_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class Store:
     """Owns the SQLAlchemy engine and session factory for a single SQLite database."""
 
@@ -302,11 +313,15 @@ class Store:
         with self.session() as session:
             metadata = session.get(SchemaMetadata, "schema")
             if metadata is None:
-                session.add(SchemaMetadata(key="schema", version=SCHEMA_VERSION))
+                metadata = SchemaMetadata(key="schema", version=SCHEMA_VERSION)
+                session.add(metadata)
             elif metadata.version == 1:
                 _migrate_v1_to_v2(session)
-                metadata.version = SCHEMA_VERSION
-            elif metadata.version != SCHEMA_VERSION:
+                metadata.version = 2
+            if metadata.version == 2:
+                # Base.metadata.create_all above creates the additive singleton table.
+                metadata.version = 3
+            if metadata.version != SCHEMA_VERSION:
                 raise RuntimeError(
                     f"unsupported database schema {metadata.version}; expected {SCHEMA_VERSION}"
                 )

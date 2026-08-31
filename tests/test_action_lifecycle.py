@@ -114,7 +114,15 @@ async def test_local_plan_flows_create_no_action_and_issue_no_writes() -> None:
 
 async def test_planner_action_is_not_cross_cycle_ramp_limited_in_shadow() -> None:
     settings = Settings(
-        db=":memory:", mqtt_enabled=False, battery_control_grid_charge_enabled=True
+        db=":memory:",
+        mqtt_enabled=False,
+        battery_control_grid_charge_enabled=True,
+        battery_capacity_kwh=18.08,
+        battery_max_charge_kw=8.8,
+        battery_max_discharge_kw=9.6,
+        site_import_limit_kw=11.0,
+        site_export_limit_kw=6.6,
+        inverter_limit_kw=6.0,
     )
     store = Store(":memory:")
     store.create_all()

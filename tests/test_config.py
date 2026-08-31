@@ -91,6 +91,12 @@ def test_ev_control_settings_have_safe_homelab_defaults() -> None:
 
 def test_battery_control_defaults_are_non_actuating() -> None:
     s = Settings(db=":memory:")
+    assert s.battery_capacity_kwh is None
+    assert s.battery_max_charge_kw is None
+    assert s.battery_max_discharge_kw is None
+    assert s.site_import_limit_kw is None
+    assert s.site_export_limit_kw is None
+    assert s.inverter_limit_kw is None
     assert s.mode == "dry_run"
     assert s.battery_control_enabled is False
     assert s.battery_actuation_live is False
@@ -106,6 +112,10 @@ def test_battery_control_defaults_are_non_actuating() -> None:
     assert s.battery_control_mode_charge_grid_first == "Command Charging (Grid First)"
     assert "battery_control_discharge_command_mode" not in Settings.model_fields
     assert "battery_control_max_power_step_kw" not in Settings.model_fields
+    assert "battery_control_max_charge_kw" not in Settings.model_fields
+    assert "battery_control_max_discharge_kw" not in Settings.model_fields
+    assert "battery_control_max_grid_import_kw" not in Settings.model_fields
+    assert "battery_control_max_grid_export_kw" not in Settings.model_fields
     assert s.battery_control_export_command_mode == "Command Discharging (ESS First)"
     assert s.battery_control_export_pv_command_mode == "Command Discharging (PV First)"
     assert s.terminal_soc_salvage_auto is True
@@ -131,6 +141,9 @@ def _armed_control_kwargs(**overrides: object) -> dict[str, object]:
         "battery_control_enabled": True,
         "battery_control_grid_charge_enabled": True,
         "battery_export_enabled": True,
+        "site_import_limit_kw": 11.0,
+        "site_export_limit_kw": 6.6,
+        "inverter_limit_kw": 6.0,
     }
     base.update(overrides)
     return base
@@ -162,12 +175,11 @@ def test_control_mode_requires_enabled_gate() -> None:
             "Maximum Self Consumption",
             "discharging mode",
         ),
-        ("battery_control_max_charge_kw", 0.0, "charge.*kw|positive|non.?positive"),
-        ("battery_control_max_discharge_kw", -1.0, "discharge.*kw|positive|non.?positive"),
+        ("battery_max_charge_kw", 0.0, "greater than 0"),
+        ("battery_max_discharge_kw", -1.0, "greater than 0"),
         ("battery_control_physical_verify_timeout_seconds", 14.9, "15|physical|verify"),
         ("battery_control_cadence_seconds", 0, "cadence|positive|non.?positive"),
         ("battery_control_max_plan_age_seconds", -1, "plan.?age|positive|non.?positive"),
-        ("battery_control_max_grid_export_kw", 100.0, "export.*limit|capability|site|inverter"),
         (
             "battery_control_min_soc_pct",
             101.0,

@@ -6,6 +6,7 @@ import datetime as dt
 from dataclasses import dataclass
 from enum import StrEnum
 
+from .capabilities import EffectiveCapabilities
 from .config import Settings
 from .mode_optimiser import Mode
 
@@ -81,6 +82,7 @@ def intent_from_plan_mode(
     step: PlanModeSnapshot,
     *,
     settings: Settings,
+    capabilities: EffectiveCapabilities,
     source_run_id: str | None,
     now: dt.datetime,
     expiry: dt.datetime,
@@ -137,7 +139,7 @@ def intent_from_plan_mode(
             export=False,
             expected_grid_direction="import",
             expected_grid_kw_min=0.0,
-            expected_grid_kw_max=settings.battery_control_max_grid_import_kw,
+            expected_grid_kw_max=capabilities.grid_import_limit_kw,
             expected_financial_value_pln=expected_financial_value_pln,
             reason_codes=reason_codes or ("grid_charge_arbitrage",),
         )
@@ -159,7 +161,7 @@ def intent_from_plan_mode(
         export=True,
         expected_grid_direction="export",
         expected_grid_kw_min=0.0,
-        expected_grid_kw_max=settings.battery_control_max_grid_export_kw,
+        expected_grid_kw_max=capabilities.grid_export_limit_kw,
         expected_financial_value_pln=expected_financial_value_pln,
         reason_codes=reason_codes or ("battery_export_arbitrage",),
     )

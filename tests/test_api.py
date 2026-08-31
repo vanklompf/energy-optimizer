@@ -52,6 +52,9 @@ def test_status_empty(client: TestClient) -> None:
     assert body["ev_control"]["battery_hard_floor_pct"] == 0.0
     assert "kept above its operating reserve" in body["ev_control"]["policy_explanation"]
     assert body["billing_meter"] is None
+    assert body["capabilities"]["state"] == "fallback"
+    assert body["capabilities"]["effective"]["grid_import_limit_kw"] == 12.0
+    assert body["capabilities"]["control_blockers"] == []
     bc = body["battery_control"]
     assert bc["mode"] == "dry_run"
     assert bc["battery_control_enabled"] is False

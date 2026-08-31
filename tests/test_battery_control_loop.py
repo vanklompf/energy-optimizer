@@ -29,6 +29,12 @@ def _settings(**overrides: object) -> Settings:
     values: dict[str, object] = {
         "db": ":memory:",
         "mqtt_enabled": False,
+        "battery_capacity_kwh": 18.08,
+        "battery_max_charge_kw": 8.8,
+        "battery_max_discharge_kw": 9.6,
+        "site_import_limit_kw": 11.0,
+        "site_export_limit_kw": 6.6,
+        "inverter_limit_kw": 6.0,
         "battery_control_grid_charge_enabled": True,
         "battery_export_enabled": True,
     }

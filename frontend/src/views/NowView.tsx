@@ -236,6 +236,7 @@ export default function NowView() {
   const ev = data.ev;
   const evControl = data.ev_control;
   const bc = data.battery_control;
+  const capabilities = data.capabilities;
   const controlBadge = CONTROL_BADGE[bc.effective_state] ?? {
     label: bc.effective_state,
     className: "badge-warn",
@@ -283,6 +284,15 @@ export default function NowView() {
         {bc.last_action?.error_code && (
           <p className="muted">Last error: {bc.last_action.error_code}</p>
         )}
+        <p className={capabilities.control_blockers.length ? "reason" : "muted"}>
+          Capabilities: {capabilities.state}
+          {capabilities.effective
+            ? ` · battery ${capabilities.effective.battery_max_charge_kw.toFixed(1)}/${capabilities.effective.battery_max_discharge_kw.toFixed(1)} kW · grid ${capabilities.effective.grid_import_limit_kw.toFixed(1)}/${capabilities.effective.grid_export_limit_kw.toFixed(1)} kW`
+            : " · unresolved"}
+          {capabilities.control_blockers.length
+            ? ` · blockers: ${capabilities.control_blockers.join(", ")}`
+            : ""}
+        </p>
         <p className="muted">
           Physical verification is required for success; an HTTP 200 alone is never treated as actuated.
           Heartbeat age {bc.heartbeat_age_seconds == null ? "n/a" : `${Math.round(bc.heartbeat_age_seconds)}s`}

@@ -69,11 +69,12 @@ flowchart LR
 | Module | Responsibility |
 |---|---|
 | `config.py` | Pydantic Settings (`EO_*`), site/battery limits, control gates |
+| `capabilities.py` / `sigen_adapter.py` | Rated-sensor discovery, accepted cache, and effective site limits |
 | `service.py` | Orchestration: collect telemetry/prices, optimise, EV + battery control, MQTT publish |
 | `scheduler.py` | Jobs: collect 1m, EV 1m, battery cadence, heartbeat, prices 15m, optimise on the quarter |
 | `mode_optimiser.py` | Rolling-horizon mode MILP and pure native-MSC transition |
 | `replay.py` | Planner-neutral realized-cost and native-MSC replay scoring |
-| `forecast/*` | PV (Forecast.Solar/Solcast), load (settled-history median), price padding |
+| `forecast/*` | PV (Forecast.Solar/Solcast) and load (settled-history median) |
 | `ev.py` / `ev_control.py` | EV flexible-load plan + fail-safe relay decisions |
 | `battery_control.py` | Turns the current plan interval into a bounded battery intent (no I/O) |
 | `sigenergy_control.py` | Ordered Remote-EMS transaction via HA + physical read-back verification |
@@ -109,12 +110,29 @@ forecasts                          # 14-day calibration window
 runs / plan_steps                  # 30-day operational plan window, including EV
 ev_control_status                  # latest relay decision
 controller_state / controller_lease
+capability_snapshot                  # last accepted valid equipment discovery
 ```
 
 Actual history is retained indefinitely. A daily maintenance job removes only old
-forecasts, runs, and their plan steps. Schema version 2 adds mode and aggregate plan
-columns through a tested v1-to-v2 SQLite migration. Legacy source-flow columns remain
-dormant for the lifetime of existing databases and are no longer exposed.
+forecasts, runs, and their plan steps. Schema version 3 adds the capability snapshot;
+version 2 added mode and aggregate plan columns through a tested v1-to-v2 SQLite
+migration. Legacy source-flow columns remain dormant for the lifetime of existing
+databases and are no longer exposed.
+
+### Capabilities
+
+The Sigen adapter reads dedicated rated-capacity and rated charge/discharge sensors plus
+the configured Remote EMS mode selector. A single optional configured value per rating
+is a conservative ceiling when discovery is valid and the fallback when it is not. The
+site import/export constraints and inverter AC limit remain explicit inventory values.
+HpeNas therefore uses `min(11, 6) = 6 kW` meter import and
+`min(6.6, 6) = 6 kW` meter export.
+
+Only a new valid discovery can create capability drift. Unavailable or malformed static
+sensors retain the last accepted snapshot and explicit ceilings, so an HA blip is not a
+boot gate. Drift blocks economic inverter writes while the optimiser continues producing
+normal plans from last-good limits. Live house demand is not a capability; the command
+path subtracts it from import headroom immediately before a charge write.
 
 ## Optimisation model
 
@@ -184,6 +202,8 @@ good state — not to act as a certified safety system.
 - **Single-owner lease.** Only one controller instance may actuate at a time.
 - **Fail-closed on stale inputs.** Missing/stale telemetry, SoC, prices, or plan
   → no economic actuation (fallback only).
+- **Capability drift containment.** A changed valid rated-sensor identity/value blocks
+  economic writes; transient rating-sensor unavailability uses the accepted cache.
 - **Operator stop is the manual override.** The operator runs
   `docker stop energy-optimizer`; `restart: unless-stopped` keeps it stopped until
   an explicit start. Graceful shutdown performs fallback, and the independent
@@ -235,6 +255,7 @@ are read without the `EO_` prefix.
 
 Docker-first, single container, non-root, single Uvicorn worker, `/data` volume
 for SQLite. Deployed via the ansible-nas `energy_optimizer` role (GHCR pull or
-local build). Config comes entirely from `EO_*` env vars; see
+local build). Config comes entirely from `EO_*` env vars; equipment ratings and site
+constraints are supplied by deployment inventory rather than image defaults. See
 [`.env.example`](../.env.example). Image and Compose defaults are non-actuating;
 the HpeNas inventory is what sets live control.

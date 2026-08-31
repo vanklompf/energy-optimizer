@@ -42,6 +42,10 @@ def create_app(settings: Settings | None = None, *, run_scheduler: bool = True) 
         ):
             service.stop_mqtt()
             raise RuntimeError("battery startup reconciliation did not acquire the lease")
+        try:
+            await service.reconcile_capabilities()
+        except Exception:  # pragma: no cover - configured/cache resolution remains available
+            logger.exception("capability reconciliation failed")
         scheduler = None
         if run_scheduler:
             scheduler = build_scheduler(service)
