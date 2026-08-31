@@ -95,8 +95,14 @@ def test_export_physical_gate_is_enforced() -> None:
         )
 
 
-def test_sub_deadband_exception_maps_to_idle() -> None:
-    result = intent(step(mode=Mode.GRID_CHARGE, commanded_battery_kwh=0.01))
+@pytest.mark.parametrize("mode", [Mode.GRID_CHARGE, Mode.EXPORT])
+@pytest.mark.parametrize("commanded_battery_kwh", [0.01, 0.03])
+def test_at_or_below_deadband_exception_maps_to_idle(
+    mode: Mode, commanded_battery_kwh: float
+) -> None:
+    result = intent(
+        step(mode=mode, commanded_battery_kwh=commanded_battery_kwh)
+    )
     assert result.direction is ControlDirection.IDLE
 
 

@@ -108,7 +108,7 @@ def intent_from_plan_mode(
         settings.battery_control_max_soc_pct if cutoff_soc_pct is None else cutoff_soc_pct
     )
 
-    if step.mode is Mode.LOCAL_MSC or command_kw < min_action_kw:
+    if step.mode is Mode.LOCAL_MSC or command_kw <= min_action_kw:
         return BatteryControlIntent(
             source_run_id=source_run_id,
             interval_start=step.interval_start,
