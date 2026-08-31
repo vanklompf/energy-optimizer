@@ -349,7 +349,7 @@ class SigenergyController:
         self._last_direction = ControlDirection.CHARGE
         return self._commanded(command_id, ControllerState.ACTIVE_CHARGE, mode, t0)
 
-    async def _export_mode(self) -> str:
+    async def _export_mode(self) -> tuple[str, PhysicalSnapshot]:
         """Choose the export discharge mode from measured PV.
 
         ESS First zeroes PV whenever it is producing, at any discharge limit, so under
@@ -358,10 +358,11 @@ class SigenergyController:
         First: it exports strictly less, and the export bounds still fail closed.
         """
         s = self._settings
-        pv_kw = (await self._read_physical()).pv_power_kw
+        physical = await self._read_physical()
+        pv_kw = physical.pv_power_kw
         if pv_kw is not None and pv_kw > s.battery_control_export_pv_threshold_kw:
-            return s.battery_control_export_pv_command_mode
-        return s.battery_control_export_command_mode
+            return s.battery_control_export_pv_command_mode, physical
+        return s.battery_control_export_command_mode, physical
 
     async def _command_discharge(
         self,
@@ -372,7 +373,7 @@ class SigenergyController:
         cancel_event: asyncio.Event | None,
     ) -> SigenergyControlResult:
         s = self._settings
-        mode = await self._export_mode()
+        mode, physical = await self._export_mode()
         if mode not in SIGENERGY_DISCHARGE_MODES:
             return self._fail(command_id, ControllerState.ARMED_IDLE, "discharge_mode_invalid", t0)
 
@@ -390,9 +391,22 @@ class SigenergyController:
                 command_id, "discharge_cutoff_unacknowledged", t0, cancel_event
             )
 
+        capabilities = self._require_capabilities()
+        pv_surplus_kw = 0.0
+        if mode == s.battery_control_export_pv_command_mode:
+            pv_surplus_kw = max(
+                0.0, (physical.pv_power_kw or 0.0) - (physical.load_power_kw or 0.0)
+            )
+        export_headroom_kw = max(0.0, capabilities.grid_export_limit_kw - pv_surplus_kw)
         discharge_limit = min(
-            intent.requested_power_kw, self._require_capabilities().battery_max_discharge_kw
+            intent.requested_power_kw,
+            capabilities.battery_max_discharge_kw,
+            export_headroom_kw,
         )
+        if discharge_limit < s.battery_control_deadband_kw:
+            return await self._failure_fallback(
+                command_id, "site_export_headroom_exhausted", t0, cancel_event
+            )
         limit_ack = await self._tracked_number(
             s.battery_control_discharge_limit_entity,
             discharge_limit,

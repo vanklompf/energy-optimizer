@@ -45,6 +45,7 @@ from .store import (
     Price,
     Run,
     Store,
+    Telemetry,
     utcnow,
 )
 from .watchdog import watchdog_health_from_ha
@@ -1090,6 +1091,23 @@ class BatteryMixin:
             intent.cutoff_soc_pct + s.battery_control_discharge_cutoff_margin_pct
         ):
             blockers.append("export_soc_cutoff")
+        if intent.export and not telemetry_stale:
+            with self.store.session() as session:
+                telemetry = session.execute(
+                    select(Telemetry).order_by(Telemetry.ts.desc()).limit(1)
+                ).scalar_one_or_none()
+            if telemetry is not None and telemetry.load_kw is not None:
+                pv_kw = telemetry.pv_kw or 0.0
+                pv_contribution_kw = (
+                    pv_kw if pv_kw > s.battery_control_export_pv_threshold_kw else 0.0
+                )
+                expected_export_kw = (
+                    intent.requested_power_kw * s.eta_discharge
+                    + pv_contribution_kw
+                    - telemetry.load_kw
+                )
+                if expected_export_kw < s.battery_control_deadband_kw:
+                    blockers.append("live_export_below_deadband")
         prices = self._future_prices(now)
         if not self._have_current_price(prices, now):
             blockers.append("current_price_unavailable")

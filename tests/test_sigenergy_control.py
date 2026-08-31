@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import pytest
 
@@ -405,6 +405,78 @@ async def test_export_uses_ess_first_mode_and_requires_physical_export() -> None
         data["option"] for domain, _, data in result.service_calls if domain == "select"
     ]
     assert options[-1] == "Command Discharging (ESS First)"
+
+
+@pytest.mark.asyncio
+async def test_export_discharge_limit_is_clamped_to_meter_headroom() -> None:
+    settings = _discharge_settings(battery_export_enabled=True)
+    ha = _armed_ha(settings)
+    physical = FakePhysical(
+        [
+            _phys(-0.36, ems_mode="Standby"),
+            _phys(-0.05, ems_mode="Standby"),
+            _phys(
+                -6.0,
+                grid_out=5.5,
+                soc=60.0,
+                ems_mode="Command Discharging (ESS First)",
+                discharge_limit_kw=6.0,
+            ),
+        ]
+    )
+    controller = _stepping_controller(ha, physical, settings)
+
+    intent = replace(
+        _discharge_intent(power=6.8, export=True), expected_grid_kw_max=6.0
+    )
+    result = await controller.apply_intent(intent)
+
+    assert result.control.failure_reason is None
+    writes = [
+        data
+        for domain, service, data in result.service_calls
+        if domain == "number"
+        and service == "set_value"
+        and data["entity_id"] == settings.battery_control_discharge_limit_entity
+    ]
+    assert writes[-1]["value"] == 6.0
+
+
+@pytest.mark.asyncio
+async def test_daylight_export_subtracts_live_pv_surplus_from_meter_headroom() -> None:
+    settings = _discharge_settings(battery_export_enabled=True)
+    ha = _armed_ha(settings)
+    physical = FakePhysical(
+        [
+            _phys(-0.36, ems_mode="Standby", pv_kw=2.0, load_kw=0.5),
+            _phys(-0.05, ems_mode="Standby", pv_kw=2.0, load_kw=0.5),
+            _phys(
+                -4.5,
+                grid_out=5.5,
+                soc=60.0,
+                ems_mode="Command Discharging (PV First)",
+                discharge_limit_kw=4.5,
+                pv_kw=2.0,
+                load_kw=0.5,
+            ),
+        ]
+    )
+    controller = _stepping_controller(ha, physical, settings)
+
+    intent = replace(
+        _discharge_intent(power=6.8, export=True), expected_grid_kw_max=6.0
+    )
+    result = await controller.apply_intent(intent)
+
+    assert result.control.failure_reason is None
+    writes = [
+        data
+        for domain, service, data in result.service_calls
+        if domain == "number"
+        and service == "set_value"
+        and data["entity_id"] == settings.battery_control_discharge_limit_entity
+    ]
+    assert writes[-1]["value"] == 4.5
 
 
 @pytest.mark.asyncio

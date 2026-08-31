@@ -21,7 +21,15 @@ from energy_optimizer.ha_client import (
 )
 from energy_optimizer.mode_optimiser import Mode
 from energy_optimizer.service import Service
-from energy_optimizer.store import BatteryActionRow, ControllerStateRow, PlanStep, Run, Store
+from energy_optimizer.store import (
+    BatteryActionRow,
+    ControllerStateRow,
+    PlanStep,
+    Price,
+    Run,
+    Store,
+    Telemetry,
+)
 from energy_optimizer.watchdog import watchdog_health_from_ha
 
 
@@ -555,6 +563,48 @@ async def test_verified_failed_action_notifies_lockout(monkeypatch) -> None:
             "tags": "battery,rotating_light",
         }
     ]
+
+
+async def test_export_below_live_deadband_is_cancelled_before_entry(monkeypatch) -> None:
+    base = _settings().model_dump()
+    base.update(mode="control", battery_control_enabled=True, ha_token="token")
+    service = _service(Settings.model_construct(**base))
+    now = dt.datetime(2026, 8, 27, 12, 5, tzinfo=dt.UTC)
+    _seed_plan(service, now, battery_to_grid=0.075)
+    with service.store.session() as session:
+        session.add(
+            Price(
+                interval_start=now.replace(minute=0, second=0, microsecond=0),
+                buy_gross=1.0,
+                full_price=1.0,
+                sell_gross=0.8,
+                source="api",
+            )
+        )
+        session.add(
+            Telemetry(
+                ts=now,
+                soc_pct=80.0,
+                batt_charge_kw=0.0,
+                batt_discharge_kw=0.2,
+                pv_kw=0.0,
+                load_kw=0.25,
+                grid_import_kw=0.0,
+                grid_export_kw=0.0,
+                ems_mode="Maximum Self Consumption",
+                stale=False,
+            )
+        )
+
+    async def healthy_watchdog(_now):
+        return True, "ok"
+
+    monkeypatch.setattr(service, "_watchdog_health", healthy_watchdog)
+
+    result = await service.control_battery(now=now)
+
+    assert result["result"] == "cancelled"
+    assert result["reason"] == "control_blocked:live_export_below_deadband"
 
 
 @pytest.mark.parametrize(
