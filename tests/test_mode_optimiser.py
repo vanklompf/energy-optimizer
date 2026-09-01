@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 import math
+import threading
 
 import pytest
 
 from energy_optimizer.mode_optimiser import (
+    SOLVER_TIME_LIMIT_SECONDS,
     Mode,
     ModeIntervalInput,
     ModeOptimiserParams,
     optimise_modes,
+    optimise_modes_bounded,
     predict_transition,
     terminal_salvage_price,
 )
@@ -83,6 +87,31 @@ def test_native_spill_penalty_is_not_reported_as_economic_cost() -> None:
     assert result.status == "optimal"
     assert result.steps[0].mode is Mode.LOCAL_MSC
     assert result.objective_pln == pytest.approx(result.steps[0].expected_cost_pln)
+
+
+async def test_bounded_solver_keeps_event_loop_responsive(monkeypatch) -> None:
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking_solve(intervals, soc_start_kwh, optimiser_params, *, solver):
+        assert solver.timeLimit == SOLVER_TIME_LIMIT_SECONDS
+        assert solver.optionsDict["threads"] == 1
+        started.set()
+        assert release.wait(timeout=1)
+        return "result"
+
+    monkeypatch.setattr(
+        "energy_optimizer.mode_optimiser.optimise_modes",
+        blocking_solve,
+    )
+    task = asyncio.create_task(optimise_modes_bounded([interval(0)], 2.0, params()))
+    assert await asyncio.to_thread(started.wait, 1)
+
+    await asyncio.sleep(0)
+    assert not task.done()
+
+    release.set()
+    assert await task == "result"
 
 
 def test_transition_respects_site_limit_and_reports_shortfall() -> None:

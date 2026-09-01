@@ -55,7 +55,7 @@ from .ha_client import (
     HaClient,
     _split_battery_power,
 )
-from .mode_optimiser import ModeOptimiserParams, optimise_modes
+from .mode_optimiser import ModeOptimiserParams, optimise_modes_bounded
 from .mqtt_publish import MqttConfig, MqttPublisher
 from .planning import (
     FORECAST_HISTORY_RETENTION_DAYS,
@@ -802,7 +802,7 @@ class Service(BatteryMixin, PlanningMixin):
         steps = []
         status = safety.status
         if intervals and safety.status != Status.BLOCKED:
-            result = optimise_modes(intervals, soc_start_kwh, params)
+            result = await optimise_modes_bounded(intervals, soc_start_kwh, params)
             objective = result.objective_pln
             solve_ms = result.solve_ms
             steps = result.steps

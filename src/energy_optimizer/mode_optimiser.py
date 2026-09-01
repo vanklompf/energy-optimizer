@@ -7,6 +7,7 @@ Consumption and is corrected from measured SoC on every planning cycle.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from dataclasses import dataclass, field
@@ -15,6 +16,8 @@ from enum import StrEnum
 import pulp
 
 logger = logging.getLogger(__name__)
+
+SOLVER_TIME_LIMIT_SECONDS = 60
 
 
 class Mode(StrEnum):
@@ -624,6 +627,26 @@ def optimise_modes(
         steps=steps,
         solve_ms=_milliseconds(started),
         solver=type(chosen_solver).__name__,
+    )
+
+
+async def optimise_modes_bounded(
+    intervals: list[ModeIntervalInput],
+    soc_start_kwh: float,
+    params: ModeOptimiserParams,
+) -> ModeOptimiseResult:
+    """Run the production MILP out of process without blocking the event loop."""
+    solver = pulp.PULP_CBC_CMD(
+        msg=False,
+        timeLimit=SOLVER_TIME_LIMIT_SECONDS,
+        threads=1,
+    )
+    return await asyncio.to_thread(
+        optimise_modes,
+        intervals,
+        soc_start_kwh,
+        params,
+        solver=solver,
     )
 
 
