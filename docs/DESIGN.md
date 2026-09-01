@@ -58,7 +58,7 @@ in-process scheduler.
 flowchart LR
   pstryk[Pstryk API] --> core
   ha[Home Assistant] --> core
-  fcst[Forecast.Solar / Solcast] --> core
+  fcst[Forecast.Solar] --> core
   subgraph container [energy-optimizer]
     core[Collect + Forecast + Optimise + Control] --> db[(SQLite /data)]
     core --> api[FastAPI + SPA]
@@ -75,7 +75,7 @@ flowchart LR
 | `scheduler.py` | Jobs: collect 1m, EV 1m, battery cadence, heartbeat, prices 15m, optimise on the quarter |
 | `mode_optimiser.py` | Rolling-horizon mode MILP and pure native-MSC transition |
 | `replay.py` | Planner-neutral realized-cost and native-MSC replay scoring |
-| `forecast/*` | PV (Forecast.Solar/Solcast) and load (settled-history median) |
+| `forecast/*` | PV (Forecast.Solar) and load (settled-history median) |
 | `ev.py` / `ev_control.py` | EV flexible-load plan + fail-safe relay decisions |
 | `battery_control.py` | Turns the current plan interval into a bounded battery intent (no I/O) |
 | `sigenergy_control.py` | Ordered Remote-EMS transaction via HA + physical read-back verification |
@@ -96,7 +96,7 @@ flowchart LR
 - **Billing truth**: settled Pstryk import/export is the *sole* source for billed
   energy and historical load calibration. The app does not substitute Sigen grid
   counters or zero-fill missing settled intervals.
-- **Forecasts**: PV from Forecast.Solar/Solcast with trailing error correction;
+- **Forecasts**: PV from Forecast.Solar with trailing error correction;
   load from a median by (hour, weekday/weekend) over ~28 days.
 
 ### Storage (`/data/energy_optimizer.sqlite`)

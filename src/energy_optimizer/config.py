@@ -61,7 +61,7 @@ SIGENERGY_DISCHARGE_MODES: frozenset[str] = frozenset(
 )
 
 class PvPlane(BaseModel):
-    """A single PV array plane used by the PV forecaster."""
+    """A single PV array plane used by Forecast.Solar (lat/lon live on Settings)."""
 
     peak_kwp: float
     tilt: float = Field(ge=0, le=90, description="declination from horizontal, degrees")
@@ -69,7 +69,6 @@ class PvPlane(BaseModel):
         default=0.0,
         description="degrees from south; -90=east, 0=south, 90=west (Forecast.Solar convention)",
     )
-    inverter_limit_kw: float | None = None
 
 
 class Settings(BaseSettings):
@@ -288,8 +287,7 @@ class Settings(BaseSettings):
     pv_planes: list[PvPlane] = Field(
         default_factory=lambda: [PvPlane(peak_kwp=7.0, tilt=35, azimuth=0)]
     )
-    pv_forecast_provider: Literal["forecast_solar", "solcast", "none"] = "forecast_solar"
-    solcast_api_key: str = ""
+    pv_forecast_provider: Literal["forecast_solar", "none"] = "forecast_solar"
 
     # --- Derived ---
     @property

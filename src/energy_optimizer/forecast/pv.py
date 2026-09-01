@@ -1,4 +1,4 @@
-"""PV production forecast (Forecast.Solar / Solcast) with recent-error correction.
+"""PV production forecast (Forecast.Solar) with recent-error correction.
 
 Requires configured PV plane geometry (lat/lon + one or more planes). A weather entity is
 never treated as a PV forecast. The raw provider forecast is scaled by a capped
@@ -39,7 +39,6 @@ class PvForecaster:
         planes: list[PvPlane],
         *,
         provider: str = "forecast_solar",
-        solcast_api_key: str = "",
         client: httpx.AsyncClient | None = None,
         timeout: float = 20.0,
     ) -> None:
@@ -47,7 +46,6 @@ class PvForecaster:
         self._lon = lon
         self._planes = planes
         self._provider = provider
-        self._solcast_api_key = solcast_api_key
         self._timeout = timeout
         self._client = client
         self._owns_client = client is None

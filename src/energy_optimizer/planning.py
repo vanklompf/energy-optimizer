@@ -145,7 +145,6 @@ class PlanningMixin:
                 s.pv_lon,
                 s.pv_planes,
                 provider=s.pv_forecast_provider,
-                solcast_api_key=s.solcast_api_key,
             ) as pvf:
                 points = await pvf.forecast(correction_ratio=correction_ratio)
         except Exception:  # pragma: no cover - network dependent

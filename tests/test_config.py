@@ -61,6 +61,22 @@ def test_pv_planes_from_json_env(monkeypatch) -> None:
     assert isinstance(s.pv_planes[0], PvPlane)
     assert s.pv_planes[0].peak_kwp == 4.0
     assert s.pv_planes[1].azimuth == 45
+    assert set(PvPlane.model_fields) == {"peak_kwp", "tilt", "azimuth"}
+
+
+def test_pv_plane_json_ignores_removed_inverter_limit(monkeypatch) -> None:
+    monkeypatch.setenv(
+        "EO_PV_PLANES",
+        '[{"peak_kwp":7.0,"tilt":35,"azimuth":-37.3,"inverter_limit_kw":6.0}]',
+    )
+    s = Settings(db=":memory:")
+    assert s.pv_planes[0].model_dump() == {"peak_kwp": 7.0, "tilt": 35.0, "azimuth": -37.3}
+
+
+def test_solcast_is_not_a_configured_provider() -> None:
+    assert "solcast_api_key" not in Settings.model_fields
+    with pytest.raises(ValueError, match="pv_forecast_provider"):
+        Settings(db=":memory:", pv_forecast_provider="solcast")  # type: ignore[arg-type]
 
 
 def test_ev_control_settings_have_safe_homelab_defaults() -> None:
