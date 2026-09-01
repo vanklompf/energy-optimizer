@@ -10,10 +10,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 
 import pulp
+
+from .ev import choose_ev_slot_indices
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +40,8 @@ class ModeIntervalInput:
     ev_available: bool = False
     ev_required_soon: bool = False
     ev_opportunistic_allowed: bool = True
+    ev_minimum: bool = False
+    ev_opportunistic: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,6 +224,7 @@ def optimise_modes(
     if not intervals or any(interval.dt_hours <= 0 for interval in intervals):
         return ModeOptimiseResult(status="error", objective_pln=None, solver="none")
 
+    intervals = _with_fixed_ev_slots(intervals, params)
     started = time.perf_counter()
     problem = pulp.LpProblem("mode_energy_optimizer", pulp.LpMinimize)
     soc: list[pulp.LpVariable] = []
@@ -244,12 +249,13 @@ def optimise_modes(
     for i, interval in enumerate(intervals):
         dt_h = interval.dt_hours
         ev_energy = params.ev_charge_power_kw * dt_h
+        ev_load = ev_energy if (interval.ev_minimum or interval.ev_opportunistic) else 0.0
         has_real_future = any(item.price_is_real for item in intervals[i + 1 :])
         can_grid_charge = (
             params.grid_charge_enabled
             and interval.price_is_real
             and has_real_future
-            and interval.pv_energy_kwh <= interval.load_energy_kwh + ev_energy + 1e-9
+            and interval.pv_energy_kwh <= interval.load_energy_kwh + ev_load + 1e-9
         )
         can_export = params.export_enabled and interval.price_is_real
         soc.append(
@@ -276,31 +282,19 @@ def optimise_modes(
             else _zero("export_mode", i)
         )
         ev_minimum.append(
-            pulp.LpVariable(f"ev_minimum_{i}", cat="Binary")
-            if interval.ev_available
-            and interval.ev_required_soon
-            and params.ev_charge_power_kw > 0
-            and params.ev_minimum_slots > 0
-            else _zero("ev_minimum", i)
+            _fixed("ev_minimum", i, 1.0) if interval.ev_minimum else _zero("ev_minimum", i)
         )
         ev_opportunistic.append(
-            pulp.LpVariable(f"ev_opportunistic_{i}", cat="Binary")
-            if interval.ev_available
-            and interval.ev_opportunistic_allowed
-            and params.ev_charge_power_kw > 0
-            and params.ev_target_slots > params.ev_minimum_slots
+            _fixed("ev_opportunistic", i, 1.0)
+            if interval.ev_opportunistic
             else _zero("ev_opportunistic", i)
         )
         spill_charge.append(variable("spill_charge", i))
         spill_discharge.append(variable("spill_discharge", i))
-        ev_can_turn_on = (
-            ev_minimum[i].upBound != 0 or ev_opportunistic[i].upBound != 0
-        )
-        native_limiter.append(
-            pulp.LpVariable(f"native_limiter_{i}", cat="Binary")
-            if ev_can_turn_on
-            else None
-        )
+        # EV on/off is chosen before the MILP, so native dispatch is a fixed-load
+        # spill-slack problem. Limiter binaries are kept only for the unused
+        # choose-on-the-fly branch.
+        native_limiter.append(None)
         if i == 0:
             reserve_available.append(max(0.0, soc_start_kwh - params.soc_min_kwh))
         else:
@@ -391,12 +385,12 @@ def optimise_modes(
         problem += local_exchange <= big_m * (1 - local_mode)
         problem += local_exchange >= -big_m * (1 - local_mode)
 
-        # Spill slacks avoid limiter binaries when EV state is fixed. Intervals
-        # that choose EV on/off retain the exact limiter formulation because its
-        # tighter relaxation is substantially faster for that branch structure.
+        # Spill slacks approximate native MSC when EV load is already fixed. The
+        # limiter-binary branch remains for a choose-on-the-fly EV formulation.
         upper_soc = min(params.battery_capacity_kwh, params.soc_max_kwh)
         limiter = native_limiter[i]
-        ev_states = (0, 1) if limiter is not None else (0,)
+        ev_fixed_on = 1 if interval.ev_minimum or interval.ev_opportunistic else 0
+        ev_states = (0, 1) if limiter is not None else (ev_fixed_on,)
         for ev_state in ev_states:
             inactive = (
                 grid_charge_mode[i]
@@ -519,17 +513,13 @@ def optimise_modes(
                 native_penalty * (spill_charge[i] + spill_discharge[i])
             )
 
-    problem += pulp.lpSum(ev_minimum) == params.ev_minimum_slots, "ev_minimum_slots"
-    problem += (
-        pulp.lpSum(ev_opportunistic)
-        == max(0, params.ev_target_slots - params.ev_minimum_slots)
-    ), "ev_opportunistic_slots"
+    assigned_minimum = sum(1 for interval in intervals if interval.ev_minimum)
+    assigned_opportunistic = sum(1 for interval in intervals if interval.ev_opportunistic)
+    problem += pulp.lpSum(ev_minimum) == assigned_minimum, "ev_minimum_slots"
+    problem += pulp.lpSum(ev_opportunistic) == assigned_opportunistic, "ev_opportunistic_slots"
     if params.preserve_terminal_soc:
         problem += soc[-1] >= soc_start_kwh, "terminal_preserve"
-    if (
-        params.ev_opportunistic_terminal_soc_kwh > 0
-        and params.ev_target_slots > params.ev_minimum_slots
-    ):
+    if params.ev_opportunistic_terminal_soc_kwh > 0 and assigned_opportunistic > 0:
         problem += soc[-1] >= params.ev_opportunistic_terminal_soc_kwh
         for charge in grid_charge:
             problem += charge == 0
@@ -565,9 +555,11 @@ def optimise_modes(
         mode = Mode.GRID_CHARGE if is_grid_charge else Mode.EXPORT if is_export else Mode.LOCAL_MSC
         charge = _value(local_charge[i]) + _value(grid_charge[i])
         discharge = _value(local_discharge[i]) + _value(export_discharge[i])
-        ev_minimum_kwh = _value(ev_minimum[i]) * params.ev_charge_power_kw * interval.dt_hours
+        ev_minimum_kwh = (
+            params.ev_charge_power_kw * interval.dt_hours if interval.ev_minimum else 0.0
+        )
         ev_opportunistic_kwh = (
-            _value(ev_opportunistic[i]) * params.ev_charge_power_kw * interval.dt_hours
+            params.ev_charge_power_kw * interval.dt_hours if interval.ev_opportunistic else 0.0
         )
         import_kwh = _value(grid_import[i])
         export_kwh = _value(grid_export[i])
@@ -652,6 +644,30 @@ async def optimise_modes_bounded(
 
 def _zero(name: str, index: int) -> pulp.LpVariable:
     return pulp.LpVariable(f"{name}_zero_{index}", lowBound=0, upBound=0)
+
+
+def _fixed(name: str, index: int, value: float) -> pulp.LpVariable:
+    return pulp.LpVariable(f"{name}_fixed_{index}", lowBound=value, upBound=value)
+
+
+def _with_fixed_ev_slots(
+    intervals: list[ModeIntervalInput],
+    params: ModeOptimiserParams,
+) -> list[ModeIntervalInput]:
+    minimum_idx, opportunistic_idx = choose_ev_slot_indices(
+        intervals,
+        minimum_slots=params.ev_minimum_slots,
+        target_slots=params.ev_target_slots,
+        ev_charge_power_kw=params.ev_charge_power_kw,
+    )
+    return [
+        replace(
+            interval,
+            ev_minimum=i in minimum_idx,
+            ev_opportunistic=i in opportunistic_idx,
+        )
+        for i, interval in enumerate(intervals)
+    ]
 
 
 def _value(value: pulp.LpVariable) -> float:

@@ -247,6 +247,27 @@ def test_ev_minimum_and_opportunistic_slots() -> None:
     )
 
 
+def test_ev_slots_are_fixed_before_the_milp() -> None:
+    inputs = [
+        interval(
+            i,
+            buy_price=2.0 if i else 0.2,
+            ev_available=True,
+            ev_required_soon=True,
+        )
+        for i in range(8)
+    ]
+    result = optimise_modes(
+        inputs,
+        8.0,
+        params(ev_charge_power_kw=2.0, ev_minimum_slots=1, ev_target_slots=1),
+    )
+    assert result.status == "optimal"
+    charged = [step.interval_start for step in result.steps if step.ev_minimum_charge_kwh > 0]
+    assert charged == [inputs[0].interval_start]
+    assert all(step.ev_opportunistic_charge_kwh == 0 for step in result.steps)
+
+
 def test_terminal_salvage_uses_only_real_prices() -> None:
     value = terminal_salvage_price(
         params(terminal_soc_salvage_auto=True),

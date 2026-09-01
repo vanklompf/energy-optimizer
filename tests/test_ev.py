@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import datetime as dt
+from types import SimpleNamespace
 
 from energy_optimizer.config import Settings
-from energy_optimizer.ev import build_ev_requirements, same_day_forecast_surplus_kwh
+from energy_optimizer.ev import (
+    build_ev_requirements,
+    choose_ev_slot_indices,
+    same_day_forecast_surplus_kwh,
+)
 
 
 def test_ev_requirements_split_minimum_departure_and_full_target() -> None:
@@ -156,3 +161,86 @@ def test_same_day_forecast_surplus_is_conservative_and_excludes_tomorrow() -> No
     )
 
     assert usable == 1.6
+
+
+def _slot(**overrides: object) -> SimpleNamespace:
+    values: dict[str, object] = {
+        "interval_start": "2026-08-01T00:00:00+00:00",
+        "buy_price": 1.0,
+        "pv_energy_kwh": 0.0,
+        "load_energy_kwh": 1.0,
+        "dt_hours": 0.25,
+        "ev_available": True,
+        "ev_required_soon": True,
+        "ev_opportunistic_allowed": True,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def test_choose_ev_slots_puts_minimum_on_cheapest_pre_departure() -> None:
+    intervals = [
+        _slot(interval_start="2026-08-01T00:00:00+00:00", buy_price=2.0),
+        _slot(interval_start="2026-08-01T00:15:00+00:00", buy_price=0.2),
+        _slot(interval_start="2026-08-01T00:30:00+00:00", buy_price=0.8),
+        _slot(
+            interval_start="2026-08-01T04:00:00+00:00",
+            buy_price=0.01,
+            ev_required_soon=False,
+        ),
+    ]
+    minimum, opportunistic = choose_ev_slot_indices(
+        intervals,
+        minimum_slots=2,
+        target_slots=2,
+        ev_charge_power_kw=1.8,
+    )
+    assert minimum == frozenset({1, 2})
+    assert opportunistic == frozenset()
+
+
+def test_choose_ev_slots_prefers_surplus_then_cheap_for_opportunistic() -> None:
+    intervals = [
+        _slot(
+            interval_start="2026-08-01T00:00:00+00:00",
+            buy_price=0.1,
+            pv_energy_kwh=0.0,
+            ev_required_soon=False,
+        ),
+        _slot(
+            interval_start="2026-08-01T00:15:00+00:00",
+            buy_price=1.0,
+            pv_energy_kwh=2.0,
+            ev_required_soon=False,
+        ),
+        _slot(
+            interval_start="2026-08-01T00:30:00+00:00",
+            buy_price=0.2,
+            pv_energy_kwh=0.5,
+            ev_required_soon=False,
+        ),
+    ]
+    minimum, opportunistic = choose_ev_slot_indices(
+        intervals,
+        minimum_slots=0,
+        target_slots=2,
+        ev_charge_power_kw=1.8,
+    )
+    assert minimum == frozenset()
+    assert opportunistic == frozenset({1, 2})
+
+
+def test_choose_ev_slots_does_not_double_book_minimum_and_opportunistic() -> None:
+    intervals = [
+        _slot(interval_start="2026-08-01T00:00:00+00:00", buy_price=0.1, pv_energy_kwh=3.0),
+        _slot(interval_start="2026-08-01T00:15:00+00:00", buy_price=0.2, pv_energy_kwh=3.0),
+    ]
+    minimum, opportunistic = choose_ev_slot_indices(
+        intervals,
+        minimum_slots=1,
+        target_slots=2,
+        ev_charge_power_kw=1.8,
+    )
+    assert minimum == frozenset({0})
+    assert opportunistic == frozenset({1})
+    assert not (minimum & opportunistic)

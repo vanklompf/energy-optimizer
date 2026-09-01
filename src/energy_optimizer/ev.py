@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Protocol
 from zoneinfo import ZoneInfo
 
 from .config import Settings
@@ -20,6 +22,81 @@ class EvRequirements:
     target_slots: int
     minimum_shortfall_slots: int = 0
     target_shortfall_slots: int = 0
+
+
+class EvSlotInterval(Protocol):
+    """Interval fields the greedy EV placer needs. Matches ModeIntervalInput."""
+
+    @property
+    def interval_start(self) -> str: ...
+    @property
+    def buy_price(self) -> float: ...
+    @property
+    def pv_energy_kwh(self) -> float: ...
+    @property
+    def load_energy_kwh(self) -> float: ...
+    @property
+    def dt_hours(self) -> float: ...
+    @property
+    def ev_available(self) -> bool: ...
+    @property
+    def ev_required_soon(self) -> bool: ...
+    @property
+    def ev_opportunistic_allowed(self) -> bool: ...
+
+
+def choose_ev_slot_indices(
+    intervals: Sequence[EvSlotInterval],
+    *,
+    minimum_slots: int,
+    target_slots: int,
+    ev_charge_power_kw: float,
+) -> tuple[frozenset[int], frozenset[int]]:
+    """Pick EV charge intervals outside the MILP.
+
+    Minimum (departure) slots go to the cheapest pre-departure intervals, preferring
+    those already in PV surplus. Remaining opportunistic slots go to leftover
+    same-day allowed intervals with the most surplus, then the cheapest buy price.
+    The planner replans every 15 minutes from measured EV SoC, so this snapshot
+    does not have to be jointly optimal with battery modes.
+    """
+    if ev_charge_power_kw <= 0 or target_slots <= 0:
+        return frozenset(), frozenset()
+    minimum_n = max(0, min(int(minimum_slots), int(target_slots)))
+    opportunistic_n = max(0, int(target_slots) - minimum_n)
+
+    def ev_energy(interval: EvSlotInterval) -> float:
+        return ev_charge_power_kw * interval.dt_hours
+
+    def minimum_key(index: int) -> tuple[float, float, str]:
+        interval = intervals[index]
+        surplus = max(0.0, interval.pv_energy_kwh - interval.load_energy_kwh)
+        grid = max(0.0, ev_energy(interval) - surplus)
+        return (grid * interval.buy_price, interval.buy_price, interval.interval_start)
+
+    def opportunistic_key(index: int) -> tuple[float, float, str]:
+        interval = intervals[index]
+        surplus = interval.pv_energy_kwh - interval.load_energy_kwh
+        return (-surplus, interval.buy_price, interval.interval_start)
+
+    eligible_minimum = [
+        i
+        for i, interval in enumerate(intervals)
+        if interval.ev_available and interval.ev_required_soon
+    ]
+    eligible_minimum.sort(key=minimum_key)
+    minimum_idx = frozenset(eligible_minimum[:minimum_n])
+
+    eligible_opportunistic = [
+        i
+        for i, interval in enumerate(intervals)
+        if interval.ev_available
+        and interval.ev_opportunistic_allowed
+        and i not in minimum_idx
+    ]
+    eligible_opportunistic.sort(key=opportunistic_key)
+    opportunistic_idx = frozenset(eligible_opportunistic[:opportunistic_n])
+    return minimum_idx, opportunistic_idx
 
 
 def same_day_forecast_surplus_kwh(
