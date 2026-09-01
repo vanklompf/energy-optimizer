@@ -340,8 +340,8 @@ async def test_unacknowledged_number_readback_does_not_block_remote_enable() -> 
 
 
 @pytest.mark.asyncio
-async def test_discharge_export_blocked() -> None:
-    settings = _settings(battery_control_authorize_discharge=False)
+async def test_export_blocked_when_battery_control_disabled() -> None:
+    settings = _settings(battery_control_enabled=False)
     ha = FakeHa(
         states={
             settings.battery_control_remote_ems_switch_entity: _state(
@@ -354,7 +354,7 @@ async def test_discharge_export_blocked() -> None:
     result = await controller.apply_intent(
         _intent(direction=ControlDirection.DISCHARGE, grid_charge=False, export=True)
     )
-    assert result.control.failure_reason == "discharge_export_not_authorized"
+    assert result.control.failure_reason == "battery_control_disabled"
     assert result.service_calls == []
 
 

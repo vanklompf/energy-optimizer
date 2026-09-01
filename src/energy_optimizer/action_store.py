@@ -195,7 +195,7 @@ def _safe_json(value: object | None) -> str | None:
         value = asdict(value)
     text = json.dumps(value, default=str, sort_keys=True)
     lowered = text.lower()
-    for needle in ("bearer ", "ha_token", "authorization", "password", "arm_token"):
+    for needle in ("bearer ", "ha_token", "authorization", "password"):
         if needle in lowered:
             raise ValueError("refusing to persist secret-like control payload")
     return text

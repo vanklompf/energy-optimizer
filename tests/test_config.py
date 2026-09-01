@@ -102,8 +102,6 @@ def test_battery_control_defaults_are_non_actuating() -> None:
     assert s.battery_actuation_live is False
     assert s.battery_export_enabled is False
     assert s.battery_control_grid_charge_enabled is False
-    assert "battery_control_authorize_discharge" not in Settings.model_fields
-    assert "battery_control_supported_directions" not in Settings.model_fields
     assert s.battery_control_remote_ems_switch_entity == (
         "switch.sigen_plant_remote_ems_controlled_by_home_assistant"
     )
@@ -134,7 +132,7 @@ def test_battery_control_defaults_are_non_actuating() -> None:
     assert "allow_battery_export" not in Settings.model_fields
 
 
-def _armed_control_kwargs(**overrides: object) -> dict[str, object]:
+def _control_kwargs(**overrides: object) -> dict[str, object]:
     """Minimal kwargs that satisfy control-mode startup validation."""
     base: dict[str, object] = {
         "db": ":memory:",
@@ -154,16 +152,16 @@ def _armed_control_kwargs(**overrides: object) -> dict[str, object]:
     return base
 
 
-def test_control_mode_requires_enabled_gate() -> None:
-    Settings(**_armed_control_kwargs())  # type: ignore[arg-type]
+def test_control_mode_requires_battery_control_enabled() -> None:
+    Settings(**_control_kwargs())  # type: ignore[arg-type]
 
     with pytest.raises(ValueError, match="battery_control_enabled"):
-        Settings(**_armed_control_kwargs(battery_control_enabled=False))  # type: ignore[arg-type]
+        Settings(**_control_kwargs(battery_control_enabled=False))  # type: ignore[arg-type]
 
 
 def test_control_mode_allows_direction_flags_off() -> None:
     Settings(
-        **_armed_control_kwargs(
+        **_control_kwargs(
             battery_control_grid_charge_enabled=False,
             battery_export_enabled=False,
         )
@@ -211,14 +209,14 @@ def test_dry_run_with_direction_flags_does_not_actuate() -> None:
 def test_battery_control_startup_rejects_invalid_config(
     field: str, value: object, match: str
 ) -> None:
-    kwargs = _armed_control_kwargs(**{field: value})
+    kwargs = _control_kwargs(**{field: value})
     with pytest.raises(ValueError, match=match):
         Settings(**kwargs)  # type: ignore[arg-type]
 
 
 def test_control_mode_requires_local_restore_values() -> None:
     with pytest.raises(ValueError, match="local restore"):
-        Settings(**_armed_control_kwargs(battery_control_local_charge_limit_kw=None))  # type: ignore[arg-type]
+        Settings(**_control_kwargs(battery_control_local_charge_limit_kw=None))  # type: ignore[arg-type]
 
 
 def test_direction_gates_use_canonical_environment_names(monkeypatch) -> None:

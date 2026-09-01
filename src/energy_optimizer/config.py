@@ -214,7 +214,7 @@ class Settings(BaseSettings):
     ev_battery_full_soc_pct: float = Field(default=95.0, ge=50.0, le=100.0)
 
     # --- Stationary battery control ---
-    # Live writes require mode=control AND battery_control_enabled. Direction
+    # Live writes require mode=control and battery_control_enabled. Direction
     # flags also decide whether the planner may select GRID_CHARGE / EXPORT.
     # dry_run with a direction flag on still only records shadow intents.
     battery_control_enabled: bool = False
@@ -325,7 +325,7 @@ class Settings(BaseSettings):
 
     @property
     def battery_actuation_live(self) -> bool:
-        """True only when both live-control gates are on."""
+        """True when mode is control and battery_control_enabled is set."""
         return self.mode == "control" and self.battery_control_enabled
 
     def local_restore_values(self) -> tuple[float, float, float, float]:
@@ -366,8 +366,8 @@ class Settings(BaseSettings):
         self._validate_battery_control_limits_and_timings()
         if self.mode == "control" or self.battery_control_enabled:
             self._validate_battery_control_entities()
-        if self.mode == "control":
-            self._validate_battery_control_armed()
+        if self.mode == "control" and not self.battery_control_enabled:
+            raise ValueError("mode=control requires battery_control_enabled")
         return self
 
     def _validate_battery_control_mode_strings(self) -> None:
@@ -479,10 +479,6 @@ class Settings(BaseSettings):
                     "battery_control_min_soc_pct must be at least the operating reserve "
                     "(battery_soc_min_pct)"
                 )
-
-    def _validate_battery_control_armed(self) -> None:
-        if not self.battery_control_enabled:
-            raise ValueError("mode=control requires battery_control_enabled as an independent gate")
 
     @field_validator("pv_planes", mode="before")
     @classmethod

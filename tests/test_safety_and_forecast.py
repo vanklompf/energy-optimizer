@@ -87,7 +87,7 @@ def test_safety_ok() -> None:
         )
     )
     assert report.status == Status.OK
-    assert report.control_authorized is False  # gates still off by default
+    assert report.control_authorized is False  # control defaults off
 
 
 def test_low_confidence_plan_is_publishable_but_not_live_arbitrage() -> None:
@@ -172,7 +172,7 @@ def test_control_authorization_blockers(field: str, value: object, blocker: str)
     assert report.control_authorized is False
 
 
-def test_control_authorized_when_all_gates_pass() -> None:
+def test_control_authorized_when_fail_closed_checks_pass() -> None:
     now = dt.datetime(2026, 8, 8, 12, 5, tzinfo=dt.UTC)
     report = evaluate(_authorized_control_inputs(now))
     assert report.status == Status.OK

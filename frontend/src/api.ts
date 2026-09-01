@@ -149,7 +149,6 @@ export interface BatteryControlStatus {
   battery_control_enabled: boolean;
   export_enabled: boolean;
   grid_charge_enabled: boolean;
-  gates_ok: boolean;
   effective_state: string;
   controller_state: string;
   lease: {

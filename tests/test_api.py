@@ -58,14 +58,11 @@ def test_status_empty(client: TestClient) -> None:
     bc = body["battery_control"]
     assert bc["mode"] == "dry_run"
     assert bc["battery_control_enabled"] is False
-    assert bc["gates_ok"] is False
     assert bc["effective_state"] == "DRY_RUN"
     assert bc["steady_state"] == "LOCAL_MSC"
     assert bc["active_action"] is None
     assert bc["watchdog_healthy"] is False
     assert bc["watchdog_reason"] == "watchdog_mapping_missing"
-    assert "arm_token_configured" not in bc
-    assert "number_register_ack_reliable" not in bc
 
 
 def test_status_exposes_run_safety_and_forecast_diagnostics(client: TestClient) -> None:

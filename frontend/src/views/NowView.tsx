@@ -261,8 +261,7 @@ export default function NowView() {
             {controlBadge.label}
           </div>
           <span className="muted">
-            mode={bc.mode} · enabled={String(bc.battery_control_enabled)} · gates=
-            {bc.gates_ok ? "ok" : "blocked"} · watchdog=
+            mode={bc.mode} · enabled={String(bc.battery_control_enabled)} · watchdog=
             {bc.watchdog_healthy ? "healthy" : "unproven"}
           </span>
         </div>

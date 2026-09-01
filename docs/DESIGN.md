@@ -79,7 +79,7 @@ flowchart LR
 | `ev.py` / `ev_control.py` | EV flexible-load plan + fail-safe relay decisions |
 | `battery_control.py` | Turns the current plan interval into a bounded battery intent (no I/O) |
 | `sigenergy_control.py` | Ordered Remote-EMS transaction via HA + physical read-back verification |
-| `safety.py` | Plan status + independent `control_authorized` gate |
+| `safety.py` | Plan status + fail-closed `control_authorized` |
 | `ha_client.py` | HA state/history reads and controlled service calls |
 | `pstryk_client.py` | Dynamic prices + settled meter intervals |
 | `action_store.py` / `control_store.py` | Action history, single-owner lease, lockout state |
@@ -179,7 +179,7 @@ Direction flags select whether the optimiser may pick `GRID_CHARGE` / `EXPORT`.
   `shadow` actions. MQTT no longer publishes recommendation sensors.
 - **`control` (production on HpeNas)**: the same direction flags allow both
   planning and actuation of those modes, subject to `battery_control_enabled`
-  and the safety gates. Going live is a config change; see
+  and fail-closed safety checks. Going live is a config change; see
   [`OPERATIONS.md`](./OPERATIONS.md).
 
 EV relay control is separate: it is governed by `EO_EV_CONTROL_ENABLED` and works

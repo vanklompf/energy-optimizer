@@ -52,11 +52,10 @@ def _settings(request: Request) -> Settings:
 
 
 async def _battery_control_status(request: Request, now: dt.datetime) -> dict:
-    """Read-only battery controller observability. Never exposes arm tokens or secrets."""
+    """Read-only battery controller observability. Does not expose secrets."""
     store = _store(request)
     settings = _settings(request)
     service = request.app.state.service
-    gates_ok = settings.battery_actuation_live
     with store.session() as session:
         expire_lockout_if_due(session, now=now)
         state = ensure_controller_state(session)
@@ -93,7 +92,7 @@ async def _battery_control_status(request: Request, now: dt.datetime) -> dict:
         effective = "LOCKOUT"
     elif settings.mode != "control" or not settings.battery_control_enabled:
         effective = "DRY_RUN"
-    elif gates_ok:
+    else:
         effective = state.state
 
     intent = None
@@ -125,7 +124,6 @@ async def _battery_control_status(request: Request, now: dt.datetime) -> dict:
         "battery_control_enabled": settings.battery_control_enabled,
         "export_enabled": settings.battery_export_enabled,
         "grid_charge_enabled": settings.battery_control_grid_charge_enabled,
-        "gates_ok": gates_ok,
         "effective_state": effective,
         "controller_state": state.state,
         "lease": {

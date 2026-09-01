@@ -274,7 +274,6 @@ async def test_service_dry_run_and_lease_conflict_and_startup_fallback(monkeypat
 @pytest.mark.asyncio
 async def test_discharge_and_export_remain_capability_blocked() -> None:
     settings = _settings(
-        battery_control_authorize_discharge=False,
         battery_export_enabled=False,
     )
     ha = EmulatedHa(number_register_ack_reliable=True)

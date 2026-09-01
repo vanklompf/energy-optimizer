@@ -160,7 +160,7 @@ class SigenergyController:
                 return self._fail(
                     command_id,
                     ControllerState.ARMED_IDLE,
-                    "discharge_export_not_authorized",
+                    "battery_control_disabled",
                     t0,
                     lockout=False,
                 )
