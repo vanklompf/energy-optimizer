@@ -62,6 +62,7 @@ class HaState:
     last_updated: dt.datetime | None
     attributes: dict[str, Any]
     last_changed: dt.datetime | None = None
+    last_reported: dt.datetime | None = None
 
     def as_float(self) -> float | None:
         if self.state in _UNAVAILABLE:
@@ -642,6 +643,7 @@ def _parse_state(payload: dict[str, Any]) -> HaState:
         last_updated=last_updated,
         attributes=payload.get("attributes", {}) or {},
         last_changed=last_changed,
+        last_reported=_parse_ha_timestamp(payload.get("last_reported")),
     )
 
 

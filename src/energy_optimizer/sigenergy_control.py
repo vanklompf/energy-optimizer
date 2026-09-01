@@ -1070,7 +1070,7 @@ class SigenergyController:
             battery_power_updated_at=batt.last_updated if batt else None,
             grid_import_updated_at=grid_in.last_updated if grid_in else None,
             grid_export_updated_at=grid_out.last_updated if grid_out else None,
-            soc_updated_at=soc.last_updated if soc else None,
+            soc_updated_at=(soc.last_reported or soc.last_updated) if soc else None,
             charge_limit_kw=charge_lim.as_float() if charge_lim else None,
             discharge_limit_kw=discharge_lim.as_float() if discharge_lim else None,
             charge_cutoff_pct=charge_cut.as_float() if charge_cut else None,

@@ -48,12 +48,14 @@ def test_parse_state_preserves_last_changed_separately_from_last_updated() -> No
             "state": "on",
             "last_changed": "2026-08-02T10:00:00Z",
             "last_updated": "2026-08-02T10:05:00Z",
+            "last_reported": "2026-08-02T10:05:30Z",
             "attributes": {"power": 1800},
         }
     )
 
     assert state.last_changed == dt.datetime(2026, 8, 2, 10, 0, tzinfo=dt.UTC)
     assert state.last_updated == dt.datetime(2026, 8, 2, 10, 5, tzinfo=dt.UTC)
+    assert state.last_reported == dt.datetime(2026, 8, 2, 10, 5, 30, tzinfo=dt.UTC)
 
 
 def test_snapshot_fresh_is_not_stale() -> None:

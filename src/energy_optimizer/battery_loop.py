@@ -382,9 +382,14 @@ class BatteryMixin:
                 latency_ms=outcome.control.latency_ms,
             )
         if outcome.trigger_failure_reason is not None:
+            terminal = (
+                ActionStatus.CANCELLED
+                if outcome.trigger_failure_reason == "site_export_headroom_exhausted"
+                else ActionStatus.FAILED
+            )
             return await self._restore_action(
                 action_id,
-                ActionStatus.FAILED,
+                terminal,
                 outcome.trigger_failure_reason,
                 asyncio.Event(),
             )
@@ -539,7 +544,7 @@ class BatteryMixin:
         )
         if (
             soc_state is not None
-            and _state_age_seconds(soc_state, checked_at)
+            and _state_age_seconds(soc_state, checked_at, use_last_reported=True)
             > self.settings.battery_control_max_soc_age_seconds
             and soc_margin < self.settings.battery_control_stale_soc_headroom_pct
         ):
@@ -1137,5 +1142,9 @@ def _float_state(state) -> float | None:  # noqa: ANN001
     return state.as_float() if state is not None else None
 
 
-def _state_age_seconds(state, now: dt.datetime) -> float:  # noqa: ANN001
-    return max(0.0, (now - _aware(state.last_updated)).total_seconds())
+def _state_age_seconds(  # noqa: ANN001
+    state, now: dt.datetime, *, use_last_reported: bool = False
+) -> float:
+    timestamp = state.last_reported if use_last_reported else None
+    timestamp = timestamp or state.last_updated
+    return max(0.0, (now - _aware(timestamp)).total_seconds())

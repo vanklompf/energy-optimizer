@@ -9,6 +9,7 @@ import pytest
 from energy_optimizer.action_domain import ActionKind, ActionSpec, ActionStatus
 from energy_optimizer.action_store import create_for_interval, transition
 from energy_optimizer.battery_control import ControlDirection
+from energy_optimizer.battery_loop import _state_age_seconds
 from energy_optimizer.config import SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST, Settings
 from energy_optimizer.ha_client import (
     ENTITY_BATTERY_POWER,
@@ -370,8 +371,19 @@ async def test_heartbeat_stops_when_control_cycle_is_stale() -> None:
         assert session.get(ControllerStateRow, "current") is None
 
 
-async def test_entry_failure_with_verified_internal_fallback_is_not_marked_active(
-    monkeypatch,
+@pytest.mark.parametrize(
+    "trigger_reason,expected_status,expected_result",
+    [
+        ("wrong_ems_mode", ActionStatus.FAILED, "failed"),
+        (
+            "site_export_headroom_exhausted",
+            ActionStatus.CANCELLED,
+            "cancelled",
+        ),
+    ],
+)
+async def test_entry_fallback_uses_reason_appropriate_terminal_status(
+    monkeypatch, trigger_reason: str, expected_status: ActionStatus, expected_result: str
 ) -> None:
     base = _settings().model_dump()
     base.update(mode="control", battery_control_enabled=True, ha_token="token")
@@ -414,7 +426,7 @@ async def test_entry_failure_with_verified_internal_fallback_is_not_marked_activ
 
         async def apply_intent(self, *args, **kwargs):
             return SimpleNamespace(
-                trigger_failure_reason="wrong_ems_mode",
+                trigger_failure_reason=trigger_reason,
                 control=SimpleNamespace(
                     failure_reason=None,
                     physical_verified=True,
@@ -442,11 +454,25 @@ async def test_entry_failure_with_verified_internal_fallback_is_not_marked_activ
 
     result = await service._start_action(action_id, intent, 0.0, now, asyncio.Event())
 
-    assert result["result"] == "failed"
+    assert result["result"] == expected_result
     with service.store.session() as session:
         action = session.get(BatteryActionRow, action_id)
-        assert action.status == ActionStatus.FAILED.value
+        assert action.status == expected_status.value
         assert session.get(ControllerStateRow, "current").state == "LOCAL_MSC"
+
+
+def test_soc_age_uses_fresh_reports_when_value_is_unchanged() -> None:
+    now = dt.datetime(2026, 9, 1, 7, 4, 28, tzinfo=dt.UTC)
+    state = HaState(
+        entity_id=ENTITY_SOC,
+        state="17.7",
+        last_updated=now - dt.timedelta(seconds=312),
+        attributes={},
+        last_reported=now - dt.timedelta(seconds=4),
+    )
+
+    assert _state_age_seconds(state, now) == 312
+    assert _state_age_seconds(state, now, use_last_reported=True) == 4
 
 
 async def test_verified_command_notifies_after_becoming_active(monkeypatch) -> None:
