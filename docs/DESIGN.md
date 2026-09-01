@@ -7,9 +7,10 @@ EV charger, so that the electricity bill is minimized. Live battery actuation
 is the production posture; `dry_run` is the inert default of a fresh checkout.
 
 This is the current design document. How to run it live is
-[`OPERATIONS.md`](./OPERATIONS.md). Historical/superseded design and plan
-documents live in [`archive/`](./archive/). The only other authoritative
-reference is the empirically verified
+[`OPERATIONS.md`](./OPERATIONS.md). The current simplification sequence is
+[`ARCHITECTURE_SIMPLIFICATION_PLAN.md`](./ARCHITECTURE_SIMPLIFICATION_PLAN.md).
+Historical/superseded design and plan documents live in [`archive/`](./archive/).
+The only other authoritative reference is the empirically verified
 [`sigenergy-control-contract.md`](./sigenergy-control-contract.md).
 
 ## Premise
@@ -62,7 +63,7 @@ flowchart LR
     core[Collect + Forecast + Optimise + Control] --> db[(SQLite /data)]
     core --> api[FastAPI + SPA]
   end
-  core -->|MQTT discovery| mqtt[Mosquitto] --> ha
+  core -->|MQTT heartbeat| mqtt[Mosquitto] --> ha
   core -->|"HA service calls (control mode)"| ha
 ```
 
@@ -84,7 +85,7 @@ flowchart LR
 | `action_store.py` / `control_store.py` | Action history, single-owner lease, lockout state |
 | `watchdog.py` | Heartbeat health for the independent HA OFF-only fallback |
 | `store.py` | SQLAlchemy SQLite persistence |
-| `mqtt_publish.py` | HA MQTT discovery + recommendation/control sensors |
+| `mqtt_publish.py` | Non-retained battery heartbeat + HA MQTT tombstones for removed sensors |
 | `web/` | FastAPI REST + OIDC + SPA hosting |
 
 ## Data flows
@@ -149,12 +150,14 @@ charge/export and aggregate import/export, including at negative prices, while e
 battery, site, inverter, reserve, hard-floor, and SoC limits. Terminal value uses the
 cheapest real import visible in the horizon after discharge loss and degradation.
 
-The model supports grid-import charging for price arbitrage
-(`allow_grid_charging`), battery discharge to house, and battery export to grid
-(`allow_battery_export`). Local Maximum Self Consumption owns ordinary load
-following. PvOpti actuates only bounded `GRID_CHARGE` and `EXPORT` exceptions.
-Planner flags decide what may be recommended; the physical feature gates are
-`battery_control_grid_charge_enabled` and `battery_export_enabled`.
+The model supports grid-import charging for price arbitrage, battery discharge
+to house, and battery export to grid. Local Maximum Self Consumption owns
+ordinary load following. PvOpti actuates only bounded `GRID_CHARGE` and
+`EXPORT` exceptions. The same two flags decide both whether those modes may
+appear in a plan and whether they may be written:
+`battery_control_grid_charge_enabled` and `battery_export_enabled`. They do not
+by themselves actuate the inverter; that still needs `EO_MODE=control` and
+`battery_control_enabled`.
 
 **EV**: guarantee `ev_minimum_target_soc_pct` by `ev_departure_hour`, then shift
 remaining charge into forecast solar / cheap grid slots. A charge-to-100 HA input
@@ -163,15 +166,21 @@ of battery control.
 
 ## Control: dry-run vs live
 
-`EO_MODE` selects the battery-actuation posture:
+`EO_MODE` selects whether bounded battery intents are written to the inverter.
+Direction flags select whether the optimiser may pick `GRID_CHARGE` / `EXPORT`.
 
-- **`dry_run` (checkout default)**: the optimiser runs, battery intents are
-  computed and recorded as `shadow` actions, and recommendations are published
-  over MQTT — but nothing is written to the inverter. Compose and image
-  defaults stay here so a fresh checkout is inert.
-- **`control` (production on HpeNas)**: the same intents are actuated through
-  Home Assistant (Remote EMS), subject to the safety gates. Going live is a
-  config change; see [`OPERATIONS.md`](./OPERATIONS.md).
+- **`dry_run` (checkout default)**: nothing is written to the inverter. Compose
+  and image defaults stay here so a fresh checkout is inert. Direction flags
+  default **off**, so the plan is `LOCAL_MSC` only and the battery loop has no
+  exceptional intents to record. To shadow-plan grid charge or export without
+  actuation, turn `battery_control_grid_charge_enabled` /
+  `battery_export_enabled` on while leaving `EO_MODE=dry_run` (and typically
+  `battery_control_enabled=false`). Those intents are computed and recorded as
+  `shadow` actions. MQTT no longer publishes recommendation sensors.
+- **`control` (production on HpeNas)**: the same direction flags allow both
+  planning and actuation of those modes, subject to `battery_control_enabled`
+  and the safety gates. Going live is a config change; see
+  [`OPERATIONS.md`](./OPERATIONS.md).
 
 EV relay control is separate: it is governed by `EO_EV_CONTROL_ENABLED` and works
 regardless of `EO_MODE`.

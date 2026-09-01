@@ -303,6 +303,29 @@ def _settings() -> Settings:
     )
 
 
+def test_optimiser_params_follow_direction_flags() -> None:
+    store = Store(":memory:")
+    store.create_all()
+    off = Service(_settings(), store)
+    off_params = off.optimiser_params()
+    assert off_params.grid_charge_enabled is False
+    assert off_params.export_enabled is False
+
+    on_store = Store(":memory:")
+    on_store.create_all()
+    on_settings = _settings().model_copy(
+        update={
+            "battery_control_grid_charge_enabled": True,
+            "battery_export_enabled": True,
+        }
+    )
+    assert on_settings.mode == "dry_run"
+    assert on_settings.battery_actuation_live is False
+    on_params = Service(on_settings, on_store).optimiser_params()
+    assert on_params.grid_charge_enabled is True
+    assert on_params.export_enabled is True
+
+
 def test_departure_shortfall_is_exposed_as_low_confidence_warning() -> None:
     report = SafetyReport(status=Status.OK)
     requirements = EvRequirements(
@@ -392,6 +415,7 @@ async def test_run_optimise_produces_plan_from_load_forecast() -> None:
     assert run is not None
     assert run.status != "blocked"
     assert len(steps) > 0
+    assert {step.planner_mode for step in steps} == {"LOCAL_MSC"}
 
 
 async def test_run_optimise_retains_history_and_persists_raw_pv(monkeypatch) -> None:

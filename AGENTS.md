@@ -24,9 +24,11 @@ contain it in code that recovers on its own.
 - Deploy only via ansible-nas to HpeNas; never start a second Compose stack
   against the live site. `tools/sigen_raw_diagnostic.py` reads only and is the
   independent baseline whenever HA telemetry is in doubt.
-- Planner options such as `EO_ALLOW_GRID_CHARGING` and `EO_ALLOW_BATTERY_EXPORT`
-  do not authorize physical control. Actuation still requires `EO_MODE=control`,
-  `EO_BATTERY_CONTROL_ENABLED`, and the per-direction gate.
+- Direction flags `EO_BATTERY_CONTROL_GRID_CHARGE_ENABLED` and
+  `EO_BATTERY_EXPORT_ENABLED` gate both planning and actuation of those modes.
+  Actuation still requires `EO_MODE=control` and `EO_BATTERY_CONTROL_ENABLED`.
+  A dry-run with the flags on records shadow intents only; a dry-run with the
+  flags off plans `LOCAL_MSC` only.
 - Compose defaults `EO_MODE` to `dry_run` via `${EO_MODE:-dry_run}` so a fresh
   checkout is inert; the deployed HpeNas inventory is what sets the live mode.
 - The OFF-only watchdog stays. It is the one mechanism that must keep working:

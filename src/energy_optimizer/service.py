@@ -23,7 +23,11 @@ from .capabilities import (
     EquipmentCapabilities,
     resolve_capabilities,
 )
-from .config import Settings
+from .config import (
+    SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST,
+    SIGENERGY_MODE_STANDBY,
+    Settings,
+)
 from .ev import (
     EV_FULL_TARGET_SOC_PCT,
     EvRequirements,
@@ -52,7 +56,7 @@ from .ha_client import (
     _split_battery_power,
 )
 from .mode_optimiser import ModeOptimiserParams, optimise_modes
-from .mqtt_publish import MqttConfig, MqttPublisher, RecommendationState
+from .mqtt_publish import MqttConfig, MqttPublisher
 from .planning import (
     FORECAST_HISTORY_RETENTION_DAYS,
     PlanningMixin,
@@ -173,8 +177,8 @@ class Service(BatteryMixin, PlanningMixin):
             try:
                 required_modes = frozenset(
                     {
-                        s.battery_control_mode_standby,
-                        s.battery_control_command_mode,
+                        SIGENERGY_MODE_STANDBY,
+                        SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST,
                         s.battery_control_export_command_mode,
                         s.battery_control_export_pv_command_mode,
                     }
@@ -902,7 +906,6 @@ class Service(BatteryMixin, PlanningMixin):
                     )
                 )
 
-        self._publish_recommendation(decision, status, objective)
         logger.info("Optimise run %s status=%s objective=%s", run_id, status.value, objective)
         return run_id
 
@@ -943,8 +946,8 @@ class Service(BatteryMixin, PlanningMixin):
             inverter_limit_kw=capabilities.inverter_ac_limit_kw,
             degradation_cost_pln_per_kwh=s.degradation_cost_pln_per_kwh,
             import_price_adjustment_pln_kwh=s.import_price_adjustment_pln_kwh,
-            allow_battery_export=s.allow_battery_export,
-            allow_grid_charging=s.allow_grid_charging,
+            export_enabled=s.battery_export_enabled,
+            grid_charge_enabled=s.battery_control_grid_charge_enabled,
             activation_margin_pln_kwh=s.battery_control_activation_margin_pln_kwh,
             grid_charge_margin_pln_kwh=s.grid_charge_margin_pln_kwh,
             minimum_export_spread_pln_kwh=s.minimum_export_spread_pln_kwh,
@@ -1020,30 +1023,6 @@ class Service(BatteryMixin, PlanningMixin):
                 hours += 1.0
                 expected = expected + dt.timedelta(hours=1)
         return hours
-
-    def _publish_recommendation(
-        self,
-        decision,
-        status: Status,
-        objective: float | None,  # noqa: ANN001
-    ) -> None:
-        if self._mqtt is None:
-            return
-        try:
-            self._mqtt.publish_state(
-                RecommendationState(
-                    next_action=decision.action,
-                    next_action_power_kw=decision.power_kw,
-                    target_soc=decision.target_soc_pct,
-                    expected_profit_today=-(objective or 0.0),
-                    decision_reason=decision.reason,
-                    confidence=status.value,
-                    control_enabled=self.settings.battery_actuation_live,
-                )
-            )
-        except Exception as exc:  # pragma: no cover - network dependent
-            logger.warning("MQTT publish failed: %s", exc)
-
 
 def _aware(value: dt.datetime) -> dt.datetime:
     return value if value.tzinfo else value.replace(tzinfo=dt.UTC)

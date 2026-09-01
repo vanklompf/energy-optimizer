@@ -52,8 +52,10 @@ class ModeOptimiserParams:
     inverter_limit_kw: float | None
     degradation_cost_pln_per_kwh: float
     import_price_adjustment_pln_kwh: float = 0.0
-    allow_battery_export: bool = True
-    allow_grid_charging: bool = True
+    # Isolated solver tests default these on. Service copies Settings direction
+    # flags, which default off so a fresh dry_run plan is LOCAL_MSC-only.
+    export_enabled: bool = True
+    grid_charge_enabled: bool = True
     activation_margin_pln_kwh: float = 0.0
     grid_charge_margin_pln_kwh: float = 0.0
     minimum_export_spread_pln_kwh: float = 0.0
@@ -241,12 +243,12 @@ def optimise_modes(
         ev_energy = params.ev_charge_power_kw * dt_h
         has_real_future = any(item.price_is_real for item in intervals[i + 1 :])
         can_grid_charge = (
-            params.allow_grid_charging
+            params.grid_charge_enabled
             and interval.price_is_real
             and has_real_future
             and interval.pv_energy_kwh <= interval.load_energy_kwh + ev_energy + 1e-9
         )
-        can_export = params.allow_battery_export and interval.price_is_real
+        can_export = params.export_enabled and interval.price_is_real
         soc.append(
             pulp.LpVariable(
                 f"soc_{i}",

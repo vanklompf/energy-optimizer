@@ -1,10 +1,9 @@
-"""MQTT discovery config + state publishing with LWT availability.
+"""MQTT heartbeat + Last-Will availability. Not a recommendation bus.
 
-Publishes HA MQTT-discovery configs for the recommendation sensors, then publishes state
-on demand. Availability is tracked via a Last-Will on ``<node>/status`` so HA marks the
-sensors unavailable if the app dies. Discovery and availability are retained; recommendation
-state is retained. Battery heartbeat is never retained so a stale "active" cannot outlive
-the process.
+HA MQTT discovery previously created next-action / profit / confidence sensors.
+Those entities are tombstoned (empty retained discovery configs) so Home Assistant
+deletes them. The only live MQTT traffic is the non-retained watchdog heartbeat
+and the availability Last-Will on ``<node>/status``.
 """
 
 from __future__ import annotations
@@ -16,6 +15,20 @@ from dataclasses import dataclass
 import paho.mqtt.client as mqtt
 
 logger = logging.getLogger(__name__)
+
+
+# (component, object_id) for entities this app used to advertise. Empty retained
+# payloads on their discovery config topics tell HA to delete the leftovers.
+REMOVED_DISCOVERY_ENTITIES: tuple[tuple[str, str], ...] = (
+    ("sensor", "next_action"),
+    ("sensor", "next_action_power_kw"),
+    ("sensor", "target_soc"),
+    ("sensor", "expected_profit_today"),
+    ("sensor", "decision_reason"),
+    ("sensor", "confidence"),
+    ("binary_sensor", "control_enabled"),
+    ("sensor", "battery_control_state"),
+)
 
 
 @dataclass(slots=True)
@@ -30,87 +43,24 @@ class MqttConfig:
     client_id: str = "energy_optimizer"
 
 
-# (object_id, component, name, device_class/None, unit/None)
-RECOMMENDATION_SENSORS: list[tuple[str, str, str, str | None, str | None]] = [
-    ("next_action", "sensor", "Next action", None, None),
-    ("next_action_power_kw", "sensor", "Next action power", "power", "kW"),
-    ("target_soc", "sensor", "Target SoC", "battery", "%"),
-    ("expected_profit_today", "sensor", "Expected profit today", "monetary", "PLN"),
-    ("decision_reason", "sensor", "Decision reason", None, None),
-    ("confidence", "sensor", "Confidence", None, None),
-]
-
-BATTERY_SENSORS: list[tuple[str, str, str, str | None, str | None]] = [
-    ("battery_control_state", "sensor", "Battery control state", None, None),
-]
-
-# Backwards-compatible alias used by older imports/tests.
-SENSORS = RECOMMENDATION_SENSORS + BATTERY_SENSORS
-
-RECOMMENDATION_BINARY_SENSORS: list[tuple[str, str]] = [
-    ("control_enabled", "Control enabled"),
-]
-
-BATTERY_BINARY_SENSORS: list[tuple[str, str]] = []
-
-BINARY_SENSORS = RECOMMENDATION_BINARY_SENSORS + BATTERY_BINARY_SENSORS
-
-
-@dataclass(slots=True)
-class RecommendationState:
-    next_action: str
-    next_action_power_kw: float
-    target_soc: float
-    expected_profit_today: float
-    decision_reason: str
-    confidence: str
-    control_enabled: bool = False
-
-    def as_payload(self) -> dict[str, object]:
-        return {
-            "next_action": self.next_action,
-            "next_action_power_kw": round(self.next_action_power_kw, 3),
-            "target_soc": round(self.target_soc, 1),
-            "expected_profit_today": round(self.expected_profit_today, 2),
-            "decision_reason": self.decision_reason,
-            "confidence": self.confidence,
-            "control_enabled": "ON" if self.control_enabled else "OFF",
-        }
-
-
-@dataclass(slots=True)
-class BatteryControlMqttState:
-    battery_control_state: str
-    battery_control_effective: str
-    battery_control_last_result: str
-    battery_control_blockers: str
-    battery_control_armed: bool
-    battery_control_lease_held: bool
-    battery_control_watchdog_healthy: bool = False
-
-    def as_payload(self) -> dict[str, object]:
-        return {
-            "battery_control_state": self.battery_control_state,
-        }
-
-
 class MqttPublisher:
     def __init__(self, config: MqttConfig) -> None:
         self._cfg = config
         self._availability_topic = f"{config.node_id}/status"
-        self._state_topic = f"{config.node_id}/state"
-        self._battery_state_topic = f"{config.node_id}/battery_control/state"
+        self._legacy_state_topic = f"{config.node_id}/state"
+        self._legacy_battery_state_topic = f"{config.node_id}/battery_control/state"
         self._battery_heartbeat_topic = f"{config.node_id}/battery_control/heartbeat"
         self._client: mqtt.Client | None = None
 
     @property
-    def device_info(self) -> dict[str, object]:
-        return {
-            "identifiers": [self._cfg.node_id],
-            "name": "Energy Optimizer",
-            "manufacturer": "energy-optimizer",
-            "model": "dry-run recommender",
-        }
+    def battery_heartbeat_topic(self) -> str:
+        return self._battery_heartbeat_topic
+
+    def tombstone_discovery_topics(self) -> list[str]:
+        return [
+            self._discovery_topic(component, object_id)
+            for component, object_id in REMOVED_DISCOVERY_ENTITIES
+        ]
 
     def connect(self) -> None:
         client = mqtt.Client(  # type: ignore[misc]
@@ -136,28 +86,20 @@ class MqttPublisher:
             self._client = None
 
     def publish_discovery(self) -> None:
-        """Publish retained discovery configs for all sensors."""
+        """Tombstone removed HA MQTT entities; do not advertise new ones."""
         client = self._require_client()
-        for topic, config in self.build_discovery_configs().items():
-            client.publish(topic, json.dumps(config), qos=1, retain=True)
+        for topic in self.tombstone_discovery_topics():
+            client.publish(topic, payload="", qos=1, retain=True)
+        for topic in (self._legacy_state_topic, self._legacy_battery_state_topic):
+            client.publish(topic, payload="", qos=1, retain=True)
         logger.info(
-            "Published MQTT discovery for %d entities",
-            len(SENSORS) + len(BINARY_SENSORS),
+            "Published MQTT tombstones for %d removed discovery entities",
+            len(REMOVED_DISCOVERY_ENTITIES),
         )
 
-    def publish_state(self, state: RecommendationState) -> None:
-        client = self._require_client()
-        client.publish(self._state_topic, json.dumps(state.as_payload()), qos=1, retain=True)
-
-    def publish_battery_control_state(self, state: BatteryControlMqttState) -> None:
-        """Retained operator status only — not a liveness claim (use heartbeat for that)."""
-        client = self._require_client()
-        client.publish(
-            self._battery_state_topic,
-            json.dumps(state.as_payload()),
-            qos=1,
-            retain=True,
-        )
+    def build_discovery_configs(self) -> dict[str, dict[str, object]]:
+        """No live discovery entities remain. Tests assert this stays empty."""
+        return {}
 
     def publish_battery_heartbeat(self, payload: dict[str, object]) -> None:
         """Publish a non-retained heartbeat so stale 'active' cannot outlive the process."""
@@ -169,55 +111,8 @@ class MqttPublisher:
             retain=False,
         )
 
-    def build_discovery_configs(self) -> dict[str, dict[str, object]]:
-        """Return discovery topic -> config, without publishing (useful for tests)."""
-        configs: dict[str, dict[str, object]] = {}
-        for object_id, component, name, device_class, unit in RECOMMENDATION_SENSORS:
-            cfg = self._base_config(object_id, name, state_topic=self._state_topic)
-            cfg["value_template"] = f"{{{{ value_json.{object_id} }}}}"
-            if device_class:
-                cfg["device_class"] = device_class
-            if unit:
-                cfg["unit_of_measurement"] = unit
-            configs[self._discovery_topic(component, object_id)] = cfg
-        for object_id, name in RECOMMENDATION_BINARY_SENSORS:
-            cfg = self._base_config(object_id, name, state_topic=self._state_topic)
-            cfg["value_template"] = f"{{{{ value_json.{object_id} }}}}"
-            cfg["payload_on"] = "ON"
-            cfg["payload_off"] = "OFF"
-            configs[self._discovery_topic("binary_sensor", object_id)] = cfg
-        for object_id, component, name, device_class, unit in BATTERY_SENSORS:
-            cfg = self._base_config(object_id, name, state_topic=self._battery_state_topic)
-            cfg["value_template"] = f"{{{{ value_json.{object_id} }}}}"
-            if device_class:
-                cfg["device_class"] = device_class
-            if unit:
-                cfg["unit_of_measurement"] = unit
-            configs[self._discovery_topic(component, object_id)] = cfg
-        for object_id, name in BATTERY_BINARY_SENSORS:
-            cfg = self._base_config(object_id, name, state_topic=self._battery_state_topic)
-            cfg["value_template"] = f"{{{{ value_json.{object_id} }}}}"
-            cfg["payload_on"] = "ON"
-            cfg["payload_off"] = "OFF"
-            configs[self._discovery_topic("binary_sensor", object_id)] = cfg
-        return configs
-
     def _discovery_topic(self, component: str, object_id: str) -> str:
         return f"{self._cfg.discovery_prefix}/{component}/{self._cfg.node_id}/{object_id}/config"
-
-    def _base_config(
-        self, object_id: str, name: str, *, state_topic: str | None = None
-    ) -> dict[str, object]:
-        return {
-            "name": name,
-            "unique_id": f"{self._cfg.node_id}_{object_id}",
-            "object_id": f"{self._cfg.node_id}_{object_id}",
-            "state_topic": state_topic or self._state_topic,
-            "availability_topic": self._availability_topic,
-            "payload_available": "online",
-            "payload_not_available": "offline",
-            "device": self.device_info,
-        }
 
     def _require_client(self) -> mqtt.Client:
         if self._client is None:

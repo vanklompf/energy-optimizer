@@ -39,6 +39,10 @@ def _settings(**overrides) -> Settings:
         site_import_limit_kw=11.0,
         site_export_limit_kw=6.0,
         inverter_limit_kw=6.0,
+        battery_control_local_charge_limit_kw=8.8,
+        battery_control_local_discharge_limit_kw=9.6,
+        battery_control_local_charge_cutoff_pct=100.0,
+        battery_control_local_discharge_cutoff_pct=15.0,
     )
     data.update(overrides)
     return Settings.model_construct(**data)

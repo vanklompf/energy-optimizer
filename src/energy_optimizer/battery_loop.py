@@ -25,7 +25,7 @@ from .battery_control import (
     intent_from_plan_mode,
 )
 from .capabilities import EffectiveCapabilities
-from .config import Settings
+from .config import SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST, Settings
 from .ha_client import (
     ENTITY_BATTERY_POWER,
     ENTITY_EMS_MODE,
@@ -493,7 +493,7 @@ class BatteryMixin:
         remote = states.get(self.settings.battery_control_remote_ems_switch_entity)
         mode = states.get(self.settings.battery_control_mode_select_entity)
         expected_modes = (
-            {self.settings.battery_control_command_mode}
+            {SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST}
             if kind is ActionKind.GRID_CHARGE
             else {
                 self.settings.battery_control_export_command_mode,
@@ -974,7 +974,6 @@ class BatteryMixin:
 
     async def publish_battery_heartbeat(self) -> None:
         from .control_store import ensure_controller_state, lease_held_by
-        from .mqtt_publish import BatteryControlMqttState
 
         now = utcnow()
         if (
@@ -1005,18 +1004,8 @@ class BatteryMixin:
                     + dt.timedelta(seconds=self.settings.battery_control_heartbeat_expiry_seconds)
                 ).isoformat(),
             }
-            mqtt_state = BatteryControlMqttState(
-                battery_control_state=lifecycle,
-                battery_control_effective=lifecycle,
-                battery_control_last_result=lifecycle.lower(),
-                battery_control_blockers=state.lockout_reason or "",
-                battery_control_armed=self.settings.battery_actuation_live,
-                battery_control_lease_held=True,
-                battery_control_watchdog_healthy=False,
-            )
         if self._mqtt is not None:
             self._mqtt.publish_battery_heartbeat(payload)
-            self._mqtt.publish_battery_control_state(mqtt_state)
 
     async def _watchdog_health(self, now: dt.datetime) -> tuple[bool, str]:
         s = self.settings

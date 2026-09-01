@@ -156,7 +156,14 @@ async def test_planner_action_is_not_cross_cycle_ramp_limited_in_shadow() -> Non
 
 
 async def test_verified_local_fast_path_issues_no_writes() -> None:
-    settings = Settings(db=":memory:", mqtt_enabled=False)
+    settings = Settings(
+        db=":memory:",
+        mqtt_enabled=False,
+        battery_control_local_charge_limit_kw=8.8,
+        battery_control_local_discharge_limit_kw=9.6,
+        battery_control_local_charge_cutoff_pct=100.0,
+        battery_control_local_discharge_cutoff_pct=15.0,
+    )
     states = {
         settings.battery_control_remote_ems_switch_entity: ha_state(
             settings.battery_control_remote_ems_switch_entity, "off"

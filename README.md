@@ -7,9 +7,11 @@ bounded grid charge, or bounded export per interval and schedules EV charging.
 The battery controller uses local Sigen Maximum Self Consumption (`LOCAL_MSC`) as
 its steady state and enters Remote EMS only for bounded grid-charge or export actions.
 **Actuation is gated by `EO_MODE`**:
-it defaults to `dry_run` (plan + MQTT recommendations, no inverter writes). Setting
-`EO_MODE=control` actuates the plan through Home Assistant (Sigen Remote EMS), subject
-to a small fail-closed safety layer. EV relay control is a separate opt-in
+it defaults to `dry_run` (plan + MQTT recommendations, no inverter writes).
+Checkout defaults also leave the direction flags off, so that plan is local
+self-consumption only. Setting `EO_MODE=control` actuates planned
+`GRID_CHARGE` / `EXPORT` exceptions through Home Assistant (Sigen Remote EMS),
+subject to a small fail-closed safety layer. EV relay control is a separate opt-in
 (`EO_EV_CONTROL_ENABLED`) with fail-safe OFF and anti-cycling delays.
 
 Settled Pstryk meter values are the sole source for billed import/export and historical
@@ -90,11 +92,12 @@ Stationary battery control defaults to non-actuating: `EO_MODE=dry_run` and
 `EO_BATTERY_CONTROL_GRID_CHARGE_ENABLED` and `EO_BATTERY_EXPORT_ENABLED` for
 those bounded actions, and valid entity/limit/timing config.
 There is no generic discharge authorization, supported-direction allowlist, manual
-command API, or supervised re-entry UI. The planner flags
-`EO_ALLOW_GRID_CHARGING` / `EO_ALLOW_BATTERY_EXPORT` only affect what the plan may
-recommend; they do not by themselves actuate the inverter. Compose reads `EO_MODE`
-from `.env` and defaults to `dry_run`, so a fresh checkout is inert; the deployed
-HpeNas inventory is what sets the live mode. The site runs unattended
+command API, or supervised re-entry UI. Those direction flags also decide whether
+the plan may contain `GRID_CHARGE` / `EXPORT`. A fresh checkout leaves them off,
+so dry-run plans local self-consumption only; turn the flags on while staying in
+`dry_run` to shadow-plan exceptions without inverter writes. Compose reads
+`EO_MODE` from `.env` and defaults to `dry_run`, so a fresh checkout is inert;
+the deployed HpeNas inventory is what sets the live mode. The site runs unattended
 live control — see [operations](./docs/OPERATIONS.md) for the gate values and
 review cadence, the [roadmap](./docs/ROADMAP.md) for where that sits, and the
 [Sigenergy control contract](./docs/sigenergy-control-contract.md) for what is

@@ -24,7 +24,12 @@ from .battery_control import (
     require_neutral_before_reversal,
 )
 from .capabilities import EffectiveCapabilities, charge_command_limit_kw, resolve_capabilities
-from .config import SIGENERGY_DISCHARGE_MODES, Settings
+from .config import (
+    SIGENERGY_DISCHARGE_MODES,
+    SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST,
+    SIGENERGY_MODE_STANDBY,
+    Settings,
+)
 from .ha_client import (
     ENTITY_BATTERY_POWER,
     ENTITY_CONSUMED_POWER,
@@ -216,7 +221,7 @@ class SigenergyController:
         if remote.state == "off":
             standby = await self._tracked_select(
                 self.mode_select,
-                self._settings.battery_control_mode_standby,
+                SIGENERGY_MODE_STANDBY,
                 cancel_event=cancel_event,
             )
             if standby.status not in {AckStatus.ACKNOWLEDGED, AckStatus.IDEMPOTENT_NOOP}:
@@ -240,7 +245,7 @@ class SigenergyController:
             # Require Standby while Remote EMS is on before commanding.
             standby_on = await self._tracked_select(
                 self.mode_select,
-                self._settings.battery_control_mode_standby,
+                SIGENERGY_MODE_STANDBY,
                 cancel_event=cancel_event,
             )
             if standby_on.status not in {AckStatus.ACKNOWLEDGED, AckStatus.IDEMPOTENT_NOOP}:
@@ -282,12 +287,7 @@ class SigenergyController:
         *,
         cancel_event: asyncio.Event | None,
     ) -> SigenergyControlResult:
-        mode = self._settings.battery_control_command_mode
-        if mode != self._settings.battery_control_mode_charge_grid_first:
-            return self._fail(
-                command_id, ControllerState.ARMED_IDLE, "command_mode_not_characterized", t0
-            )
-
+        mode = SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST
         # Write charge limit for this command from explicit config/intent power.
         # The effective import cap is an AC meter limit. House/EV demand is live state,
         # not a capability, so remove it from the headroom immediately before the write.
@@ -499,7 +499,7 @@ class SigenergyController:
         if not remote_already_off:
             standby = await self._tracked_select(
                 self.mode_select,
-                self._settings.battery_control_fallback_mode,
+                SIGENERGY_MODE_STANDBY,
                 cancel_event=cancel_event,
             )
             evidence["standby_ack"] = standby.status.value
@@ -622,23 +622,13 @@ class SigenergyController:
         self, *, cancel_event: asyncio.Event | None
     ) -> SigenergyControlResult | None:
         """Write explicit local/global limits. Never use HA displayed 0.0 as originals."""
+        s = self._settings
+        charge_kw, discharge_kw, charge_cutoff, discharge_cutoff = s.local_restore_values()
         pairs = [
-            (
-                self._settings.battery_control_charge_limit_entity,
-                self._settings.battery_control_local_charge_limit_kw,
-            ),
-            (
-                self._settings.battery_control_discharge_limit_entity,
-                self._settings.battery_control_local_discharge_limit_kw,
-            ),
-            (
-                self._settings.battery_control_charge_cutoff_entity,
-                self._settings.battery_control_local_charge_cutoff_pct,
-            ),
-            (
-                self._settings.battery_control_discharge_cutoff_entity,
-                self._settings.battery_control_local_discharge_cutoff_pct,
-            ),
+            (s.battery_control_charge_limit_entity, charge_kw),
+            (s.battery_control_discharge_limit_entity, discharge_kw),
+            (s.battery_control_charge_cutoff_entity, charge_cutoff),
+            (s.battery_control_discharge_cutoff_entity, discharge_cutoff),
         ]
         for entity_id, value in pairs:
             ack = await self._tracked_number(entity_id, value, cancel_event=cancel_event)
@@ -685,23 +675,21 @@ class SigenergyController:
 
     def _local_restore_pairs(self) -> tuple[tuple[str, float], ...]:
         s = self._settings
+        charge_kw, discharge_kw, charge_cutoff, discharge_cutoff = s.local_restore_values()
         return (
-            (s.battery_control_charge_limit_entity, s.battery_control_local_charge_limit_kw),
-            (s.battery_control_discharge_limit_entity, s.battery_control_local_discharge_limit_kw),
-            (s.battery_control_charge_cutoff_entity, s.battery_control_local_charge_cutoff_pct),
+            (s.battery_control_charge_limit_entity, charge_kw),
+            (s.battery_control_discharge_limit_entity, discharge_kw),
+            (s.battery_control_charge_cutoff_entity, charge_cutoff),
             (
                 s.battery_control_discharge_cutoff_entity,
-                max(
-                    s.battery_control_local_discharge_cutoff_pct,
-                    s.battery_control_min_soc_pct,
-                ),
+                max(discharge_cutoff, s.battery_control_min_soc_pct),
             ),
         )
 
     async def _enter_standby_neutral(self, *, cancel_event: asyncio.Event | None) -> AckResult:
         ack = await self._tracked_select(
             self.mode_select,
-            self._settings.battery_control_mode_standby,
+            SIGENERGY_MODE_STANDBY,
             cancel_event=cancel_event,
         )
         if ack.status in {AckStatus.ACKNOWLEDGED, AckStatus.IDEMPOTENT_NOOP}:

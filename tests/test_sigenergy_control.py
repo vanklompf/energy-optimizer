@@ -193,6 +193,10 @@ def _settings(**overrides: object) -> Settings:
         "battery_control_command_timeout_seconds": 1.0,
         "battery_control_command_poll_seconds": 0.01,
         "battery_control_retry_limit": 1,
+        "battery_control_local_charge_limit_kw": 8.8,
+        "battery_control_local_discharge_limit_kw": 9.6,
+        "battery_control_local_charge_cutoff_pct": 100.0,
+        "battery_control_local_discharge_cutoff_pct": 15.0,
     }
     base.update(overrides)
     return Settings(**base)  # type: ignore[arg-type]

@@ -143,9 +143,9 @@ class Settings(BaseSettings):
     # --- Pricing model ---
     import_price_adjustment_pln_kwh: float = 0.0
 
-    # --- Optimiser feature flags / margins ---
-    allow_battery_export: bool = True
-    allow_grid_charging: bool = True
+    # --- Optimiser margins ---
+    # GRID_CHARGE / EXPORT feasibility uses battery_control_grid_charge_enabled
+    # and battery_export_enabled (same flags as actuation of those modes).
     minimum_export_spread_pln_kwh: float = 0.30
     grid_charge_margin_pln_kwh: float = 0.30
     # Energy still stored when the horizon ends. Leaving this at zero makes the solver
@@ -213,9 +213,10 @@ class Settings(BaseSettings):
     # reach this SoC by the end of the current optimisation horizon.
     ev_battery_full_soc_pct: float = Field(default=95.0, ge=50.0, le=100.0)
 
-    # --- Stationary battery control (fail-safe; independent of planner flags) ---
-    # Live actuation requires mode=control AND battery_control_enabled.
-    # EO_ALLOW_GRID_CHARGING / EO_ALLOW_BATTERY_EXPORT remain planner-only.
+    # --- Stationary battery control ---
+    # Live writes require mode=control AND battery_control_enabled. Direction
+    # flags also decide whether the planner may select GRID_CHARGE / EXPORT.
+    # dry_run with a direction flag on still only records shadow intents.
     battery_control_enabled: bool = False
     battery_control_grid_charge_enabled: bool = False
     battery_export_enabled: bool = False
@@ -235,10 +236,6 @@ class Settings(BaseSettings):
     battery_control_watchdog_health_entity: str = ""
     battery_control_watchdog_ack_entity: str = ""
 
-    battery_control_mode_standby: str = SIGENERGY_MODE_STANDBY
-    battery_control_mode_charge_grid_first: str = SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST
-    # Active command mode used when charging under Remote EMS.
-    battery_control_command_mode: str = SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST
     # Deliberate export asks the ESS to back the exported energy.
     battery_control_export_command_mode: str = SIGENERGY_MODE_COMMAND_DISCHARGING_ESS_FIRST
     # ESS First curtails PV to zero whenever PV is producing, at any discharge limit
@@ -247,13 +244,13 @@ class Settings(BaseSettings):
     # exports PV plus battery, so export switches modes on measured PV.
     battery_control_export_pv_command_mode: str = SIGENERGY_MODE_COMMAND_DISCHARGING_PV_FIRST
     battery_control_export_pv_threshold_kw: float = Field(default=0.2, ge=0)
-    battery_control_fallback_mode: str = SIGENERGY_MODE_STANDBY
 
     # Explicit local-restore values; never populate from HA number-entity fallback states.
-    battery_control_local_charge_limit_kw: float = 8.8
-    battery_control_local_discharge_limit_kw: float = 9.6
-    battery_control_local_charge_cutoff_pct: float = 100.0
-    battery_control_local_discharge_cutoff_pct: float = 15.0
+    # Unset until inventory supplies them. Required when mode=control or battery_control_enabled.
+    battery_control_local_charge_limit_kw: float | None = Field(default=None, gt=0)
+    battery_control_local_discharge_limit_kw: float | None = Field(default=None, gt=0)
+    battery_control_local_charge_cutoff_pct: float | None = Field(default=None, ge=0, le=100)
+    battery_control_local_discharge_cutoff_pct: float | None = Field(default=None, ge=0, le=100)
 
     battery_control_min_soc_pct: float = Field(default=15.0, ge=0, le=100)
     battery_control_max_soc_pct: float = Field(default=100.0, ge=0, le=100)
@@ -331,6 +328,21 @@ class Settings(BaseSettings):
         """True only when both live-control gates are on."""
         return self.mode == "control" and self.battery_control_enabled
 
+    def local_restore_values(self) -> tuple[float, float, float, float]:
+        """Idle-restore kW and cut-offs. Control startup already required these."""
+        charge_kw = self.battery_control_local_charge_limit_kw
+        discharge_kw = self.battery_control_local_discharge_limit_kw
+        charge_cutoff = self.battery_control_local_charge_cutoff_pct
+        discharge_cutoff = self.battery_control_local_discharge_cutoff_pct
+        if (
+            charge_kw is None
+            or discharge_kw is None
+            or charge_cutoff is None
+            or discharge_cutoff is None
+        ):
+            raise ValueError("local restore values are required for battery control")
+        return charge_kw, discharge_kw, charge_cutoff, discharge_cutoff
+
     @field_validator("battery_round_trip_efficiency")
     @classmethod
     def _validate_efficiency(cls, v: float) -> float:
@@ -359,34 +371,21 @@ class Settings(BaseSettings):
         return self
 
     def _validate_battery_control_mode_strings(self) -> None:
-        command_fields = {
-            "battery_control_command_mode": self.battery_control_command_mode,
+        export_fields = {
             "battery_control_export_command_mode": self.battery_control_export_command_mode,
             "battery_control_export_pv_command_mode": (
                 self.battery_control_export_pv_command_mode
             ),
         }
-        mode_fields = {
-            "battery_control_mode_standby": self.battery_control_mode_standby,
-            "battery_control_mode_charge_grid_first": self.battery_control_mode_charge_grid_first,
-            "battery_control_fallback_mode": self.battery_control_fallback_mode,
-            **command_fields,
-        }
-        for name, value in mode_fields.items():
+        for name, value in export_fields.items():
             if value not in SIGENERGY_KNOWN_MODES:
                 raise ValueError(f"{name} is not a known Sigenergy mode option: {value!r}")
             if value == SIGENERGY_MODE_UNKNOWN:
                 raise ValueError(f"{name} must not use Unknown mode option")
             if value not in SIGENERGY_SELECTABLE_MODES:
                 raise ValueError(f"{name} mode option is not selectable by PvOpti: {value!r}")
-        for name, value in command_fields.items():
-            if value == self.battery_control_fallback_mode:
-                raise ValueError(f"{name} must be distinct from battery_control_fallback_mode")
-        for name in (
-            "battery_control_export_command_mode",
-            "battery_control_export_pv_command_mode",
-        ):
-            value = mode_fields[name]
+            if value == SIGENERGY_MODE_STANDBY:
+                raise ValueError(f"{name} must be distinct from Standby")
             if value not in SIGENERGY_DISCHARGE_MODES:
                 raise ValueError(f"{name} must be a Sigenergy discharging mode: {value!r}")
 
@@ -450,6 +449,21 @@ class Settings(BaseSettings):
                     "control requires explicit site/inverter limits: "
                     + ", ".join(missing_site_limits)
                 )
+            missing_restore = [
+                name
+                for name in (
+                    "battery_control_local_charge_limit_kw",
+                    "battery_control_local_discharge_limit_kw",
+                    "battery_control_local_charge_cutoff_pct",
+                    "battery_control_local_discharge_cutoff_pct",
+                )
+                if getattr(self, name) is None
+            ]
+            if missing_restore:
+                raise ValueError(
+                    "control requires explicit local restore values: "
+                    + ", ".join(missing_restore)
+                )
             if not (
                 self.battery_hard_soc_min_pct
                 <= self.battery_control_min_soc_pct
@@ -469,15 +483,6 @@ class Settings(BaseSettings):
     def _validate_battery_control_armed(self) -> None:
         if not self.battery_control_enabled:
             raise ValueError("mode=control requires battery_control_enabled as an independent gate")
-        if self.allow_grid_charging and not self.battery_control_grid_charge_enabled:
-            raise ValueError(
-                "allow_grid_charging in control mode requires "
-                "battery_control_grid_charge_enabled"
-            )
-        if self.allow_battery_export and not self.battery_export_enabled:
-            raise ValueError(
-                "allow_battery_export in control mode requires battery_export_enabled"
-            )
 
     @field_validator("pv_planes", mode="before")
     @classmethod

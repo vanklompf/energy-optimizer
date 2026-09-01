@@ -9,7 +9,7 @@ import pytest
 from energy_optimizer.action_domain import ActionKind, ActionSpec, ActionStatus
 from energy_optimizer.action_store import create_for_interval, transition
 from energy_optimizer.battery_control import ControlDirection
-from energy_optimizer.config import Settings
+from energy_optimizer.config import SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST, Settings
 from energy_optimizer.ha_client import (
     ENTITY_BATTERY_POWER,
     ENTITY_EMS_MODE,
@@ -45,6 +45,10 @@ def _settings(**overrides: object) -> Settings:
         "inverter_limit_kw": 6.0,
         "battery_control_grid_charge_enabled": True,
         "battery_export_enabled": True,
+        "battery_control_local_charge_limit_kw": 8.8,
+        "battery_control_local_discharge_limit_kw": 9.6,
+        "battery_control_local_charge_cutoff_pct": 100.0,
+        "battery_control_local_discharge_cutoff_pct": 15.0,
     }
     values.update(overrides)
     return Settings(**values)  # type: ignore[arg-type]
@@ -297,7 +301,7 @@ async def test_expired_active_action_finishes_only_after_verified_local(monkeypa
                 ),
                 settings.battery_control_mode_select_entity: _state(
                     settings.battery_control_mode_select_entity,
-                    settings.battery_control_command_mode,
+                    SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST,
                     now,
                 ),
             }
@@ -643,7 +647,7 @@ async def test_active_monitor_restores_local_on_invalid_or_stale_grid_evidence(
 
         async def get_states(self, entity_ids):
             selected_mode = (
-                settings.battery_control_command_mode
+                SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST
                 if kind is ActionKind.GRID_CHARGE
                 else settings.battery_control_export_command_mode
             )
@@ -715,7 +719,9 @@ async def test_active_monitor_uses_soc_margin_as_completion_boundary(monkeypatch
                 ENTITY_SOC: "99.5",
                 ENTITY_EMS_MODE: "Remote EMS",
                 settings.battery_control_remote_ems_switch_entity: "on",
-                settings.battery_control_mode_select_entity: settings.battery_control_command_mode,
+                settings.battery_control_mode_select_entity: (
+                    SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST
+                ),
             }
             return {
                 entity_id: _state(entity_id, values[entity_id], now)

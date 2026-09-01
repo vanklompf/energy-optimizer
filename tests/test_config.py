@@ -108,8 +108,10 @@ def test_battery_control_defaults_are_non_actuating() -> None:
         "switch.sigen_plant_remote_ems_controlled_by_home_assistant"
     )
     assert s.battery_control_mode_select_entity == ("select.sigen_plant_remote_ems_control_mode")
-    assert s.battery_control_mode_standby == "Standby"
-    assert s.battery_control_mode_charge_grid_first == "Command Charging (Grid First)"
+    assert "battery_control_mode_standby" not in Settings.model_fields
+    assert "battery_control_mode_charge_grid_first" not in Settings.model_fields
+    assert "battery_control_command_mode" not in Settings.model_fields
+    assert "battery_control_fallback_mode" not in Settings.model_fields
     assert "battery_control_discharge_command_mode" not in Settings.model_fields
     assert "battery_control_max_power_step_kw" not in Settings.model_fields
     assert "battery_control_max_charge_kw" not in Settings.model_fields
@@ -119,18 +121,17 @@ def test_battery_control_defaults_are_non_actuating() -> None:
     assert s.battery_control_export_command_mode == "Command Discharging (ESS First)"
     assert s.battery_control_export_pv_command_mode == "Command Discharging (PV First)"
     assert s.terminal_soc_salvage_auto is True
-    assert s.battery_control_fallback_mode == "Standby"
-    assert s.battery_control_local_charge_limit_kw == 8.8
-    assert s.battery_control_local_discharge_limit_kw == 9.6
-    assert s.battery_control_local_charge_cutoff_pct == 100.0
-    assert s.battery_control_local_discharge_cutoff_pct == 15.0
+    assert s.battery_control_local_charge_limit_kw is None
+    assert s.battery_control_local_discharge_limit_kw is None
+    assert s.battery_control_local_charge_cutoff_pct is None
+    assert s.battery_control_local_discharge_cutoff_pct is None
     assert s.battery_soc_max_pct == 100.0
     assert s.battery_control_max_soc_pct == 100.0
     assert s.battery_control_standby_neutral_band_kw == 0.12
     assert s.battery_control_physical_verify_timeout_seconds >= 15.0
-    # Planner feasibility flags must stay independent of physical actuation gates.
-    assert s.allow_grid_charging is True
-    assert s.allow_battery_export is True
+    # Direction flags default off: a fresh dry_run plan is LOCAL_MSC-only.
+    assert "allow_grid_charging" not in Settings.model_fields
+    assert "allow_battery_export" not in Settings.model_fields
 
 
 def _armed_control_kwargs(**overrides: object) -> dict[str, object]:
@@ -144,6 +145,10 @@ def _armed_control_kwargs(**overrides: object) -> dict[str, object]:
         "site_import_limit_kw": 11.0,
         "site_export_limit_kw": 6.6,
         "inverter_limit_kw": 6.0,
+        "battery_control_local_charge_limit_kw": 8.8,
+        "battery_control_local_discharge_limit_kw": 9.6,
+        "battery_control_local_charge_cutoff_pct": 100.0,
+        "battery_control_local_discharge_cutoff_pct": 15.0,
     }
     base.update(overrides)
     return base
@@ -156,6 +161,26 @@ def test_control_mode_requires_enabled_gate() -> None:
         Settings(**_armed_control_kwargs(battery_control_enabled=False))  # type: ignore[arg-type]
 
 
+def test_control_mode_allows_direction_flags_off() -> None:
+    Settings(
+        **_armed_control_kwargs(
+            battery_control_grid_charge_enabled=False,
+            battery_export_enabled=False,
+        )
+    )  # type: ignore[arg-type]
+
+
+def test_dry_run_with_direction_flags_does_not_actuate() -> None:
+    s = Settings(
+        db=":memory:",
+        battery_control_grid_charge_enabled=True,
+        battery_export_enabled=True,
+    )
+    assert s.mode == "dry_run"
+    assert s.battery_control_enabled is False
+    assert s.battery_actuation_live is False
+
+
 @pytest.mark.parametrize(
     "field,value,match",
     [
@@ -165,10 +190,6 @@ def test_control_mode_requires_enabled_gate() -> None:
         ("battery_control_discharge_limit_entity", "", "entity"),
         ("battery_control_charge_cutoff_entity", "", "entity"),
         ("battery_control_discharge_cutoff_entity", "", "entity"),
-        ("battery_control_mode_standby", "Unknown", "mode|Unknown|option"),
-        ("battery_control_mode_charge_grid_first", "Not A Real Mode", "mode|option"),
-        ("battery_control_fallback_mode", "Unknown", "fallback|Unknown|mode"),
-        ("battery_control_command_mode", "Standby", "command.*fallback|distinct|identical"),
         ("battery_control_export_command_mode", "Maximum Self Consumption", "discharging mode"),
         (
             "battery_control_export_pv_command_mode",
@@ -191,11 +212,13 @@ def test_battery_control_startup_rejects_invalid_config(
     field: str, value: object, match: str
 ) -> None:
     kwargs = _armed_control_kwargs(**{field: value})
-    if field == "battery_control_command_mode":
-        kwargs["battery_control_fallback_mode"] = "Standby"
-        kwargs["battery_control_command_mode"] = "Standby"
     with pytest.raises(ValueError, match=match):
         Settings(**kwargs)  # type: ignore[arg-type]
+
+
+def test_control_mode_requires_local_restore_values() -> None:
+    with pytest.raises(ValueError, match="local restore"):
+        Settings(**_armed_control_kwargs(battery_control_local_charge_limit_kw=None))  # type: ignore[arg-type]
 
 
 def test_direction_gates_use_canonical_environment_names(monkeypatch) -> None:

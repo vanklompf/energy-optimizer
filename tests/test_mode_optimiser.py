@@ -78,7 +78,7 @@ def test_native_spill_penalty_is_not_reported_as_economic_cost() -> None:
     result = optimise_modes(
         [interval(0, pv_energy_kwh=5.0, price_is_real=False)],
         9.8,
-        params(allow_battery_export=False, allow_grid_charging=False),
+        params(export_enabled=False, grid_charge_enabled=False),
     )
     assert result.status == "optimal"
     assert result.steps[0].mode is Mode.LOCAL_MSC

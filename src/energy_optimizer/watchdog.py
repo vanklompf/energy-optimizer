@@ -11,7 +11,7 @@ import datetime as dt
 from dataclasses import dataclass, field
 from zoneinfo import ZoneInfo
 
-from .config import Settings
+from .config import SIGENERGY_MODE_STANDBY, Settings
 from .ha_client import HaState
 
 
@@ -81,17 +81,18 @@ class FakeHaWatchdog:
     def run_fallback(self, reason: str) -> list[tuple[str, str, dict]]:
         """Execute the empirical fallback using configured restore values only.
 
-        Order: mode Standby/fallback → restore 8.8/9.6 kW and 100/15% cut-offs → Remote EMS off.
+        Order: mode Standby → restore configured kW/cut-offs → Remote EMS off.
         Never reads HA displayed 0.0 as the restore source. Never turns Remote EMS on.
         """
         s = self.settings
+        charge_kw, discharge_kw, charge_cutoff, discharge_cutoff = s.local_restore_values()
         calls: list[tuple[str, str, dict]] = [
             (
                 "select",
                 "select_option",
                 {
                     "entity_id": s.battery_control_mode_select_entity,
-                    "option": s.battery_control_fallback_mode,
+                    "option": SIGENERGY_MODE_STANDBY,
                 },
             ),
             (
@@ -99,7 +100,7 @@ class FakeHaWatchdog:
                 "set_value",
                 {
                     "entity_id": s.battery_control_charge_limit_entity,
-                    "value": s.battery_control_local_charge_limit_kw,
+                    "value": charge_kw,
                 },
             ),
             (
@@ -107,7 +108,7 @@ class FakeHaWatchdog:
                 "set_value",
                 {
                     "entity_id": s.battery_control_discharge_limit_entity,
-                    "value": s.battery_control_local_discharge_limit_kw,
+                    "value": discharge_kw,
                 },
             ),
             (
@@ -115,7 +116,7 @@ class FakeHaWatchdog:
                 "set_value",
                 {
                     "entity_id": s.battery_control_charge_cutoff_entity,
-                    "value": s.battery_control_local_charge_cutoff_pct,
+                    "value": charge_cutoff,
                 },
             ),
             (
@@ -123,10 +124,7 @@ class FakeHaWatchdog:
                 "set_value",
                 {
                     "entity_id": s.battery_control_discharge_cutoff_entity,
-                    "value": max(
-                        s.battery_control_local_discharge_cutoff_pct,
-                        s.battery_control_min_soc_pct,
-                    ),
+                    "value": max(discharge_cutoff, s.battery_control_min_soc_pct),
                 },
             ),
             (
@@ -137,8 +135,8 @@ class FakeHaWatchdog:
         ]
         # Prove we would not have used defective displayed zeros even if present.
         for entity_id, _value in (
-            (s.battery_control_charge_limit_entity, s.battery_control_local_charge_limit_kw),
-            (s.battery_control_discharge_limit_entity, s.battery_control_local_discharge_limit_kw),
+            (s.battery_control_charge_limit_entity, charge_kw),
+            (s.battery_control_discharge_limit_entity, discharge_kw),
         ):
             displayed = self.displayed_number_values.get(entity_id)
             if displayed == 0.0:

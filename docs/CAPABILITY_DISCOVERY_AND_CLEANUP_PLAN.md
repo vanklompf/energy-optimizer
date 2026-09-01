@@ -335,8 +335,11 @@ This stage spans the `ansible-nas` and `AnsibleNasConfigs` repositories.
 4. Render the same values into watchdog readiness checks and contract tests.
 5. Keep watchdog restore values concrete in deployed HA YAML so fallback works while
    PvOpti is stopped or unreachable.
-6. Replace duplicated planner/control gate pairs where one deployment feature flag can
-   safely drive both, while retaining separate internal planner-versus-actuator checks.
+6. **Done (architecture simplification Step A).** One deployment flag per
+   direction (`battery_control_grid_charge_enabled`, `battery_export_enabled`)
+   drives both planner and actuator. `allow_grid_charging` /
+   `allow_battery_export` are deleted. Dry-run with the flags off plans
+   `LOCAL_MSC` only.
 7. Update role assertions to compare site constraints, discovered ceilings where
    available, restore values, and SoC ordering.
 
