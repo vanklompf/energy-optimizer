@@ -350,6 +350,40 @@ def test_plan_includes_average_terminal_power(client: TestClient) -> None:
     assert step["ev_charge_kw"] == pytest.approx(3.0)
 
 
+def test_plan_power_is_average_rate_not_slot_energy(client: TestClient) -> None:
+    """15 minutes at 6 kW is 1.5 kWh; the chart field must be the 6 kW rate."""
+    store = client.app.state.store
+    now = dt.datetime.now(tz=dt.UTC).replace(second=0, microsecond=0)
+    with store.session() as session:
+        session.add(
+            Run(
+                run_id="rate-run",
+                ts=now,
+                mode="dry_run",
+                horizon_hours=1,
+                known_price_hours=1,
+                status="ok",
+            )
+        )
+        session.add(
+            PlanStep(
+                run_id="rate-run",
+                interval_start=now,
+                dt_hours=0.25,
+                planner_mode="EXPORT",
+                commanded_battery_kwh=1.5,
+                battery_discharge_kwh=1.5,
+                grid_export_kwh=1.5,
+            )
+        )
+
+    step = client.get("/api/plan").json()["steps"][0]
+
+    assert step["grid_export_kwh"] == pytest.approx(1.5)
+    assert step["grid_export_kw"] == pytest.approx(6.0)
+    assert step["battery_discharge_kw"] == pytest.approx(6.0)
+
+
 def test_prices_window(client: TestClient) -> None:
     store = client.app.state.store
     now = dt.datetime.now(tz=dt.UTC)

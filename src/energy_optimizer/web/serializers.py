@@ -170,6 +170,8 @@ def _plan_step_dict(
         "reason_codes": reason_codes,
         "ev_charge_kwh": ev_charge_kwh,
         "ev_planned_on": s.ev_planned_on,
+        # Plan flows are stored as interval energies. *_kw is the average rate
+        # held across the slot (kWh / dt_hours), not kWh labelled as kW.
         "grid_import_kw": s.grid_import_kwh / divisor,
         "grid_export_kw": s.grid_export_kwh / divisor,
         "battery_charge_kw": s.battery_charge_kwh / divisor,

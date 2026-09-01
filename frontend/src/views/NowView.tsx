@@ -76,12 +76,63 @@ type ChartTooltipPoint = {
   value: number | [string, number];
 };
 
+type PowerField = keyof Pick<
+  PlanStep,
+  "grid_import_kw" | "grid_export_kw" | "battery_charge_kw" | "battery_discharge_kw" | "ev_charge_kw"
+>;
+type EnergyField = keyof Pick<
+  PlanStep,
+  "grid_import_kwh" | "grid_export_kwh" | "battery_charge_kwh" | "battery_discharge_kwh" | "ev_charge_kwh"
+>;
+
+const POWER_SERIES: {
+  name: string;
+  field: PowerField;
+  energy: EnergyField;
+  sign: 1 | -1;
+  color: string;
+  rateLabel: string;
+}[] = [
+  { name: "Grid import", field: "grid_import_kw", energy: "grid_import_kwh", sign: 1, color: "#e06c75", rateLabel: "Importing at" },
+  { name: "Grid export", field: "grid_export_kw", energy: "grid_export_kwh", sign: -1, color: "#98c379", rateLabel: "Exporting at" },
+  { name: "Battery charge", field: "battery_charge_kw", energy: "battery_charge_kwh", sign: 1, color: "#61afef", rateLabel: "Charging at" },
+  { name: "Battery discharge", field: "battery_discharge_kw", energy: "battery_discharge_kwh", sign: -1, color: "#c678dd", rateLabel: "Discharging at" },
+  { name: "EV charge", field: "ev_charge_kw", energy: "ev_charge_kwh", sign: 1, color: "#56b6c2", rateLabel: "EV charging at" },
+];
+
+function intervalEndIso(step: PlanStep): string {
+  return new Date(Date.parse(step.interval_start) + step.dt_hours * 3_600_000).toISOString();
+}
+
+function powerStepData(steps: PlanStep[], field: PowerField, sign: 1 | -1): [string, number][] {
+  if (steps.length === 0) return [];
+  const data = steps.map((step) => [step.interval_start, sign * step[field]] as [string, number]);
+  const last = steps[steps.length - 1];
+  data.push([intervalEndIso(last), sign * last[field]]);
+  return data;
+}
+
+function findPlanStep(steps: PlanStep[], timestamp: string | undefined): PlanStep | undefined {
+  if (!timestamp || steps.length === 0) return undefined;
+  const t = Date.parse(timestamp);
+  if (Number.isNaN(t)) return undefined;
+  for (const step of steps) {
+    const start = Date.parse(step.interval_start);
+    const end = start + step.dt_hours * 3_600_000;
+    if (t >= start && t < end) return step;
+  }
+  const last = steps[steps.length - 1];
+  const lastEnd = Date.parse(last.interval_start) + last.dt_hours * 3_600_000;
+  if (Math.abs(t - lastEnd) < 1000) return last;
+  return undefined;
+}
+
 function planChartOption(steps: PlanStep[], nowIso: string) {
   const soc = steps.map((s) => +s.soc_pct_end.toFixed(1));
-  const stepsByStart = new Map(steps.map((step) => [step.interval_start, step]));
-  const powerData = (field: keyof Pick<PlanStep, "grid_import_kw" | "grid_export_kw" | "battery_charge_kw" | "battery_discharge_kw" | "ev_charge_kw">) =>
-    steps.map((s) => [s.interval_start, s[field]] as [string, number]);
   const socData = steps.map((s, index) => [s.interval_start, soc[index]] as [string, number]);
+  if (steps.length > 0) {
+    socData.push([intervalEndIso(steps[steps.length - 1]), soc[soc.length - 1]]);
+  }
 
   return {
     tooltip: {
@@ -89,19 +140,17 @@ function planChartOption(steps: PlanStep[], nowIso: string) {
       formatter: (points: ChartTooltipPoint[]) => {
         const time = points[0]?.axisValueLabel ?? "";
         const timestamp = Array.isArray(points[0]?.value) ? points[0].value[0] : undefined;
-        const step = timestamp ? stepsByStart.get(timestamp) : undefined;
+        const step = findPlanStep(steps, timestamp);
         const values = points.flatMap((point) => {
           const value = Array.isArray(point.value) ? point.value[1] : point.value;
           if (value === 0) return [];
-          const unit = point.seriesName === "SoC %" ? "%" : "kW";
-          const direction = {
-            "Grid import": "import",
-            "Grid export": "export",
-            "Battery charge": "charge",
-            "Battery discharge": "discharge",
-            "EV charge": "charge",
-          }[point.seriesName];
-          return [`${point.seriesName}: ${Math.abs(value).toFixed(point.seriesName === "SoC %" ? 1 : 2)} ${unit}${direction ? ` ${direction}` : ""}`];
+          if (point.seriesName === "SoC %") {
+            return [`SoC ${Math.abs(value).toFixed(1)}%`];
+          }
+          const series = POWER_SERIES.find((item) => item.name === point.seriesName);
+          if (!series) return [`${point.seriesName}: ${Math.abs(value).toFixed(2)} kW`];
+          const energyText = step ? ` (${Number(step[series.energy]).toFixed(2)} kWh in slot)` : "";
+          return [`${series.rateLabel} ${Math.abs(value).toFixed(2)} kW${energyText}`];
         });
         const mode = step ? `Mode: ${step.mode.replace("_", " ")}` : "";
         const cost = step ? `Expected cost: ${step.expected_cost_pln.toFixed(2)} PLN` : "";
@@ -109,7 +158,7 @@ function planChartOption(steps: PlanStep[], nowIso: string) {
       },
     },
     legend: {
-      data: ["SoC %", "Grid import", "Grid export", "Battery charge", "Battery discharge", "EV charge"],
+      data: ["SoC %", ...POWER_SERIES.map((series) => series.name)],
       textStyle: { color: TEXT_COLOR },
       inactiveColor: INACTIVE_COLOR,
     },
@@ -144,23 +193,26 @@ function planChartOption(steps: PlanStep[], nowIso: string) {
     ],
     dataZoom: [{ type: "inside" }, { type: "slider", height: 16, bottom: 8 }],
     series: [
-      {
-        name: "Grid import",
-        type: "bar",
-        stack: "grid",
-        data: powerData("grid_import_kw"),
-        itemStyle: { color: "#e06c75" },
-        markLine: {
-          symbol: "none",
-          data: [{ xAxis: nowIso }],
-          lineStyle: { color: "#e5c07b", type: "dashed" },
-          label: { formatter: "now", color: "#e5c07b" },
-        },
-      },
-      { name: "Grid export", type: "bar", stack: "grid", data: powerData("grid_export_kw").map(([time, value]) => [time, -value]), itemStyle: { color: "#98c379" } },
-      { name: "Battery charge", type: "bar", stack: "battery", data: powerData("battery_charge_kw"), itemStyle: { color: "#61afef" } },
-      { name: "Battery discharge", type: "bar", stack: "battery", data: powerData("battery_discharge_kw").map(([time, value]) => [time, -value]), itemStyle: { color: "#c678dd" } },
-      { name: "EV charge", type: "bar", data: powerData("ev_charge_kw"), itemStyle: { color: "#56b6c2" } },
+      ...POWER_SERIES.map((series, index) => ({
+        name: series.name,
+        type: "line",
+        step: "end" as const,
+        showSymbol: false,
+        data: powerStepData(steps, series.field, series.sign),
+        itemStyle: { color: series.color },
+        lineStyle: { width: 1.5, color: series.color },
+        areaStyle: { color: series.color, opacity: 0.28 },
+        ...(index === 0
+          ? {
+              markLine: {
+                symbol: "none",
+                data: [{ xAxis: nowIso }],
+                lineStyle: { color: "#e5c07b", type: "dashed" },
+                label: { formatter: "now", color: "#e5c07b" },
+              },
+            }
+          : {}),
+      })),
       { name: "SoC %", type: "line", yAxisIndex: 1, data: socData, smooth: true, symbol: "none", lineStyle: { width: 2, color: "#e5c07b" } },
     ],
   };
@@ -183,7 +235,7 @@ function PlanChart() {
         {data && data.run && data.steps.length > 0 ? (
           <>
             <ReactECharts option={planChartOption(data.steps, new Date().toISOString())} style={{ height: 460 }} notMerge />
-            <p className="muted">Expected aggregate power per interval. Hover for mode and expected cost; measured live flows may differ after replanning.</p>
+            <p className="muted">Planned power as a kW rate held across each interval, not kWh in the slot. Hover for mode and expected cost; measured live flows may differ after replanning.</p>
           </>
         ) : (
           <p className="muted">No plan yet. Waiting for an optimiser run.</p>
