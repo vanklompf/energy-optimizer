@@ -4,6 +4,7 @@ import asyncio
 import math
 import threading
 
+import pulp
 import pytest
 
 from energy_optimizer.mode_optimiser import (
@@ -114,6 +115,26 @@ async def test_bounded_solver_keeps_event_loop_responsive(monkeypatch) -> None:
     assert await task == "result"
 
 
+def test_integer_feasible_solution_is_rejected_for_control(monkeypatch) -> None:
+    def report_timed_out_incumbent(problem, solver) -> int:
+        problem.status = pulp.LpStatusOptimal
+        problem.sol_status = pulp.LpSolutionIntegerFeasible
+        return problem.status
+
+    monkeypatch.setattr(pulp.LpProblem, "solve", report_timed_out_incumbent)
+
+    result = optimise_modes(
+        [interval(0)],
+        2.0,
+        params(),
+        solver=pulp.PULP_CBC_CMD(msg=False),
+    )
+
+    assert result.status == "feasible_timeout"
+    assert result.objective_pln is None
+    assert result.steps == []
+
+
 def test_transition_respects_site_limit_and_reports_shortfall() -> None:
     result = predict_transition(
         soc_start_kwh=2.0,
@@ -200,15 +221,33 @@ def test_recovered_below_reserve_energy_cannot_be_spent_below_reserve() -> None:
     assert result.steps[1].soc_kwh_end >= 2.0 - 1e-6
 
 
-def test_export_mode_produces_meter_export_above_deadband() -> None:
+def test_export_mode_produces_actionable_meter_effect() -> None:
     result = optimise_modes(
         [interval(0, load_energy_kwh=2.0, sell_price=10.0)],
         9.0,
-        params(minimum_action_power_kw=0.5),
+        params(minimum_meter_effect_power_kw=0.5),
     )
     assert result.status == "optimal"
     assert result.steps[0].mode is Mode.EXPORT
     assert result.steps[0].grid_export_kwh >= 0.5 - 1e-6
+
+
+def test_fixed_activation_cost_suppresses_marginal_export() -> None:
+    inputs = [interval(0, sell_price=0.1)]
+
+    without_fixed_cost = optimise_modes(
+        inputs,
+        2.6,
+        params(fixed_activation_cost_pln=0.0),
+    )
+    with_fixed_cost = optimise_modes(
+        inputs,
+        2.6,
+        params(fixed_activation_cost_pln=0.10),
+    )
+
+    assert without_fixed_cost.steps[0].mode is Mode.EXPORT
+    assert with_fixed_cost.steps[0].mode is Mode.LOCAL_MSC
 
 
 def test_grid_charge_requires_later_real_price() -> None:

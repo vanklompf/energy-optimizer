@@ -949,9 +949,13 @@ class Service(BatteryMixin, PlanningMixin):
             export_enabled=s.battery_export_enabled,
             grid_charge_enabled=s.battery_control_grid_charge_enabled,
             activation_margin_pln_kwh=s.battery_control_activation_margin_pln_kwh,
+            fixed_activation_cost_pln=s.battery_control_fixed_activation_cost_pln,
             grid_charge_margin_pln_kwh=s.grid_charge_margin_pln_kwh,
             minimum_export_spread_pln_kwh=s.minimum_export_spread_pln_kwh,
             minimum_action_power_kw=s.battery_control_deadband_kw,
+            minimum_meter_effect_power_kw=(
+                s.battery_control_min_actionable_meter_effect_kw
+            ),
             terminal_soc_salvage_pln_kwh=s.terminal_soc_salvage_pln_kwh,
             terminal_soc_salvage_auto=s.terminal_soc_salvage_auto,
             ev_charge_power_kw=s.ev_charge_power_kw if ev else 0.0,

@@ -98,6 +98,8 @@ def intent_from_plan_mode(
 
     min_action_kw = settings.battery_control_deadband_kw
     command_kw = step.commanded_battery_kwh / step.dt_hours
+    planned_import_kw = step.grid_import_kwh / step.dt_hours
+    planned_export_kw = step.grid_export_kwh / step.dt_hours
     if (
         step.grid_import_kwh >= min_action_kw * step.dt_hours
         and step.grid_export_kwh >= min_action_kw * step.dt_hours
@@ -108,7 +110,21 @@ def intent_from_plan_mode(
         settings.battery_control_max_soc_pct if cutoff_soc_pct is None else cutoff_soc_pct
     )
 
-    if step.mode is Mode.LOCAL_MSC or command_kw <= min_action_kw:
+    if step.mode is Mode.GRID_CHARGE and not settings.battery_control_grid_charge_enabled:
+        raise ValueError("GRID_CHARGE requested but its physical control gate is false")
+    if step.mode is Mode.EXPORT and not settings.battery_export_enabled:
+        raise ValueError("EXPORT requested but its physical control gate is false")
+
+    meter_effect_too_small = (
+        step.mode is Mode.GRID_CHARGE
+        and planned_import_kw + 1e-5
+        < settings.battery_control_min_actionable_meter_effect_kw
+    ) or (
+        step.mode is Mode.EXPORT
+        and planned_export_kw + 1e-5
+        < settings.battery_control_min_actionable_meter_effect_kw
+    )
+    if step.mode is Mode.LOCAL_MSC or command_kw <= min_action_kw or meter_effect_too_small:
         return BatteryControlIntent(
             source_run_id=source_run_id,
             interval_start=step.interval_start,
@@ -126,8 +142,6 @@ def intent_from_plan_mode(
         )
 
     if step.mode is Mode.GRID_CHARGE:
-        if not settings.battery_control_grid_charge_enabled:
-            raise ValueError("GRID_CHARGE requested but its physical control gate is false")
         return BatteryControlIntent(
             source_run_id=source_run_id,
             interval_start=step.interval_start,
@@ -146,8 +160,6 @@ def intent_from_plan_mode(
 
     if step.mode is not Mode.EXPORT:
         raise ValueError(f"unsupported planner mode: {step.mode}")
-    if not settings.battery_export_enabled:
-        raise ValueError("EXPORT requested but its physical control gate is false")
     return BatteryControlIntent(
         source_run_id=source_run_id,
         interval_start=step.interval_start,

@@ -277,9 +277,11 @@ class Settings(BaseSettings):
     battery_control_lease_renew_interval_seconds: float = Field(default=30.0, gt=0)
     battery_control_standby_neutral_band_kw: float = Field(default=0.12, ge=0)
     battery_control_deadband_kw: float = Field(default=0.12, ge=0)
+    battery_control_min_actionable_meter_effect_kw: float = Field(default=0.50, gt=0)
     battery_control_retry_limit: int = Field(default=2, ge=0)
     battery_control_lockout_duration_seconds: float = Field(default=3600.0, ge=0)
     battery_control_activation_margin_pln_kwh: float = Field(default=0.05, ge=0)
+    battery_control_fixed_activation_cost_pln: float = Field(default=0.10, ge=0)
 
     # --- PV forecast ---
     pv_lat: float = 51.9194
@@ -431,6 +433,14 @@ class Settings(BaseSettings):
             raise ValueError("battery_control_standby_neutral_band_kw must be positive")
         if self.battery_control_deadband_kw <= 0:
             raise ValueError("battery_control_deadband_kw must be positive")
+        if (
+            self.battery_control_min_actionable_meter_effect_kw
+            <= self.battery_control_deadband_kw
+        ):
+            raise ValueError(
+                "battery_control_min_actionable_meter_effect_kw must exceed "
+                "battery_control_deadband_kw"
+            )
         if self.battery_control_physical_verify_timeout_seconds < 15.0:
             raise ValueError(
                 "battery_control_physical_verify_timeout_seconds must be at least 15 "

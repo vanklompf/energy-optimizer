@@ -142,6 +142,9 @@ def test_battery_control_defaults_are_non_actuating() -> None:
     assert s.battery_soc_max_pct == 100.0
     assert s.battery_control_max_soc_pct == 100.0
     assert s.battery_control_standby_neutral_band_kw == 0.12
+    assert s.battery_control_deadband_kw == 0.12
+    assert s.battery_control_min_actionable_meter_effect_kw == 0.50
+    assert s.battery_control_fixed_activation_cost_pln == 0.10
     assert s.battery_control_physical_verify_timeout_seconds >= 15.0
     # Direction flags default off: a fresh dry_run plan is LOCAL_MSC-only.
     assert "allow_grid_charging" not in Settings.model_fields
@@ -213,6 +216,11 @@ def test_dry_run_with_direction_flags_does_not_actuate() -> None:
         ("battery_max_charge_kw", 0.0, "greater than 0"),
         ("battery_max_discharge_kw", -1.0, "greater than 0"),
         ("battery_control_physical_verify_timeout_seconds", 14.9, "15|physical|verify"),
+        (
+            "battery_control_min_actionable_meter_effect_kw",
+            0.12,
+            "actionable.*exceed|deadband",
+        ),
         ("battery_control_cadence_seconds", 0, "cadence|positive|non.?positive"),
         ("battery_control_max_plan_age_seconds", -1, "plan.?age|positive|non.?positive"),
         (

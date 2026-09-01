@@ -106,6 +106,35 @@ def test_at_or_below_deadband_exception_maps_to_idle(
     assert result.direction is ControlDirection.IDLE
 
 
+@pytest.mark.parametrize(
+    "mode,exchange",
+    [(Mode.GRID_CHARGE, {"grid_import_kwh": 0.05}), (Mode.EXPORT, {"grid_export_kwh": 0.05})],
+)
+def test_exception_below_actionable_meter_effect_maps_to_idle(
+    mode: Mode, exchange: dict[str, float]
+) -> None:
+    result = intent(
+        step(mode=mode, commanded_battery_kwh=0.125, **exchange)
+    )
+
+    assert result.direction is ControlDirection.IDLE
+
+
+def test_rounded_actionable_meter_effect_remains_actionable() -> None:
+    result = intent(
+        step(
+            dt_hours=1 / 12,
+            mode=Mode.EXPORT,
+            commanded_battery_kwh=0.1,
+            grid_export_kwh=0.041667,
+        ),
+        now=dt.datetime(2026, 8, 8, 12, 2, tzinfo=dt.UTC),
+        expiry=dt.datetime(2026, 8, 8, 12, 5, tzinfo=dt.UTC),
+    )
+
+    assert result.direction is ControlDirection.DISCHARGE
+
+
 def test_contradictory_grid_exchange_is_rejected() -> None:
     with pytest.raises(ValueError, match="simultaneous import and export"):
         intent(step(grid_import_kwh=0.3, grid_export_kwh=0.3))

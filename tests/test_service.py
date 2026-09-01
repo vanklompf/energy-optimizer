@@ -324,6 +324,13 @@ def test_optimiser_params_follow_direction_flags() -> None:
     on_params = Service(on_settings, on_store).optimiser_params()
     assert on_params.grid_charge_enabled is True
     assert on_params.export_enabled is True
+    assert on_params.minimum_action_power_kw == on_settings.battery_control_deadband_kw
+    assert on_params.minimum_meter_effect_power_kw == (
+        on_settings.battery_control_min_actionable_meter_effect_kw
+    )
+    assert on_params.fixed_activation_cost_pln == (
+        on_settings.battery_control_fixed_activation_cost_pln
+    )
 
 
 def test_departure_shortfall_is_exposed_as_low_confidence_warning() -> None:

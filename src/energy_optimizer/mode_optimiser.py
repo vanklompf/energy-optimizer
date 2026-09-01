@@ -64,9 +64,11 @@ class ModeOptimiserParams:
     export_enabled: bool = True
     grid_charge_enabled: bool = True
     activation_margin_pln_kwh: float = 0.0
+    fixed_activation_cost_pln: float = 0.0
     grid_charge_margin_pln_kwh: float = 0.0
     minimum_export_spread_pln_kwh: float = 0.0
     minimum_action_power_kw: float = 0.12
+    minimum_meter_effect_power_kw: float = 0.50
     terminal_soc_salvage_pln_kwh: float = 0.0
     terminal_soc_salvage_auto: bool = False
     preserve_terminal_soc: bool = False
@@ -344,6 +346,13 @@ def optimise_modes(
         problem += export_discharge[i] <= params.max_discharge_kw * dt_h * export_mode[i]
         problem += grid_charge[i] >= params.minimum_action_power_kw * dt_h * grid_charge_mode[i]
         problem += (
+            grid_charge[i]
+            >= params.minimum_meter_effect_power_kw
+            * params.eta_charge
+            * dt_h
+            * grid_charge_mode[i]
+        )
+        problem += (
             export_discharge[i]
             >= params.minimum_action_power_kw * dt_h * export_mode[i]
         )
@@ -462,6 +471,10 @@ def optimise_modes(
             - grid_charge[i] / params.eta_charge
         )
         problem += grid_export[i] <= big_m * (1 - grid_charge_mode[i])
+        problem += (
+            grid_import[i]
+            >= params.minimum_meter_effect_power_kw * dt_h * grid_charge_mode[i]
+        )
         problem += grid_charge_exchange <= big_m * (1 - grid_charge_mode[i])
         problem += grid_charge_exchange >= -big_m * (1 - grid_charge_mode[i])
         if interval.pv_energy_kwh > interval.load_energy_kwh + 1e-9:
@@ -476,7 +489,8 @@ def optimise_modes(
         )
         problem += grid_import[i] <= big_m * (1 - export_mode[i])
         problem += (
-            grid_export[i] >= params.minimum_action_power_kw * dt_h * export_mode[i]
+            grid_export[i]
+            >= params.minimum_meter_effect_power_kw * dt_h * export_mode[i]
         )
         problem += export_exchange <= big_m * (1 - export_mode[i])
         problem += export_exchange >= -big_m * (1 - export_mode[i])
@@ -500,6 +514,7 @@ def optimise_modes(
                 -grid_export[i] * interval.sell_price,
                 throughput * params.degradation_cost_pln_per_kwh,
                 (grid_charge[i] + export_discharge[i]) * params.activation_margin_pln_kwh,
+                (grid_charge_mode[i] + export_mode[i]) * params.fixed_activation_cost_pln,
                 grid_charge[i] * params.grid_charge_margin_pln_kwh,
                 export_discharge[i] * params.minimum_export_spread_pln_kwh,
                 ev_opportunistic[i]
@@ -539,10 +554,25 @@ def optimise_modes(
             solve_ms=_milliseconds(started),
             solver=type(chosen_solver).__name__,
         )
-    status = pulp.LpStatus[problem.status]
-    if status != "Optimal":
+    problem_status = pulp.LpStatus[problem.status]
+    solution_status = pulp.LpSolution[problem.sol_status]
+    if (
+        problem.status != pulp.LpStatusOptimal
+        or problem.sol_status != pulp.LpSolutionOptimal
+    ):
+        if problem.status == pulp.LpStatusInfeasible:
+            result_status = "infeasible"
+        elif problem.sol_status == pulp.LpSolutionIntegerFeasible:
+            result_status = "feasible_timeout"
+        else:
+            result_status = "error"
+        logger.warning(
+            "Mode optimiser rejected non-optimal result: problem_status=%s solution_status=%s",
+            problem_status,
+            solution_status,
+        )
         return ModeOptimiseResult(
-            status="infeasible" if status == "Infeasible" else "error",
+            status=result_status,
             objective_pln=None,
             solve_ms=_milliseconds(started),
             solver=type(chosen_solver).__name__,
@@ -569,6 +599,7 @@ def optimise_modes(
             + (charge + discharge) * params.degradation_cost_pln_per_kwh
             + (_value(grid_charge[i]) + _value(export_discharge[i]))
             * params.activation_margin_pln_kwh
+            + (float(is_grid_charge) + float(is_export)) * params.fixed_activation_cost_pln
             + _value(grid_charge[i]) * params.grid_charge_margin_pln_kwh
             + _value(export_discharge[i]) * params.minimum_export_spread_pln_kwh
         )

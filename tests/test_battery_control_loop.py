@@ -190,6 +190,77 @@ async def test_plan_translation_commands_total_export_discharge() -> None:
     assert intent.requested_power_kw == 3.0
 
 
+async def test_latest_failed_planning_attempt_blocks_older_actionable_plan() -> None:
+    now = dt.datetime(2026, 8, 27, 12, 5, tzinfo=dt.UTC)
+    service = _service()
+    _seed_plan(service, now, grid_to_battery=1.0)
+    with service.store.session() as session:
+        session.add(
+            Run(
+                run_id="run-2",
+                ts=now + dt.timedelta(seconds=1),
+                mode=service.settings.mode,
+                horizon_hours=8,
+                known_price_hours=8,
+                status="blocked",
+            )
+        )
+
+    with pytest.raises(
+        ValueError, match="latest planning attempt is not actionable: blocked"
+    ):
+        service.build_battery_control_intent(now)
+
+
+async def test_latest_low_confidence_plan_remains_available_as_dry_run_shadow() -> None:
+    now = dt.datetime(2026, 8, 27, 12, 5, tzinfo=dt.UTC)
+    service = _service()
+    _seed_plan(service, now, grid_to_battery=1.0)
+    with service.store.session() as session:
+        run = session.get(Run, "run-1")
+        assert run is not None
+        run.status = "low_confidence"
+
+    intent, run_id, *_ = service.build_battery_control_intent(now)
+
+    assert run_id == "run-1"
+    assert intent.direction is ControlDirection.CHARGE
+
+
+async def test_queued_action_is_cancelled_when_source_plan_is_superseded() -> None:
+    now = dt.datetime(2026, 8, 27, 12, 5, tzinfo=dt.UTC)
+    service = _service()
+    action_id = _seed_active_action(
+        service, now, kind=ActionKind.GRID_CHARGE, status=ActionStatus.QUEUED
+    )
+    with service.store.session() as session:
+        session.add_all(
+            [
+                Run(
+                    run_id="run-1",
+                    ts=now - dt.timedelta(seconds=30),
+                    mode=service.settings.mode,
+                    horizon_hours=8,
+                    known_price_hours=8,
+                    status="ok",
+                ),
+                Run(
+                    run_id="run-2",
+                    ts=now,
+                    mode=service.settings.mode,
+                    horizon_hours=8,
+                    known_price_hours=8,
+                    status="blocked",
+                ),
+            ]
+        )
+
+    result = await service._resume_action(action_id, now, asyncio.Event())
+
+    assert result["result"] == "cancelled"
+    assert result["reason"] == "source_plan_superseded"
+
+
 async def test_dry_run_reports_exception_without_persisting_action() -> None:
     now = dt.datetime(2026, 8, 27, 12, 5, tzinfo=dt.UTC)
     service = _service()
@@ -594,12 +665,14 @@ async def test_verified_failed_action_notifies_lockout(monkeypatch) -> None:
     ]
 
 
-async def test_export_below_live_deadband_is_cancelled_before_entry(monkeypatch) -> None:
+async def test_export_below_actionable_meter_effect_is_cancelled_before_entry(
+    monkeypatch,
+) -> None:
     base = _settings().model_dump()
     base.update(mode="control", battery_control_enabled=True, ha_token="token")
     service = _service(Settings.model_construct(**base))
     now = dt.datetime(2026, 8, 27, 12, 5, tzinfo=dt.UTC)
-    _seed_plan(service, now, battery_to_grid=0.075)
+    _seed_plan(service, now, battery_to_grid=0.15)
     with service.store.session() as session:
         session.add(
             Price(
@@ -633,7 +706,53 @@ async def test_export_below_live_deadband_is_cancelled_before_entry(monkeypatch)
     result = await service.control_battery(now=now)
 
     assert result["result"] == "cancelled"
-    assert result["reason"] == "control_blocked:live_export_below_deadband"
+    assert result["reason"] == (
+        "control_blocked:live_export_below_actionable_meter_effect"
+    )
+
+
+async def test_grid_charge_without_live_import_headroom_is_cancelled_before_entry(
+    monkeypatch,
+) -> None:
+    base = _settings().model_dump()
+    base.update(mode="control", battery_control_enabled=True, ha_token="token")
+    service = _service(Settings.model_construct(**base))
+    now = dt.datetime(2026, 8, 27, 12, 5, tzinfo=dt.UTC)
+    _seed_plan(service, now, grid_to_battery=1.0)
+    with service.store.session() as session:
+        session.add(
+            Price(
+                interval_start=now.replace(minute=0, second=0, microsecond=0),
+                buy_gross=0.2,
+                full_price=0.2,
+                sell_gross=0.1,
+                source="api",
+            )
+        )
+        session.add(
+            Telemetry(
+                ts=now,
+                soc_pct=40.0,
+                batt_charge_kw=0.0,
+                batt_discharge_kw=0.0,
+                pv_kw=0.0,
+                load_kw=3.0,
+                grid_import_kw=3.0,
+                grid_export_kw=0.0,
+                ems_mode="Maximum Self Consumption",
+                stale=False,
+            )
+        )
+
+    async def healthy_watchdog(_now):
+        return True, "ok"
+
+    monkeypatch.setattr(service, "_watchdog_health", healthy_watchdog)
+
+    result = await service.control_battery(now=now)
+
+    assert result["result"] == "cancelled"
+    assert result["reason"] == "control_blocked:live_grid_charge_headroom_exceeded"
 
 
 @pytest.mark.parametrize(

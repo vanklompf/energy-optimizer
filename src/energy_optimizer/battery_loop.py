@@ -97,12 +97,18 @@ class BatteryMixin:
         with self.store.session() as session:
             run = session.execute(
                 select(Run)
-                .where(Run.status.in_(("ok", "low_confidence")))
                 .order_by(Run.ts.desc())
                 .limit(1)
             ).scalar_one_or_none()
             if run is None:
-                raise ValueError("no successful plan available")
+                raise ValueError("no planning attempt available")
+            shadow_low_confidence = (
+                run.status == "low_confidence" and not self.settings.battery_actuation_live
+            )
+            if run.status != "ok" and not shadow_low_confidence:
+                raise ValueError(
+                    f"latest planning attempt is not actionable: {run.status}"
+                )
             steps = list(
                 session.execute(
                     select(PlanStep)
@@ -244,8 +250,17 @@ class BatteryMixin:
             intent = self._intent_from_action(action)
             with self.store.session() as session:
                 run = session.get(Run, action.source_run_id)
+                latest_run = session.execute(
+                    select(Run).order_by(Run.ts.desc()).limit(1)
+                ).scalar_one_or_none()
             if run is None:
                 return self._cancel_queued_action(action_id, "source_plan_missing")
+            if (
+                latest_run is None
+                or latest_run.run_id != run.run_id
+                or latest_run.status != "ok"
+            ):
+                return self._cancel_queued_action(action_id, "source_plan_superseded")
             age = max(0.0, (now - _aware(run.ts)).total_seconds())
             return await self._start_action(action_id, intent, age, now, lease_lost)
         if status in {ActionStatus.STARTING, ActionStatus.RESTORING_LOCAL}:
@@ -585,17 +600,18 @@ class BatteryMixin:
                 action_id, ActionStatus.COMPLETED, reason, lease_lost
             )
         deadband = self.settings.battery_control_deadband_kw
+        meter_effect = self.settings.battery_control_min_actionable_meter_effect_kw
         if kind is ActionKind.GRID_CHARGE:
             flow_invalid = (
                 relevant_power < deadband
-                or grid_import < deadband
+                or grid_import < meter_effect
                 or grid_export > deadband
                 or grid_import > self.effective_capabilities.grid_import_limit_kw
             )
         else:
             flow_invalid = (
                 relevant_power < deadband
-                or grid_export < deadband
+                or grid_export < meter_effect
                 or grid_import > deadband
                 or grid_export > self.effective_capabilities.grid_export_limit_kw
             )
@@ -1087,23 +1103,40 @@ class BatteryMixin:
             intent.cutoff_soc_pct + s.battery_control_discharge_cutoff_margin_pct
         ):
             blockers.append("export_soc_cutoff")
-        if intent.export and not telemetry_stale:
+        if (intent.grid_charge or intent.export) and not telemetry_stale:
             with self.store.session() as session:
                 telemetry = session.execute(
                     select(Telemetry).order_by(Telemetry.ts.desc()).limit(1)
                 ).scalar_one_or_none()
-            if telemetry is not None and telemetry.load_kw is not None:
+            if telemetry is None or telemetry.load_kw is None:
+                blockers.append("live_meter_effect_unavailable")
+            else:
                 pv_kw = telemetry.pv_kw or 0.0
-                pv_contribution_kw = (
-                    pv_kw if pv_kw > s.battery_control_export_pv_threshold_kw else 0.0
-                )
-                expected_export_kw = (
-                    intent.requested_power_kw * s.eta_discharge
-                    + pv_contribution_kw
-                    - telemetry.load_kw
-                )
-                if expected_export_kw < s.battery_control_deadband_kw:
-                    blockers.append("live_export_below_deadband")
+                minimum_effect = s.battery_control_min_actionable_meter_effect_kw
+                capabilities = self.effective_capabilities
+                if intent.export:
+                    pv_contribution_kw = (
+                        pv_kw if pv_kw > s.battery_control_export_pv_threshold_kw else 0.0
+                    )
+                    expected_export_kw = (
+                        intent.requested_power_kw * s.eta_discharge
+                        + pv_contribution_kw
+                        - telemetry.load_kw
+                    )
+                    if expected_export_kw < minimum_effect:
+                        blockers.append("live_export_below_actionable_meter_effect")
+                    if expected_export_kw > capabilities.grid_export_limit_kw:
+                        blockers.append("live_export_headroom_exceeded")
+                else:
+                    expected_import_kw = (
+                        intent.requested_power_kw / s.eta_charge
+                        + telemetry.load_kw
+                        - pv_kw
+                    )
+                    if expected_import_kw < minimum_effect:
+                        blockers.append("live_grid_charge_below_actionable_meter_effect")
+                    if expected_import_kw > capabilities.grid_import_limit_kw:
+                        blockers.append("live_grid_charge_headroom_exceeded")
         prices = self._future_prices(now)
         if not self._have_current_price(prices, now):
             blockers.append("current_price_unavailable")
