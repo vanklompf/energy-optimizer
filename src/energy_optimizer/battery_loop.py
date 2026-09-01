@@ -36,7 +36,7 @@ from .ha_client import (
 )
 from .mode_optimiser import Mode
 from .mqtt_publish import MqttPublisher
-from .notifications import send_battery_notification
+from .notifications import format_notification_until, send_battery_notification
 from .safety import SafetyReport, Status
 from .store import (
     BatteryActionRow,
@@ -423,12 +423,15 @@ class BatteryMixin:
             )
             state.updated_at = utcnow()
         kind = "Grid import" if intent.grid_charge else "Battery export"
+        until = format_notification_until(
+            intent.expiry, now=now, tz=self.settings.tz
+        )
         await send_battery_notification(
             self.settings,
             title=f"PvOpti: {kind} command active",
             message=(
                 f"{kind} command issued at {intent.requested_power_kw:.1f} kW "
-                f"until {intent.expiry.isoformat()}."
+                f"until {until}."
             ),
             tags="battery,arrow_up" if intent.grid_charge else "battery,arrow_down",
         )

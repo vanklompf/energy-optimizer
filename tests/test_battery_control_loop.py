@@ -508,7 +508,7 @@ async def test_verified_command_notifies_after_becoming_active(monkeypatch) -> N
     assert notifications == [
         {
             "title": "PvOpti: Grid import command active",
-            "message": "Grid import command issued at 2.0 kW until 2026-08-27T12:15:00+00:00.",
+            "message": "Grid import command issued at 2.0 kW until 14:15.",
             "tags": "battery,arrow_up",
         }
     ]
