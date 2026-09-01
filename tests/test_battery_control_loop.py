@@ -563,7 +563,6 @@ async def test_verified_failed_action_notifies_lockout(monkeypatch) -> None:
             "title": "PvOpti: battery control lockout",
             "message": "Battery control locked out after monitor_grid_flow_invalid. "
             "Local Maximum Self Consumption was restored.",
-            "priority": "high",
             "tags": "battery,rotating_light",
         }
     ]

@@ -739,7 +739,6 @@ class BatteryMixin:
                     f"Battery control locked out after {reason}. "
                     "Local Maximum Self Consumption was restored."
                 ),
-                priority="high",
                 tags="battery,rotating_light",
             )
         return {
