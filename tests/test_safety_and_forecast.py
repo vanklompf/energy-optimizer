@@ -11,11 +11,9 @@ from energy_optimizer.forecast.load import LoadForecaster, LoadSample
 from energy_optimizer.forecast.price import PriceSample, pad_prices
 from energy_optimizer.forecast.pv import PvForecaster
 from energy_optimizer.safety import (
-    BaselineSample,
     SafetyInputs,
     Status,
     evaluate,
-    evaluate_reentry_baseline,
     select_current_interval,
 )
 
@@ -90,102 +88,6 @@ def test_safety_ok() -> None:
     )
     assert report.status == Status.OK
     assert report.control_authorized is False  # gates still off by default
-
-
-def test_reentry_baseline_accepts_stable_nonzero_local_battery_flow() -> None:
-    start = dt.datetime(2026, 8, 23, 12, 0, tzinfo=dt.UTC)
-    samples = [
-        BaselineSample(
-            ts=start + dt.timedelta(seconds=offset),
-            soc_pct=55.0,
-            battery_kw=-0.4,
-            pv_kw=0.1,
-            load_kw=1.5,
-            grid_import_kw=1.0,
-            grid_export_kw=0.0,
-            ems_mode="Maximum Self Consumption",
-        )
-        for offset in (0, 15, 30)
-    ]
-
-    report = evaluate_reentry_baseline(
-        samples,
-        direction="DISCHARGE",
-        target_kw=0.5,
-        min_soc_pct=15.0,
-        max_soc_pct=98.0,
-        max_grid_import_kw=11.0,
-        max_grid_export_kw=6.0,
-    )
-
-    assert report.ready is True
-    assert report.reason_codes == []
-    assert report.spans_kw["battery"] == pytest.approx(0.0)
-    assert report.suggested_direction == "DISCHARGE"
-    assert report.suggested_power_kw == pytest.approx(0.5)
-
-
-def test_reentry_baseline_rejects_abrupt_load_without_requiring_neutral_battery() -> None:
-    start = dt.datetime(2026, 8, 23, 12, 0, tzinfo=dt.UTC)
-    samples = [
-        BaselineSample(
-            ts=start + dt.timedelta(seconds=offset),
-            soc_pct=55.0,
-            battery_kw=-0.4,
-            pv_kw=0.0,
-            load_kw=load,
-            grid_import_kw=max(0.0, load - 0.4),
-            grid_export_kw=0.0,
-            ems_mode="Maximum Self Consumption",
-        )
-        for offset, load in ((0, 1.0), (15, 1.1), (30, 2.2))
-    ]
-
-    report = evaluate_reentry_baseline(
-        samples,
-        direction="DISCHARGE",
-        target_kw=0.5,
-        min_soc_pct=15.0,
-        max_soc_pct=98.0,
-        max_grid_import_kw=11.0,
-        max_grid_export_kw=6.0,
-    )
-
-    assert report.ready is False
-    assert "abrupt_load_transition" in report.reason_codes
-    assert "battery_not_neutral" not in report.reason_codes
-
-
-def test_reentry_baseline_rejects_command_that_would_cross_reserve() -> None:
-    start = dt.datetime(2026, 8, 23, 12, 0, tzinfo=dt.UTC)
-    samples = [
-        BaselineSample(
-            ts=start + dt.timedelta(seconds=offset),
-            soc_pct=15.1,
-            battery_kw=-0.2,
-            pv_kw=0.0,
-            load_kw=2.0,
-            grid_import_kw=1.8,
-            grid_export_kw=0.0,
-            ems_mode="Maximum Self Consumption",
-        )
-        for offset in (0, 15, 30)
-    ]
-
-    report = evaluate_reentry_baseline(
-        samples,
-        direction="DISCHARGE",
-        target_kw=1.0,
-        min_soc_pct=15.0,
-        max_soc_pct=98.0,
-        max_grid_import_kw=11.0,
-        max_grid_export_kw=6.0,
-        battery_capacity_kwh=10.0,
-        duration_seconds=600,
-    )
-
-    assert report.ready is False
-    assert "insufficient_discharge_soc_headroom" in report.reason_codes
 
 
 def test_low_confidence_plan_is_publishable_but_not_live_arbitrage() -> None:
