@@ -106,7 +106,7 @@ class EffectiveCapabilities:
 
     @property
     def grid_export_limit_kw(self) -> float:
-        return min(self.site_export_limit_kw, self.inverter_ac_limit_kw)
+        return self.site_export_limit_kw
 
     def as_dict(self) -> dict[str, float]:
         return {

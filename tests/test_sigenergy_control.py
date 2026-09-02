@@ -502,7 +502,10 @@ async def test_export_uses_pv_first_when_pv_is_producing() -> None:
         ]
     )
     controller = _stepping_controller(ha, physical, settings)
-    result = await controller.apply_intent(_discharge_intent(power=2.0, export=True))
+    intent = replace(
+        _discharge_intent(power=2.0, export=True), expected_grid_kw_max=6.0
+    )
+    result = await controller.apply_intent(intent)
 
     assert result.control.failure_reason is None
     options = [
@@ -638,16 +641,6 @@ async def test_zero_power_command_never_writes_a_limit(direction) -> None:
         (
             _phys(
                 -1.0,
-                soc=50.0,
-                ems_mode="Command Discharging (ESS First)",
-                discharge_limit_kw=1.0,
-            ),
-            True,
-            "expected_export_missing",
-        ),
-        (
-            _phys(
-                -1.0,
                 grid_out=3.0,
                 soc=50.0,
                 ems_mode="Command Discharging (ESS First)",
@@ -686,6 +679,31 @@ def test_discharge_sample_rejection_reasons(
         command_started_at=dt.datetime(2020, 1, 1, tzinfo=dt.UTC),
     )
     assert reason == expected
+
+
+def test_verified_discharge_is_accepted_when_site_load_absorbs_export() -> None:
+    settings = _discharge_settings(battery_export_enabled=True)
+    snapshot = _phys(
+        -1.0,
+        grid_in=0.4,
+        grid_out=0.0,
+        soc=50.0,
+        ems_mode="Command Discharging (ESS First)",
+        discharge_limit_kw=1.0,
+    )
+    controller = _stepping_controller(_armed_ha(settings), FakePhysical([snapshot]), settings)
+
+    reason = controller._reject_discharge_sample(
+        snapshot,
+        _discharge_intent(power=1.0, export=True),
+        min_kw=0.5,
+        commanded_mode=settings.battery_control_export_command_mode,
+        commanded_discharge_limit_kw=1.0,
+        soc_floor_pct=15.0,
+        command_started_at=dt.datetime(2020, 1, 1, tzinfo=dt.UTC),
+    )
+
+    assert reason is None
 
 
 @pytest.mark.asyncio

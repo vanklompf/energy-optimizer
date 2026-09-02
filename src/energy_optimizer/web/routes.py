@@ -16,6 +16,7 @@ from ..control_store import (
     expire_lockout_if_due,
     is_locked_out,
 )
+from ..provenance import runtime_provenance
 from ..store import (
     BatteryActionRow,
     ControllerLease,
@@ -276,6 +277,7 @@ async def get_status(request: Request) -> dict:
     return {
         "mode": settings.mode,
         "control_enabled": settings.battery_actuation_live,
+        "provenance": runtime_provenance(),
         "now": now.isoformat(),
         "telemetry": _telemetry_dict(telem),
         "current_price": _price_dict(price),

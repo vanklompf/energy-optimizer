@@ -81,7 +81,7 @@ def test_configured_rating_is_ceiling_and_fallback() -> None:
     assert discovered.effective is not None
     assert discovered.effective.battery_max_charge_kw == 8.8
     assert discovered.effective.grid_import_limit_kw == 6.0
-    assert discovered.effective.grid_export_limit_kw == 6.0
+    assert discovered.effective.grid_export_limit_kw == 6.6
     assert fallback.effective == discovered.effective
 
 

@@ -800,12 +800,26 @@ class Service(BatteryMixin, PlanningMixin):
         objective = None
         solve_ms = 0.0
         steps = []
+        solver_provenance: dict[str, str | float | None] = {
+            "solver_name": None,
+            "termination_status": None,
+            "solution_status": None,
+            "solver_version": None,
+            "configured_time_limit_seconds": None,
+            "incumbent_objective_pln": None,
+            "best_bound_pln": None,
+            "gap": None,
+        }
         status = safety.status
         if intervals and safety.status != Status.BLOCKED:
             result = await optimise_modes_bounded(intervals, soc_start_kwh, params)
             objective = result.objective_pln
             solve_ms = result.solve_ms
             steps = result.steps
+            solver_provenance = {
+                key: result.solver if key == "solver_name" else getattr(result, key)
+                for key in solver_provenance
+            }
             if result.status != "optimal":
                 status = Status.BLOCKED
                 safety.blockers.append(f"solver status: {result.status}")
@@ -878,6 +892,7 @@ class Service(BatteryMixin, PlanningMixin):
                         }
                     ),
                     solve_ms=solve_ms,
+                    **solver_provenance,
                 )
             )
             for step in steps:

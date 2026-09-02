@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import json
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import select
 
 from energy_optimizer.action_domain import ActionKind, ActionSpec, ActionStatus
 from energy_optimizer.action_store import create_for_interval, transition
@@ -16,6 +18,7 @@ from energy_optimizer.ha_client import (
     ENTITY_EMS_MODE,
     ENTITY_GRID_EXPORT_POWER,
     ENTITY_GRID_IMPORT_POWER,
+    ENTITY_PV_POWER,
     ENTITY_SOC,
     HaError,
     HaState,
@@ -24,6 +27,7 @@ from energy_optimizer.mode_optimiser import Mode
 from energy_optimizer.service import Service
 from energy_optimizer.store import (
     BatteryActionRow,
+    BatteryCommandEvent,
     ControllerStateRow,
     PlanStep,
     Price,
@@ -799,6 +803,7 @@ async def test_active_monitor_restores_local_on_invalid_or_stale_grid_evidence(
                 ENTITY_BATTERY_POWER: str(battery_kw),
                 ENTITY_GRID_IMPORT_POWER: str(grid_import_kw),
                 ENTITY_GRID_EXPORT_POWER: str(grid_export_kw),
+                ENTITY_PV_POWER: "0",
                 ENTITY_SOC: "50",
                 ENTITY_EMS_MODE: "Remote EMS",
                 settings.battery_control_remote_ems_switch_entity: "on",
@@ -835,6 +840,211 @@ async def test_active_monitor_restores_local_on_invalid_or_stale_grid_evidence(
         action = session.get(BatteryActionRow, action_id)
         assert action.status == ActionStatus.FAILED.value
         assert action.failure_reason == expected_reason
+        if expected_reason == "monitor_grid_flow_invalid":
+            state = session.get(ControllerStateRow, "current")
+            assert state.lockout_reason == "monitor_grid_flow_invalid"
+            assert state.lockout_until is not None
+            monitor = session.scalar(
+                select(BatteryCommandEvent).where(
+                    BatteryCommandEvent.action_id == action_id,
+                    BatteryCommandEvent.phase == "MONITOR",
+                )
+            )
+            assert monitor is not None
+            evidence = json.loads(monitor.physical_json)
+            assert evidence["snapshot"]["grid_import_kw"] == grid_import_kw
+            assert evidence["snapshot"]["grid_export_kw"] == grid_export_kw
+            assert evidence["predicate"]["flow_invalid"] is True
+            assert evidence["predicate"]["pv_saturation"] is False
+            assert evidence["predicate"]["unsafe_grid_flow"] is True
+
+
+async def test_active_monitor_cancels_export_absorbed_by_site_load(monkeypatch) -> None:
+    base = _settings().model_dump()
+    base.update(mode="control", battery_control_enabled=True, ha_token="token")
+    settings = Settings.model_construct(**base)
+    service = _service(settings)
+    now = dt.datetime(2026, 8, 27, 12, 5, tzinfo=dt.UTC)
+    action_id = _seed_active_action(service, now, kind=ActionKind.EXPORT)
+
+    class FakeHa:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args) -> None:
+            return None
+
+        async def get_states(self, entity_ids):
+            values = {
+                ENTITY_BATTERY_POWER: "-2.0",
+                ENTITY_GRID_IMPORT_POWER: "0.5",
+                ENTITY_GRID_EXPORT_POWER: "0",
+                ENTITY_PV_POWER: "1.0",
+                ENTITY_SOC: "50",
+                ENTITY_EMS_MODE: "Remote EMS",
+                settings.battery_control_remote_ems_switch_entity: "on",
+                settings.battery_control_mode_select_entity: (
+                    settings.battery_control_export_command_mode
+                ),
+            }
+            return {
+                entity_id: _state(entity_id, values[entity_id], now)
+                for entity_id in entity_ids
+            }
+
+    class VerifiedController:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def fallback(self, *args, **kwargs):
+            return SimpleNamespace(
+                control=SimpleNamespace(
+                    physical_verified=True,
+                    entity_readback={"remote_ems": "off"},
+                    failure_reason=None,
+                )
+            )
+
+    monkeypatch.setattr("energy_optimizer.battery_loop.HaClient", FakeHa)
+    monkeypatch.setattr(
+        "energy_optimizer.sigenergy_control.SigenergyController", VerifiedController
+    )
+
+    result = await service.control_battery(now)
+
+    assert result["result"] == "cancelled"
+    assert result["reason"] == "export_absorbed_by_site_load"
+    with service.store.session() as session:
+        action = session.get(BatteryActionRow, action_id)
+        state = session.get(ControllerStateRow, "current")
+        monitor = session.scalar(
+            select(BatteryCommandEvent).where(
+                BatteryCommandEvent.action_id == action_id,
+                BatteryCommandEvent.phase == "MONITOR",
+            )
+        )
+        assert action.status == ActionStatus.CANCELLED.value
+        assert action.failure_reason is None
+        assert state.lockout_reason is None
+        assert monitor.reason == "export_absorbed_by_site_load"
+        evidence = json.loads(monitor.physical_json)
+        assert evidence["predicate"]["export_absorbed_by_load"] is True
+        assert evidence["predicate"]["unsafe_grid_flow"] is False
+
+
+async def test_active_monitor_cancels_pv_saturation_without_lockout(monkeypatch) -> None:
+    base = _settings().model_dump()
+    base.update(mode="control", battery_control_enabled=True, ha_token="token")
+    settings = Settings.model_construct(**base)
+    service = _service(settings)
+    now = dt.datetime(2026, 8, 27, 12, 5, tzinfo=dt.UTC)
+    action_id = _seed_active_action(service, now, kind=ActionKind.EXPORT)
+    saturated_export_kw = (
+        service.effective_capabilities.grid_export_limit_kw
+        - settings.battery_control_deadband_kw / 2
+    )
+
+    class FakeHa:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args) -> None:
+            return None
+
+        async def get_states(self, entity_ids):
+            values = {
+                ENTITY_BATTERY_POWER: "-0.1",
+                ENTITY_GRID_IMPORT_POWER: "0",
+                ENTITY_GRID_EXPORT_POWER: str(saturated_export_kw),
+                ENTITY_PV_POWER: "6.5",
+                ENTITY_SOC: "50",
+                ENTITY_EMS_MODE: "Remote EMS",
+                settings.battery_control_remote_ems_switch_entity: "on",
+                settings.battery_control_mode_select_entity: (
+                    settings.battery_control_export_pv_command_mode
+                ),
+            }
+            return {
+                entity_id: _state(entity_id, values[entity_id], now)
+                for entity_id in entity_ids
+            }
+
+    class VerifiedController:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def fallback(self, *args, **kwargs):
+            return SimpleNamespace(
+                control=SimpleNamespace(
+                    physical_verified=True,
+                    entity_readback={"remote_ems": "off"},
+                    failure_reason=None,
+                )
+            )
+
+    monkeypatch.setattr("energy_optimizer.battery_loop.HaClient", FakeHa)
+    monkeypatch.setattr(
+        "energy_optimizer.sigenergy_control.SigenergyController", VerifiedController
+    )
+
+    result = await service.control_battery(now)
+
+    assert result["result"] == "cancelled"
+    assert result["reason"] == "site_export_headroom_exhausted"
+    with service.store.session() as session:
+        action = session.get(BatteryActionRow, action_id)
+        state = session.get(ControllerStateRow, "current")
+        monitor = session.scalar(
+            select(BatteryCommandEvent).where(
+                BatteryCommandEvent.action_id == action_id,
+                BatteryCommandEvent.phase == "MONITOR",
+            )
+        )
+        assert action.status == ActionStatus.CANCELLED.value
+        assert action.failure_reason is None
+        assert state.lockout_reason is None
+        assert state.lockout_until is None
+        assert monitor is not None
+        assert monitor.reason == "site_export_headroom_exhausted"
+        evidence = json.loads(monitor.physical_json)
+        sampled_at = dt.datetime.fromisoformat(evidence["snapshot"].pop("sampled_at"))
+        assert sampled_at >= now
+        assert evidence["snapshot"] == {
+            "battery_power_kw": -0.1,
+            "command_mode": settings.battery_control_export_pv_command_mode,
+            "ems_mode": "Remote EMS",
+            "grid_export_kw": saturated_export_kw,
+            "grid_import_kw": 0.0,
+            "pv_power_kw": 6.5,
+            "remote_ems_switch": "on",
+            "soc_pct": 50.0,
+        }
+        assert evidence["predicate"] == {
+            "battery_effect_missing": True,
+            "deadband_kw": settings.battery_control_deadband_kw,
+            "export_absorbed_by_load": False,
+            "flow_invalid": True,
+            "grid_telemetry_fresh": True,
+            "kind": ActionKind.EXPORT.value,
+            "meter_effect_missing": False,
+            "minimum_meter_effect_kw": (
+                settings.battery_control_min_actionable_meter_effect_kw
+            ),
+            "opposite_grid_flow": False,
+            "pv_export_mode": True,
+            "pv_saturation": True,
+            "relevant_battery_power_kw": 0.1,
+            "saturation_telemetry_fresh": True,
+            "site_limit_exceeded": False,
+            "site_limit_kw": service.effective_capabilities.grid_export_limit_kw,
+            "unsafe_grid_flow": False,
+        }
 
 
 async def test_active_monitor_uses_soc_margin_as_completion_boundary(monkeypatch) -> None:
@@ -860,6 +1070,7 @@ async def test_active_monitor_uses_soc_margin_as_completion_boundary(monkeypatch
                 ENTITY_BATTERY_POWER: "2.0",
                 ENTITY_GRID_IMPORT_POWER: "2.4",
                 ENTITY_GRID_EXPORT_POWER: "0",
+                ENTITY_PV_POWER: "0",
                 ENTITY_SOC: "99.5",
                 ENTITY_EMS_MODE: "Remote EMS",
                 settings.battery_control_remote_ems_switch_entity: "on",

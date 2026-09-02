@@ -31,6 +31,7 @@ from .ha_client import (
     ENTITY_EMS_MODE,
     ENTITY_GRID_EXPORT_POWER,
     ENTITY_GRID_IMPORT_POWER,
+    ENTITY_PV_POWER,
     ENTITY_SOC,
     HaClient,
 )
@@ -486,6 +487,7 @@ class BatteryMixin:
                         ENTITY_BATTERY_POWER,
                         ENTITY_GRID_IMPORT_POWER,
                         ENTITY_GRID_EXPORT_POWER,
+                        ENTITY_PV_POWER,
                         ENTITY_SOC,
                         ENTITY_EMS_MODE,
                         self.settings.battery_control_remote_ems_switch_entity,
@@ -511,6 +513,7 @@ class BatteryMixin:
         batt = _float_state(states.get(ENTITY_BATTERY_POWER))
         grid_import = _float_state(states.get(ENTITY_GRID_IMPORT_POWER))
         grid_export = _float_state(states.get(ENTITY_GRID_EXPORT_POWER))
+        pv = _float_state(states.get(ENTITY_PV_POWER))
         soc = _float_state(states.get(ENTITY_SOC))
         ems = states.get(ENTITY_EMS_MODE)
         remote = states.get(self.settings.battery_control_remote_ems_switch_entity)
@@ -541,6 +544,8 @@ class BatteryMixin:
                 action_id, ActionStatus.FAILED, "monitor_telemetry_invalid", lease_lost
             )
         battery_state = states.get(ENTITY_BATTERY_POWER)
+        grid_export_state = states.get(ENTITY_GRID_EXPORT_POWER)
+        pv_state = states.get(ENTITY_PV_POWER)
         if battery_state is not None and _state_age_seconds(
             battery_state, checked_at
         ) > self.settings.battery_control_max_telemetry_age_seconds:
@@ -601,19 +606,141 @@ class BatteryMixin:
             )
         deadband = self.settings.battery_control_deadband_kw
         meter_effect = self.settings.battery_control_min_actionable_meter_effect_kw
-        if kind is ActionKind.GRID_CHARGE:
-            flow_invalid = (
-                relevant_power < deadband
-                or grid_import < meter_effect
-                or grid_export > deadband
-                or grid_import > self.effective_capabilities.grid_import_limit_kw
+        capabilities = self.effective_capabilities
+        battery_effect_missing = relevant_power < deadband
+        meter_effect_missing = (
+            grid_import < meter_effect
+            if kind is ActionKind.GRID_CHARGE
+            else grid_export < meter_effect
+        )
+        opposite_grid_flow = (
+            grid_export > deadband
+            if kind is ActionKind.GRID_CHARGE
+            else grid_import > deadband
+        )
+        site_limit_exceeded = (
+            grid_import > capabilities.grid_import_limit_kw
+            if kind is ActionKind.GRID_CHARGE
+            else grid_export > capabilities.grid_export_limit_kw
+        )
+        pv_export_mode = (
+            kind is ActionKind.EXPORT
+            and mode is not None
+            and mode.state == self.settings.battery_control_export_pv_command_mode
+        )
+        grid_telemetry_fresh = (
+            states.get(ENTITY_GRID_IMPORT_POWER) is not None
+            and grid_export_state is not None
+            and _state_age_seconds(states[ENTITY_GRID_IMPORT_POWER], checked_at)
+            <= self.settings.battery_control_max_telemetry_age_seconds
+            and _state_age_seconds(grid_export_state, checked_at)
+            <= self.settings.battery_control_max_telemetry_age_seconds
+        )
+        saturation_telemetry_fresh = (
+            grid_export_state is not None
+            and pv_state is not None
+            and _state_age_seconds(grid_export_state, checked_at)
+            <= self.settings.battery_control_max_telemetry_age_seconds
+            and _state_age_seconds(pv_state, checked_at)
+            <= self.settings.battery_control_max_telemetry_age_seconds
+        )
+        pv_saturation = (
+            pv_export_mode
+            and pv is not None
+            and saturation_telemetry_fresh
+            and pv > self.settings.battery_control_export_pv_threshold_kw
+            and battery_effect_missing
+            and not opposite_grid_flow
+            and not site_limit_exceeded
+            and capabilities.grid_export_limit_kw - grid_export <= deadband
+        )
+        export_absorbed_by_load = (
+            kind is ActionKind.EXPORT
+            and not battery_effect_missing
+            and meter_effect_missing
+            and grid_telemetry_fresh
+            and not site_limit_exceeded
+            and grid_import <= capabilities.grid_import_limit_kw
+        )
+        flow_invalid = (
+            battery_effect_missing
+            or meter_effect_missing
+            or opposite_grid_flow
+            or site_limit_exceeded
+        )
+        monitor_reason = (
+            "site_export_headroom_exhausted"
+            if pv_saturation
+            else "export_absorbed_by_site_load"
+            if export_absorbed_by_load
+            else "monitor_grid_flow_invalid"
+            if flow_invalid
+            else "active_monitor_ok"
+        )
+        with self.store.session() as session:
+            record_outcome(
+                session,
+                action_id,
+                phase="MONITOR",
+                observed_state=(
+                    "REMOTE_GRID_CHARGE"
+                    if kind is ActionKind.GRID_CHARGE
+                    else "REMOTE_EXPORT"
+                ),
+                physical={
+                    "snapshot": {
+                        "sampled_at": checked_at.isoformat(),
+                        "battery_power_kw": batt,
+                        "grid_import_kw": grid_import,
+                        "grid_export_kw": grid_export,
+                        "pv_power_kw": pv,
+                        "soc_pct": soc,
+                        "ems_mode": ems.state if ems is not None else None,
+                        "remote_ems_switch": remote.state if remote is not None else None,
+                        "command_mode": mode.state if mode is not None else None,
+                    },
+                    "predicate": {
+                        "kind": kind.value,
+                        "relevant_battery_power_kw": relevant_power,
+                        "deadband_kw": deadband,
+                        "minimum_meter_effect_kw": meter_effect,
+                        "site_limit_kw": (
+                            capabilities.grid_import_limit_kw
+                            if kind is ActionKind.GRID_CHARGE
+                            else capabilities.grid_export_limit_kw
+                        ),
+                        "battery_effect_missing": battery_effect_missing,
+                        "meter_effect_missing": meter_effect_missing,
+                        "opposite_grid_flow": opposite_grid_flow,
+                        "site_limit_exceeded": site_limit_exceeded,
+                        "pv_export_mode": pv_export_mode,
+                        "saturation_telemetry_fresh": saturation_telemetry_fresh,
+                        "pv_saturation": pv_saturation,
+                        "export_absorbed_by_load": export_absorbed_by_load,
+                        "grid_telemetry_fresh": grid_telemetry_fresh,
+                        "flow_invalid": flow_invalid,
+                        "unsafe_grid_flow": (
+                            flow_invalid
+                            and not pv_saturation
+                            and not export_absorbed_by_load
+                        ),
+                    },
+                },
+                reason=monitor_reason,
+                error_code=(
+                    "monitor_grid_flow_invalid"
+                    if flow_invalid
+                    and not pv_saturation
+                    and not export_absorbed_by_load
+                    else None
+                ),
             )
-        else:
-            flow_invalid = (
-                relevant_power < deadband
-                or grid_export < meter_effect
-                or grid_import > deadband
-                or grid_export > self.effective_capabilities.grid_export_limit_kw
+        if pv_saturation or export_absorbed_by_load:
+            return await self._restore_action(
+                action_id,
+                ActionStatus.CANCELLED,
+                monitor_reason,
+                lease_lost,
             )
         if flow_invalid:
             return await self._restore_action(

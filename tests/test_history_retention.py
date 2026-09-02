@@ -185,7 +185,7 @@ def test_version_one_database_adds_mode_plan_columns(tmp_path) -> None:
         assert row is not None
         assert row.planner_mode == "GRID_CHARGE"
         assert row.commanded_battery_kwh == 1.0
-        assert session.get(SchemaMetadata, "schema").version == 3
+        assert session.get(SchemaMetadata, "schema").version == 4
     assert "capability_snapshot" in inspect(store.engine).get_table_names()
 
 
@@ -206,4 +206,42 @@ def test_version_two_database_adds_capability_cache(tmp_path) -> None:
 
     assert "capability_snapshot" in inspect(store.engine).get_table_names()
     with store.session() as session:
-        assert session.get(SchemaMetadata, "schema").version == 3
+        assert session.get(SchemaMetadata, "schema").version == 4
+
+
+def test_version_three_database_adds_nullable_solver_provenance(tmp_path) -> None:
+    db = tmp_path / "version-three.sqlite"
+    connection = sqlite3.connect(db)
+    connection.executescript(
+        """
+        CREATE TABLE schema_metadata (key VARCHAR(32) PRIMARY KEY, version INTEGER NOT NULL);
+        INSERT INTO schema_metadata VALUES ('schema', 3);
+        CREATE TABLE runs (
+            run_id VARCHAR(64) PRIMARY KEY,
+            ts DATETIME,
+            mode VARCHAR(16),
+            horizon_hours FLOAT,
+            known_price_hours FLOAT,
+            objective_pln FLOAT,
+            status VARCHAR(16),
+            reason TEXT,
+            safety TEXT,
+            solve_ms FLOAT
+        );
+        INSERT INTO runs (run_id, mode, horizon_hours, known_price_hours, status)
+        VALUES ('historical', 'dry_run', 24, 24, 'ok');
+        """
+    )
+    connection.commit()
+    connection.close()
+
+    store = Store(str(db))
+    store.create_all()
+
+    with store.session() as session:
+        run = session.get(Run, "historical")
+        assert run is not None
+        assert run.solver_name is None
+        assert run.termination_status is None
+        assert run.incumbent_objective_pln is None
+        assert session.get(SchemaMetadata, "schema").version == 4

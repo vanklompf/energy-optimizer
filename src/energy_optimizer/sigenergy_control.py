@@ -397,7 +397,13 @@ class SigenergyController:
             pv_surplus_kw = max(
                 0.0, (physical.pv_power_kw or 0.0) - (physical.load_power_kw or 0.0)
             )
-        export_headroom_kw = max(0.0, capabilities.grid_export_limit_kw - pv_surplus_kw)
+        meter_limit_kw = min(
+            capabilities.grid_export_limit_kw,
+            intent.expected_grid_kw_max
+            if intent.expected_grid_kw_max is not None
+            else capabilities.grid_export_limit_kw,
+        )
+        export_headroom_kw = max(0.0, meter_limit_kw - pv_surplus_kw)
         discharge_limit = min(
             intent.requested_power_kw,
             capabilities.battery_max_discharge_kw,
@@ -938,8 +944,6 @@ class SigenergyController:
             return "soc_floor_breached"
 
         if intent.export:
-            if physical.grid_export_kw < deadband:
-                return "expected_export_missing"
             if (
                 intent.expected_grid_kw_min is not None
                 and physical.grid_export_kw + 1e-9 < intent.expected_grid_kw_min
@@ -950,7 +954,7 @@ class SigenergyController:
                 and physical.grid_export_kw - 1e-9 > intent.expected_grid_kw_max
             ):
                 return "grid_export_above_expected"
-            if physical.grid_import_kw > deadband:
+            if physical.grid_export_kw > deadband and physical.grid_import_kw > deadband:
                 return "export_with_import_contradiction"
         elif physical.grid_export_kw > deadband:
             return "unplanned_export"

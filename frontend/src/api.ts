@@ -42,6 +42,14 @@ export interface RunSummary {
   horizon_hours: number;
   known_price_hours: number;
   solve_ms: number | null;
+  solver_name: string | null;
+  termination_status: string | null;
+  solution_status: string | null;
+  solver_version: string | null;
+  configured_time_limit_seconds: number | null;
+  incumbent_objective_pln: number | null;
+  best_bound_pln: number | null;
+  gap: number | null;
   safety: RunSafety | null;
 }
 

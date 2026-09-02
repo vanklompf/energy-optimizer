@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
+import tempfile
 import time
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
+from pathlib import Path
 
 import pulp
 
@@ -115,6 +118,13 @@ class ModeOptimiseResult:
     steps: list[ModeStepResult] = field(default_factory=list)
     solve_ms: float = 0.0
     solver: str = "unknown"
+    termination_status: str | None = None
+    solution_status: str | None = None
+    solver_version: str | None = None
+    configured_time_limit_seconds: float | None = None
+    incumbent_objective_pln: float | None = None
+    best_bound_pln: float | None = None
+    gap: float | None = None
 
 
 def predict_transition(
@@ -169,7 +179,6 @@ def predict_transition(
     export_cap = params.site_export_limit_kw * dt_hours
     if params.inverter_limit_kw is not None:
         import_cap = min(import_cap, params.inverter_limit_kw * dt_hours)
-        export_cap = min(export_cap, params.inverter_limit_kw * dt_hours)
     spill = 0.0
     if exchange > import_cap:
         spill = exchange - import_cap
@@ -502,8 +511,7 @@ def optimise_modes(
         ), f"opportunistic_ev_no_import_{i}"
         if params.inverter_limit_kw is not None:
             problem += (
-                grid_import[i] + grid_export[i]
-                <= params.inverter_limit_kw * dt_h
+                grid_import[i] <= params.inverter_limit_kw * dt_h
             ), f"inverter_limit_{i}"
 
         buy = interval.buy_price + params.import_price_adjustment_pln_kwh
@@ -553,9 +561,25 @@ def optimise_modes(
             objective_pln=None,
             solve_ms=_milliseconds(started),
             solver=type(chosen_solver).__name__,
+            termination_status="solver_error",
+            solver_version=_solver_log_provenance(chosen_solver)[0],
+            configured_time_limit_seconds=_solver_time_limit(chosen_solver),
         )
     problem_status = pulp.LpStatus[problem.status]
     solution_status = pulp.LpSolution[problem.sol_status]
+    solver_version, log_termination, best_bound, gap = _solver_log_provenance(chosen_solver)
+    configured_time_limit = _solver_time_limit(chosen_solver)
+    incumbent_objective = (
+        _optional_expression_value(problem.objective)
+        if problem.sol_status
+        in {pulp.LpSolutionOptimal, pulp.LpSolutionIntegerFeasible}
+        else None
+    )
+    termination_status = log_termination or _termination_status(
+        problem.status,
+        problem.sol_status,
+        configured_time_limit,
+    )
     if (
         problem.status != pulp.LpStatusOptimal
         or problem.sol_status != pulp.LpSolutionOptimal
@@ -576,6 +600,13 @@ def optimise_modes(
             objective_pln=None,
             solve_ms=_milliseconds(started),
             solver=type(chosen_solver).__name__,
+            termination_status=termination_status,
+            solution_status=solution_status,
+            solver_version=solver_version,
+            configured_time_limit_seconds=configured_time_limit,
+            incumbent_objective_pln=incumbent_objective,
+            best_bound_pln=best_bound,
+            gap=gap,
         )
 
     steps: list[ModeStepResult] = []
@@ -650,6 +681,13 @@ def optimise_modes(
         steps=steps,
         solve_ms=_milliseconds(started),
         solver=type(chosen_solver).__name__,
+        termination_status=termination_status,
+        solution_status=solution_status,
+        solver_version=solver_version,
+        configured_time_limit_seconds=configured_time_limit,
+        incumbent_objective_pln=incumbent_objective,
+        best_bound_pln=best_bound,
+        gap=gap,
     )
 
 
@@ -659,18 +697,20 @@ async def optimise_modes_bounded(
     params: ModeOptimiserParams,
 ) -> ModeOptimiseResult:
     """Run the production MILP out of process without blocking the event loop."""
-    solver = pulp.PULP_CBC_CMD(
-        msg=False,
-        timeLimit=SOLVER_TIME_LIMIT_SECONDS,
-        threads=1,
-    )
-    return await asyncio.to_thread(
-        optimise_modes,
-        intervals,
-        soc_start_kwh,
-        params,
-        solver=solver,
-    )
+    with tempfile.NamedTemporaryFile(prefix="pvopti-cbc-", suffix=".log") as log:
+        solver = pulp.PULP_CBC_CMD(
+            msg=False,
+            timeLimit=SOLVER_TIME_LIMIT_SECONDS,
+            threads=1,
+            logPath=log.name,
+        )
+        return await asyncio.to_thread(
+            optimise_modes,
+            intervals,
+            soc_start_kwh,
+            params,
+            solver=solver,
+        )
 
 
 def _zero(name: str, index: int) -> pulp.LpVariable:
@@ -708,6 +748,59 @@ def _value(value: pulp.LpVariable) -> float:
 
 def _milliseconds(started: float) -> float:
     return round((time.perf_counter() - started) * 1000.0, 3)
+
+
+def _solver_time_limit(solver: pulp.LpSolver) -> float | None:
+    value = getattr(solver, "timeLimit", None)
+    return float(value) if isinstance(value, int | float) else None
+
+
+def _optional_expression_value(expression: pulp.LpAffineExpression) -> float | None:
+    value = pulp.value(expression)
+    return float(value) if value is not None else None
+
+
+def _termination_status(
+    problem_status: int,
+    solution_status: int,
+    configured_time_limit: float | None,
+) -> str:
+    if problem_status == pulp.LpStatusInfeasible:
+        return "infeasible"
+    if problem_status == pulp.LpStatusUnbounded:
+        return "unbounded"
+    if solution_status == pulp.LpSolutionOptimal:
+        return "optimal"
+    return "stopped"
+
+
+def _solver_log_provenance(
+    solver: pulp.LpSolver,
+) -> tuple[str | None, str | None, float | None, float | None]:
+    log_path = getattr(solver, "optionsDict", {}).get("logPath")
+    if not isinstance(log_path, str) or not Path(log_path).is_file():
+        return None, None, None, None
+    try:
+        contents = Path(log_path).read_text(errors="replace")
+    except OSError:
+        return None, None, None, None
+
+    version_match = re.search(r"^Version:\s*(\S+)", contents, re.MULTILINE)
+    bound_match = re.search(r"^Lower bound:\s*([-+\d.eE]+)", contents, re.MULTILINE)
+    gap_match = re.search(r"^Gap:\s*([-+\d.eE]+)", contents, re.MULTILINE)
+    termination = None
+    if "Stopped on time limit" in contents:
+        termination = "time_limit"
+    elif "Optimal solution found" in contents:
+        termination = "optimal"
+    elif "Problem is infeasible" in contents:
+        termination = "infeasible"
+    return (
+        version_match.group(1) if version_match else None,
+        termination,
+        float(bound_match.group(1)) if bound_match else None,
+        float(gap_match.group(1)) if gap_match else None,
+    )
 
 
 def _default_solver(msg: bool) -> pulp.LpSolver:

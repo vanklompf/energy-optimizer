@@ -32,7 +32,7 @@ from sqlalchemy import (
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 def utcnow() -> dt.datetime:
@@ -138,6 +138,14 @@ class Run(Base):
     reason: Mapped[str | None] = mapped_column(SAText)
     safety: Mapped[str | None] = mapped_column(SAText)
     solve_ms: Mapped[float | None] = mapped_column(Float)
+    solver_name: Mapped[str | None] = mapped_column(String(64))
+    termination_status: Mapped[str | None] = mapped_column(String(32))
+    solution_status: Mapped[str | None] = mapped_column(String(64))
+    solver_version: Mapped[str | None] = mapped_column(String(64))
+    configured_time_limit_seconds: Mapped[float | None] = mapped_column(Float)
+    incumbent_objective_pln: Mapped[float | None] = mapped_column(Float)
+    best_bound_pln: Mapped[float | None] = mapped_column(Float)
+    gap: Mapped[float | None] = mapped_column(Float)
 
 
 class PlanStep(Base):
@@ -321,6 +329,9 @@ class Store:
             if metadata.version == 2:
                 # Base.metadata.create_all above creates the additive singleton table.
                 metadata.version = 3
+            if metadata.version == 3:
+                _migrate_v3_to_v4(session)
+                metadata.version = 4
             if metadata.version != SCHEMA_VERSION:
                 raise RuntimeError(
                     f"unsupported database schema {metadata.version}; expected {SCHEMA_VERSION}"
@@ -389,6 +400,27 @@ def _migrate_v1_to_v2(session: Session) -> None:
         ),
         {"eta": eta, "capacity": capacity},
     )
+
+
+def _migrate_v3_to_v4(session: Session) -> None:
+    """Add nullable solver provenance without rewriting historical runs."""
+    additions = (
+        "solver_name VARCHAR(64)",
+        "termination_status VARCHAR(32)",
+        "solution_status VARCHAR(64)",
+        "solver_version VARCHAR(64)",
+        "configured_time_limit_seconds FLOAT",
+        "incumbent_objective_pln FLOAT",
+        "best_bound_pln FLOAT",
+        "gap FLOAT",
+    )
+    existing = {row[1] for row in session.execute(text("PRAGMA table_info(runs)")).all()}
+    if not existing:
+        return
+    for definition in additions:
+        column = definition.split()[0]
+        if column not in existing:
+            session.execute(text(f"ALTER TABLE runs ADD COLUMN {definition}"))
 
 def _make_engine(db_path: str, echo: bool = False) -> Engine:
     connect_args = {"check_same_thread": False, "timeout": 30}

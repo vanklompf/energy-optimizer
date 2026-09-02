@@ -138,6 +138,14 @@ def _run_dict(r: Run | None) -> dict | None:
         "horizon_hours": r.horizon_hours,
         "known_price_hours": r.known_price_hours,
         "solve_ms": r.solve_ms,
+        "solver_name": r.solver_name,
+        "termination_status": r.termination_status,
+        "solution_status": r.solution_status,
+        "solver_version": r.solver_version,
+        "configured_time_limit_seconds": r.configured_time_limit_seconds,
+        "incumbent_objective_pln": r.incumbent_objective_pln,
+        "best_bound_pln": r.best_bound_pln,
+        "gap": r.gap,
         "safety": safety,
     }
 

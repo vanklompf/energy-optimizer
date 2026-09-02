@@ -127,12 +127,15 @@ def test_integer_feasible_solution_is_rejected_for_control(monkeypatch) -> None:
         [interval(0)],
         2.0,
         params(),
-        solver=pulp.PULP_CBC_CMD(msg=False),
+        solver=pulp.PULP_CBC_CMD(msg=False, timeLimit=60),
     )
 
     assert result.status == "feasible_timeout"
     assert result.objective_pln is None
     assert result.steps == []
+    assert result.termination_status == "stopped"
+    assert result.solution_status == "Solution Found"
+    assert result.configured_time_limit_seconds == 60.0
 
 
 def test_transition_respects_site_limit_and_reports_shortfall() -> None:
@@ -195,7 +198,7 @@ def test_negative_prices_never_create_import_export_loop() -> None:
         assert not (step.battery_charge_kwh > 1e-6 and step.battery_discharge_kwh > 1e-6)
 
 
-def test_export_respects_reserve_site_and_inverter_limits() -> None:
+def test_export_respects_reserve_and_commissioned_site_limit() -> None:
     result = optimise_modes(
         [interval(0, sell_price=10.0)],
         9.0,
@@ -203,8 +206,22 @@ def test_export_respects_reserve_site_and_inverter_limits() -> None:
     )
     step = result.steps[0]
     assert step.mode is Mode.EXPORT
-    assert step.grid_export_kwh <= 1.5 + 1e-6
+    assert step.grid_export_kwh == pytest.approx(2.0)
     assert step.soc_kwh_end >= 2.0 - 1e-6
+
+
+def test_transition_export_capacity_is_not_reduced_by_inverter_rating() -> None:
+    result = predict_transition(
+        soc_start_kwh=9.0,
+        net_demand_kwh=-3.0,
+        dt_hours=1.0,
+        mode=Mode.EXPORT,
+        commanded_battery_kwh=0.0,
+        params=params(site_export_limit_kw=2.0, inverter_limit_kw=1.5),
+    )
+
+    assert result.grid_export_kwh == pytest.approx(2.0)
+    assert result.spill_kwh == pytest.approx(1.0)
 
 
 def test_recovered_below_reserve_energy_cannot_be_spent_below_reserve() -> None:

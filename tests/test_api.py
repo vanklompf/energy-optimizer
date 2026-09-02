@@ -98,12 +98,28 @@ def test_status_exposes_run_safety_and_forecast_diagnostics(client: TestClient) 
                 known_price_hours=24,
                 status="low_confidence",
                 safety=json.dumps(safety),
+                solver_name="PULP_CBC_CMD",
+                termination_status="time_limit",
+                solution_status="Solution Found",
+                solver_version="2.10.3",
+                configured_time_limit_seconds=60.0,
+                incumbent_objective_pln=1.25,
+                best_bound_pln=1.0,
+                gap=0.2,
             )
         )
 
     run = client.get("/api/status").json()["last_run"]
 
     assert run["safety"] == safety
+    assert run["solver_name"] == "PULP_CBC_CMD"
+    assert run["termination_status"] == "time_limit"
+    assert run["solution_status"] == "Solution Found"
+    assert run["solver_version"] == "2.10.3"
+    assert run["configured_time_limit_seconds"] == 60.0
+    assert run["incumbent_objective_pln"] == 1.25
+    assert run["best_bound_pln"] == 1.0
+    assert run["gap"] == 0.2
 
 
 def test_status_reports_expired_lockout_as_cleared(client: TestClient) -> None:
