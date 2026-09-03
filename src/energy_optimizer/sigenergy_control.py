@@ -347,7 +347,13 @@ class SigenergyController:
 
         self._consecutive_failures = 0
         self._last_direction = ControlDirection.CHARGE
-        return self._commanded(command_id, ControllerState.ACTIVE_CHARGE, mode, t0)
+        return self._commanded(
+            command_id,
+            ControllerState.ACTIVE_CHARGE,
+            mode,
+            t0,
+            commanded_power_kw=charge_limit,
+        )
 
     async def _export_mode(self) -> tuple[str, PhysicalSnapshot]:
         """Choose the export discharge mode from measured PV.
@@ -450,10 +456,22 @@ class SigenergyController:
 
         self._consecutive_failures = 0
         self._last_direction = ControlDirection.DISCHARGE
-        return self._commanded(command_id, ControllerState.ACTIVE_DISCHARGE, mode, t0)
+        return self._commanded(
+            command_id,
+            ControllerState.ACTIVE_DISCHARGE,
+            mode,
+            t0,
+            commanded_power_kw=discharge_limit,
+        )
 
     def _commanded(
-        self, command_id: str, state: ControllerState, mode: str, t0: float
+        self,
+        command_id: str,
+        state: ControllerState,
+        mode: str,
+        t0: float,
+        *,
+        commanded_power_kw: float,
     ) -> SigenergyControlResult:
         return SigenergyControlResult(
             control=ControlResult(
@@ -466,6 +484,7 @@ class SigenergyController:
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
                 failure_reason=None,
                 lockout_reason=None,
+                commanded_power_kw=commanded_power_kw,
             ),
             service_calls=list(self._service_calls),
             ack_results=list(self._ack_results),

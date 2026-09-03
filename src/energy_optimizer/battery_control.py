@@ -68,6 +68,7 @@ class ControlResult:
     latency_ms: float
     failure_reason: str | None
     lockout_reason: str | None
+    commanded_power_kw: float | None = None
 
 
 def require_neutral_before_reversal(

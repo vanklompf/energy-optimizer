@@ -447,13 +447,16 @@ class BatteryMixin:
         until = format_notification_until(
             intent.expiry, now=now, tz=self.settings.tz
         )
+        commanded_power_kw = outcome.control.commanded_power_kw
+        command_summary = (
+            f" issued at {commanded_power_kw:.1f} kW"
+            if commanded_power_kw is not None
+            else " active"
+        )
         await send_battery_notification(
             self.settings,
             title=f"PvOpti: {kind} command active",
-            message=(
-                f"{kind} command issued at {intent.requested_power_kw:.1f} kW "
-                f"until {until}."
-            ),
+            message=f"{kind} command{command_summary} until {until}.",
             tags="battery,arrow_up" if intent.grid_charge else "battery,arrow_down",
         )
         return {"result": "active", "action_id": action_id}

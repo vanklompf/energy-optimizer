@@ -444,6 +444,7 @@ async def test_export_discharge_limit_is_clamped_to_meter_headroom() -> None:
         and data["entity_id"] == settings.battery_control_discharge_limit_entity
     ]
     assert writes[-1]["value"] == 6.0
+    assert result.control.commanded_power_kw == 6.0
 
 
 @pytest.mark.asyncio

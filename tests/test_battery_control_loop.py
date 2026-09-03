@@ -123,6 +123,7 @@ def _seed_active_action(
     *,
     kind: ActionKind,
     status: ActionStatus = ActionStatus.ACTIVE,
+    requested_power_kw: float = 2.0,
 ) -> str:
     start = now.replace(minute=(now.minute // 15) * 15, second=0, microsecond=0)
     with service.store.session() as session:
@@ -133,7 +134,7 @@ def _seed_active_action(
                 interval_end=start + dt.timedelta(minutes=15),
                 source_run_id="run-1",
                 kind=kind,
-                requested_power_kw=2.0,
+                requested_power_kw=requested_power_kw,
                 target_energy_kwh=0.5,
                 cutoff_soc_pct=100.0 if kind is ActionKind.GRID_CHARGE else 15.0,
             ),
@@ -587,6 +588,7 @@ async def test_verified_command_notifies_after_becoming_active(monkeypatch) -> N
                     physical_verified=True,
                     observed_state=SimpleNamespace(value="REMOTE_GRID_CHARGE"),
                     entity_readback={},
+                    commanded_power_kw=2.0,
                     latency_ms=1.0,
                 ),
             )
@@ -611,6 +613,76 @@ async def test_verified_command_notifies_after_becoming_active(monkeypatch) -> N
             "title": "PvOpti: Grid import command active",
             "message": "Grid import command issued at 2.0 kW until 14:15.",
             "tags": "battery,arrow_up",
+        }
+    ]
+
+
+async def test_export_notification_reports_clamped_command_power(monkeypatch) -> None:
+    base = _settings().model_dump()
+    base.update(mode="control", battery_control_enabled=True, ha_token="token")
+    service = _service(Settings.model_construct(**base))
+    now = dt.datetime(2026, 8, 27, 12, 5, tzinfo=dt.UTC)
+    action_id = _seed_active_action(
+        service,
+        now,
+        kind=ActionKind.EXPORT,
+        status=ActionStatus.QUEUED,
+        requested_power_kw=7.2,
+    )
+    with service.store.session() as session:
+        action = session.get(BatteryActionRow, action_id)
+        intent = service._intent_from_action(action)
+
+    async def authorized(*args, **kwargs):
+        return SimpleNamespace(control_authorized=True, control_blockers=[]), {}
+
+    class FakeHa:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args) -> None:
+            return None
+
+    class ClampedController:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def apply_intent(self, *args, **kwargs):
+            return SimpleNamespace(
+                trigger_failure_reason=None,
+                control=SimpleNamespace(
+                    failure_reason=None,
+                    physical_verified=True,
+                    observed_state=SimpleNamespace(value="REMOTE_EXPORT"),
+                    entity_readback={},
+                    commanded_power_kw=6.6,
+                    latency_ms=1.0,
+                ),
+            )
+
+    notifications: list[dict[str, object]] = []
+
+    async def notify(*args, **kwargs) -> None:
+        notifications.append(kwargs)
+
+    monkeypatch.setattr(service, "_evaluate_battery_authorization", authorized)
+    monkeypatch.setattr("energy_optimizer.battery_loop.HaClient", FakeHa)
+    monkeypatch.setattr(
+        "energy_optimizer.sigenergy_control.SigenergyController", ClampedController
+    )
+    monkeypatch.setattr("energy_optimizer.battery_loop.send_battery_notification", notify)
+
+    result = await service._start_action(action_id, intent, 0.0, now, asyncio.Event())
+
+    assert result["result"] == "active"
+    assert notifications == [
+        {
+            "title": "PvOpti: Battery export command active",
+            "message": "Battery export command issued at 6.6 kW until 14:15.",
+            "tags": "battery,arrow_down",
         }
     ]
 
