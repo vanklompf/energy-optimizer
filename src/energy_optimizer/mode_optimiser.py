@@ -249,10 +249,7 @@ def optimise_modes(
     export_mode: list[pulp.LpVariable] = []
     ev_minimum: list[pulp.LpVariable] = []
     ev_opportunistic: list[pulp.LpVariable] = []
-    spill_charge: list[pulp.LpVariable] = []
-    spill_discharge: list[pulp.LpVariable] = []
-    native_limiter: list[pulp.LpVariable | None] = []
-    reserve_available: list[pulp.LpVariable | float] = []
+    reserve_available: list[pulp.LpVariable | pulp.LpAffineExpression | float] = []
 
     def variable(name: str, index: int, upper: float | None = None) -> pulp.LpVariable:
         return pulp.LpVariable(f"{name}_{index}", lowBound=0, upBound=upper)
@@ -300,37 +297,17 @@ def optimise_modes(
             if interval.ev_opportunistic
             else _zero("ev_opportunistic", i)
         )
-        spill_charge.append(variable("spill_charge", i))
-        spill_discharge.append(variable("spill_discharge", i))
-        # EV on/off is chosen before the MILP, so native dispatch is a fixed-load
-        # spill-slack problem. Limiter binaries are kept only for the unused
-        # choose-on-the-fly branch.
-        native_limiter.append(None)
         if i == 0:
             reserve_available.append(max(0.0, soc_start_kwh - params.soc_min_kwh))
+        elif soc_start_kwh >= params.soc_min_kwh:
+            # The operating-reserve constraint keeps this nonnegative throughout
+            # normal operation; no binary is needed for max(0, previous - reserve).
+            reserve_available.append(soc[i - 1] - params.soc_min_kwh)
         else:
             reserve_available.append(variable("reserve_available", i))
 
     salvage = terminal_salvage_price(params, intervals)
-    # Internal, deliberately non-configurable weight that keeps the approximate native
-    # MSC dispatch honest. It must dominate any per-kWh incentive to exploit slack
-    # (prices, salvage, margins, degradation) without becoming a tuning surface.
-    native_penalty = 10.0 + 2.0 * max(
-        [
-            salvage,
-            params.degradation_cost_pln_per_kwh,
-            params.activation_margin_pln_kwh,
-            params.grid_charge_margin_pln_kwh,
-            params.minimum_export_spread_pln_kwh,
-        ]
-        + [
-            abs(interval.buy_price + params.import_price_adjustment_pln_kwh)
-            for interval in intervals
-        ]
-        + [abs(interval.sell_price) for interval in intervals]
-    )
     objective_terms: list[pulp.LpAffineExpression] = []
-    native_penalty_terms: list[pulp.LpAffineExpression] = []
 
     for i, interval in enumerate(intervals):
         dt_h = interval.dt_hours
@@ -376,7 +353,7 @@ def optimise_modes(
         reserve_floor = min(soc_start_kwh, params.soc_min_kwh)
         problem += soc[i] >= reserve_floor, f"operating_reserve_{i}"
         available = reserve_available[i]
-        if i > 0:
+        if i > 0 and soc_start_kwh < params.soc_min_kwh:
             above_reserve = pulp.LpVariable(f"above_reserve_{i}", cat="Binary")
             reserve_gap = previous - params.soc_min_kwh
             problem += available >= reserve_gap
@@ -392,117 +369,76 @@ def optimise_modes(
             <= params.soc_max_kwh + big_m * (1 - grid_charge_mode[i])
         ), f"grid_charge_ceiling_{i}"
 
-        # Aggregate meter balance in local mode.
-        local_exchange = (
+        # The same physical energy balance holds in every mode.
+        problem += (
             grid_import[i]
             - grid_export[i]
-            - net_demand
-            - local_charge[i] / params.eta_charge
-            + local_discharge[i] * params.eta_discharge
-        )
-        problem += local_exchange <= big_m * (1 - local_mode)
-        problem += local_exchange >= -big_m * (1 - local_mode)
+            == net_demand
+            + (local_charge[i] + grid_charge[i]) / params.eta_charge
+            - (local_discharge[i] + export_discharge[i]) * params.eta_discharge
+        ), f"meter_balance_{i}"
 
-        # Spill slacks approximate native MSC when EV load is already fixed. The
-        # limiter-binary branch remains for a choose-on-the-fly EV formulation.
+        # Native dispatch is the minimum of demand/surplus, power and available
+        # energy/headroom. Physical saturation must not become an economic penalty
+        # that rewards switching out of LOCAL_MSC.
         upper_soc = min(params.battery_capacity_kwh, params.soc_max_kwh)
-        limiter = native_limiter[i]
         ev_fixed_on = 1 if interval.ev_minimum or interval.ev_opportunistic else 0
-        ev_states = (0, 1) if limiter is not None else (ev_fixed_on,)
-        for ev_state in ev_states:
-            inactive = (
-                grid_charge_mode[i]
-                + export_mode[i]
-                + (ev_on if ev_state == 0 else 1 - ev_on)
+        inactive = 1 - local_mode
+        fixed_net = interval.load_energy_kwh + ev_energy * ev_fixed_on - interval.pv_energy_kwh
+        limiter = pulp.LpVariable(f"native_limiter_{i}", cat="Binary")
+        problem += limiter <= local_mode
+        if fixed_net >= 0:
+            fixed_discharge = min(
+                fixed_net / params.eta_discharge,
+                params.max_discharge_kw * dt_h,
             )
-            fixed_net = interval.load_energy_kwh + ev_energy * ev_state - interval.pv_energy_kwh
-            if fixed_net >= 0:
-                fixed_discharge = min(
-                    fixed_net / params.eta_discharge,
-                    params.max_discharge_kw * dt_h,
-                )
-                problem += local_charge[i] <= big_m * inactive
-                problem += grid_export[i] <= big_m * inactive
-                problem += local_discharge[i] <= fixed_discharge + big_m * inactive
-                if limiter is None:
-                    problem += (
-                        local_discharge[i]
-                        >= fixed_discharge - spill_discharge[i] - big_m * inactive
-                    )
-                    problem += (
-                        spill_discharge[i]
-                        >= fixed_discharge - available - big_m * inactive
-                    )
-                else:
-                    problem += (
-                        local_discharge[i]
-                        >= fixed_discharge
-                        - big_m * (1 - limiter)
-                        - big_m * inactive
-                    )
-                    problem += (
-                        local_discharge[i]
-                        >= available - big_m * limiter - big_m * inactive
-                    )
-            else:
-                fixed_charge = min(
-                    -fixed_net * params.eta_charge,
-                    params.max_charge_kw * dt_h,
-                )
-                problem += local_discharge[i] <= big_m * inactive
-                problem += grid_import[i] <= big_m * inactive
-                problem += local_charge[i] <= fixed_charge + big_m * inactive
-                if limiter is None:
-                    problem += (
-                        local_charge[i]
-                        >= fixed_charge - spill_charge[i] - big_m * inactive
-                    )
-                    problem += (
-                        spill_charge[i]
-                        >= previous + fixed_charge - upper_soc - big_m * inactive
-                    )
-                else:
-                    problem += (
-                        local_charge[i]
-                        >= fixed_charge
-                        - big_m * (1 - limiter)
-                        - big_m * inactive
-                    )
-                    problem += (
-                        local_charge[i]
-                        >= upper_soc - previous - big_m * limiter - big_m * inactive
-                    )
+            problem += local_charge[i] == 0
+            problem += grid_export[i] <= params.site_export_limit_kw * dt_h * inactive
+            problem += local_discharge[i] <= fixed_discharge
+            problem += (
+                local_discharge[i]
+                >= fixed_discharge * (local_mode + limiter - 1)
+            )
+            problem += (
+                local_discharge[i]
+                >= available
+                - max(0.0, max(upper_soc, soc_start_kwh) - params.soc_min_kwh)
+                * (limiter + inactive)
+            )
+        else:
+            fixed_charge = min(
+                -fixed_net * params.eta_charge,
+                params.max_charge_kw * dt_h,
+            )
+            problem += local_discharge[i] == 0
+            problem += grid_import[i] <= params.site_import_limit_kw * dt_h * inactive
+            problem += local_charge[i] <= fixed_charge
+            problem += (
+                local_charge[i] >= fixed_charge * (local_mode + limiter - 1)
+            )
+            problem += (
+                local_charge[i]
+                >= upper_soc - previous - (upper_soc - reserve_floor) * (limiter + inactive)
+            )
 
         # Grid charging is permitted only when current PV does not create a site surplus.
-        grid_charge_exchange = (
-            grid_import[i]
-            - net_demand
-            - grid_charge[i] / params.eta_charge
+        problem += (
+            grid_export[i] <= params.site_export_limit_kw * dt_h * (1 - grid_charge_mode[i])
         )
-        problem += grid_export[i] <= big_m * (1 - grid_charge_mode[i])
         problem += (
             grid_import[i]
             >= params.minimum_meter_effect_power_kw * dt_h * grid_charge_mode[i]
         )
-        problem += grid_charge_exchange <= big_m * (1 - grid_charge_mode[i])
-        problem += grid_charge_exchange >= -big_m * (1 - grid_charge_mode[i])
         if interval.pv_energy_kwh > interval.load_energy_kwh + 1e-9:
             problem += grid_charge_mode[i] <= ev_on
 
         # Export command energy is total battery-side discharge. It first supplies net
         # site demand, then produces meter export, matching the physical controller.
-        export_exchange = (
-            grid_export[i]
-            - export_discharge[i] * params.eta_discharge
-            + net_demand
-        )
-        problem += grid_import[i] <= big_m * (1 - export_mode[i])
+        problem += grid_import[i] <= params.site_import_limit_kw * dt_h * (1 - export_mode[i])
         problem += (
             grid_export[i]
             >= params.minimum_meter_effect_power_kw * dt_h * export_mode[i]
         )
-        problem += export_exchange <= big_m * (1 - export_mode[i])
-        problem += export_exchange >= -big_m * (1 - export_mode[i])
 
         problem += ev_minimum[i] + ev_opportunistic[i] <= 1
         problem += (
@@ -531,11 +467,6 @@ def optimise_modes(
                 * params.ev_early_start_value_pln_per_hour,
             ]
         )
-        if limiter is None:
-            native_penalty_terms.append(
-                native_penalty * (spill_charge[i] + spill_discharge[i])
-            )
-
     assigned_minimum = sum(1 for interval in intervals if interval.ev_minimum)
     assigned_opportunistic = sum(1 for interval in intervals if interval.ev_opportunistic)
     problem += pulp.lpSum(ev_minimum) == assigned_minimum, "ev_minimum_slots"
@@ -549,7 +480,7 @@ def optimise_modes(
     if salvage and not params.preserve_terminal_soc:
         objective_terms.append(-soc[-1] * salvage)
     economic_objective = pulp.lpSum(objective_terms)
-    problem += economic_objective + pulp.lpSum(native_penalty_terms)
+    problem += economic_objective
 
     chosen_solver = solver or _default_solver(msg)
     try:

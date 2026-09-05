@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import math
 import threading
 
@@ -79,7 +80,7 @@ def test_native_transition_discharges_only_to_operating_reserve() -> None:
     assert result.grid_import_kwh == pytest.approx(5.0 - math.sqrt(0.9))
 
 
-def test_native_spill_penalty_is_not_reported_as_economic_cost() -> None:
+def test_native_saturation_is_not_an_economic_cost() -> None:
     result = optimise_modes(
         [interval(0, pv_energy_kwh=5.0, price_is_real=False)],
         9.8,
@@ -88,6 +89,111 @@ def test_native_spill_penalty_is_not_reported_as_economic_cost() -> None:
     assert result.status == "optimal"
     assert result.steps[0].mode is Mode.LOCAL_MSC
     assert result.objective_pln == pytest.approx(result.steps[0].expected_cost_pln)
+
+
+@pytest.mark.parametrize("sell_price", [0.0, -1.0])
+def test_full_battery_does_not_export_to_avoid_native_saturation(sell_price: float) -> None:
+    result = optimise_modes(
+        [interval(0, pv_energy_kwh=1.0, sell_price=sell_price)],
+        9.8,
+        params(eta_charge=1.0, eta_discharge=1.0),
+        solver=pulp.PULP_CBC_CMD(msg=False, timeLimit=10),
+    )
+
+    assert result.status == "optimal"
+    assert result.steps[0].mode is Mode.LOCAL_MSC
+    assert result.steps[0].battery_discharge_kwh == 0.0
+    assert result.steps[0].grid_export_kwh == pytest.approx(1.0)
+    assert result.objective_pln == pytest.approx(-sell_price)
+    assert result.incumbent_objective_pln == pytest.approx(result.objective_pln)
+
+
+def test_empty_battery_does_not_charge_to_avoid_native_shortfall() -> None:
+    result = optimise_modes(
+        [interval(0, load_energy_kwh=1.0, sell_price=0.0), interval(1, sell_price=0.0)],
+        2.0,
+        params(eta_charge=1.0, eta_discharge=1.0),
+        solver=pulp.PULP_CBC_CMD(msg=False, timeLimit=10),
+    )
+
+    assert result.status == "optimal"
+    assert all(step.mode is Mode.LOCAL_MSC for step in result.steps)
+    assert result.steps[-1].soc_kwh_end == pytest.approx(2.0)
+    assert result.objective_pln == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("soc_start_kwh", [1.0, 2.0, 5.0, 9.8])
+@pytest.mark.parametrize("buy_price,sell_price", [(-2.0, -3.0), (5.0, 4.0)])
+def test_local_dispatch_matches_native_transition_regardless_of_prices(
+    soc_start_kwh: float, buy_price: float, sell_price: float
+) -> None:
+    inputs = [
+        interval(
+            i,
+            load_energy_kwh=load,
+            pv_energy_kwh=pv,
+            buy_price=buy_price,
+            sell_price=sell_price,
+        )
+        for i, (load, pv) in enumerate([(2.0, 0.0), (0.0, 7.0), (0.0, 7.0), (7.0, 0.0)])
+    ]
+    p = params(grid_charge_enabled=False, export_enabled=False)
+    result = optimise_modes(inputs, soc_start_kwh, p)
+
+    assert result.status == "optimal"
+    soc = soc_start_kwh
+    for input_step, step in zip(inputs, result.steps, strict=True):
+        native = predict_transition(
+            soc_start_kwh=soc,
+            net_demand_kwh=input_step.load_energy_kwh - input_step.pv_energy_kwh,
+            dt_hours=input_step.dt_hours,
+            mode=Mode.LOCAL_MSC,
+            commanded_battery_kwh=0.0,
+            params=p,
+        )
+        assert step.battery_charge_kwh == pytest.approx(native.battery_charge_kwh, abs=1e-6)
+        assert step.battery_discharge_kwh == pytest.approx(native.battery_discharge_kwh, abs=1e-6)
+        assert step.grid_import_kwh == pytest.approx(native.grid_import_kwh, abs=1e-6)
+        assert step.grid_export_kwh == pytest.approx(native.grid_export_kwh, abs=1e-6)
+        assert step.soc_kwh_end == pytest.approx(native.soc_kwh_end, abs=1e-6)
+        soc = native.soc_kwh_end
+
+
+async def test_daily_plan_with_production_solver_matches_native_dispatch() -> None:
+    start = dt.datetime(2026, 8, 1, tzinfo=dt.UTC)
+    inputs = [
+        ModeIntervalInput(
+            interval_start=(start + dt.timedelta(minutes=15 * i)).isoformat(),
+            dt_hours=0.25,
+            pv_energy_kwh=max(0.0, math.sin(math.pi * (i / 4 - 6) / 12)) * 1.5,
+            load_energy_kwh=0.25 if i < 68 else 0.5,
+            buy_price=0.3 if i < 24 else 1.5 if 68 <= i < 84 else 0.8,
+            sell_price=1.0 if 68 <= i < 84 else 0.1,
+        )
+        for i in range(96)
+    ]
+    p = params(terminal_soc_salvage_auto=True, fixed_activation_cost_pln=0.05)
+
+    result = await optimise_modes_bounded(inputs, 5.0, p)
+
+    assert result.status == "optimal"
+    assert len(result.steps) == len(inputs)
+    soc = 5.0
+    for input_step, step in zip(inputs, result.steps, strict=True):
+        physical = predict_transition(
+            soc_start_kwh=soc,
+            net_demand_kwh=input_step.load_energy_kwh - input_step.pv_energy_kwh,
+            dt_hours=input_step.dt_hours,
+            mode=step.mode,
+            commanded_battery_kwh=step.commanded_battery_kwh,
+            params=p,
+        )
+        assert step.battery_charge_kwh == pytest.approx(physical.battery_charge_kwh, abs=1e-5)
+        assert step.battery_discharge_kwh == pytest.approx(physical.battery_discharge_kwh, abs=1e-5)
+        assert step.grid_import_kwh == pytest.approx(physical.grid_import_kwh, abs=1e-5)
+        assert step.grid_export_kwh == pytest.approx(physical.grid_export_kwh, abs=1e-5)
+        assert step.soc_kwh_end == pytest.approx(physical.soc_kwh_end, abs=1e-5)
+        soc = physical.soc_kwh_end
 
 
 async def test_bounded_solver_keeps_event_loop_responsive(monkeypatch) -> None:
