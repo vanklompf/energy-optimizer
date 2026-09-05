@@ -634,10 +634,17 @@ class BatteryMixin:
         grid_telemetry_fresh = (
             states.get(ENTITY_GRID_IMPORT_POWER) is not None
             and grid_export_state is not None
-            and _state_age_seconds(states[ENTITY_GRID_IMPORT_POWER], checked_at)
-            <= self.settings.battery_control_max_telemetry_age_seconds
-            and _state_age_seconds(grid_export_state, checked_at)
-            <= self.settings.battery_control_max_telemetry_age_seconds
+            # HA may not update an unchanged zero on the unused grid direction.
+            and (
+                grid_import <= deadband
+                or _state_age_seconds(states[ENTITY_GRID_IMPORT_POWER], checked_at)
+                <= self.settings.battery_control_max_telemetry_age_seconds
+            )
+            and (
+                grid_export <= deadband
+                or _state_age_seconds(grid_export_state, checked_at)
+                <= self.settings.battery_control_max_telemetry_age_seconds
+            )
         )
         saturation_telemetry_fresh = (
             grid_export_state is not None
@@ -666,7 +673,8 @@ class BatteryMixin:
             and grid_import <= capabilities.grid_import_limit_kw
         )
         flow_invalid = (
-            battery_effect_missing
+            not grid_telemetry_fresh
+            or battery_effect_missing
             or meter_effect_missing
             or opposite_grid_flow
             or site_limit_exceeded

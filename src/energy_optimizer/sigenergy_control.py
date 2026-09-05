@@ -529,6 +529,11 @@ class SigenergyController:
             )
             evidence["standby_ack"] = standby.status.value
             if standby.status not in {AckStatus.ACKNOWLEDGED, AckStatus.IDEMPOTENT_NOOP}:
+                # Stop remote actuation even when Standby cannot be verified.
+                off = await self._tracked_switch(
+                    self.remote_switch, False, cancel_event=cancel_event
+                )
+                evidence["remote_off_ack"] = off.status.value
                 return self._fallback_incomplete(
                     command_id,
                     reason,

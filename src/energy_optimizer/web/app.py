@@ -150,7 +150,9 @@ def _mount_spa(app: FastAPI) -> None:
 
         @app.get("/{full_path:path}")
         def spa_fallback(full_path: str) -> FileResponse:
-            candidate = STATIC_DIR / full_path
+            candidate = (STATIC_DIR / full_path).resolve()
+            if not candidate.is_relative_to(STATIC_DIR.resolve()):
+                raise HTTPException(status_code=404, detail="Not Found")
             if candidate.is_file():
                 return FileResponse(candidate)
             return FileResponse(STATIC_DIR / "index.html")

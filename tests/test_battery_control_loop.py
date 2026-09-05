@@ -832,10 +832,31 @@ async def test_grid_charge_without_live_import_headroom_is_cancelled_before_entr
 
 
 @pytest.mark.parametrize(
-    "kind,battery_kw,grid_import_kw,grid_export_kw,state_age_seconds,expected_reason",
+    "kind,battery_kw,grid_import_kw,grid_export_kw,state_age_seconds,"
+    "frozen_grid_entity,expected_reason",
     [
-        (ActionKind.EXPORT, -2.0, 0.5, 1.0, 0, "monitor_grid_flow_invalid"),
-        (ActionKind.GRID_CHARGE, 2.0, 2.4, 0.0, 121, "monitor_telemetry_stale"),
+        (ActionKind.EXPORT, -2.0, 0.5, 1.0, 0, None, "monitor_grid_flow_invalid"),
+        (ActionKind.GRID_CHARGE, 2.0, 2.4, 0.0, 121, None, "monitor_telemetry_stale"),
+        (
+            ActionKind.GRID_CHARGE,
+            2.0,
+            2.4,
+            0.0,
+            0,
+            ENTITY_GRID_IMPORT_POWER,
+            "monitor_grid_flow_invalid",
+        ),
+        (
+            ActionKind.EXPORT,
+            -2.0,
+            0.0,
+            1.5,
+            0,
+            ENTITY_GRID_EXPORT_POWER,
+            "monitor_grid_flow_invalid",
+        ),
+        (ActionKind.GRID_CHARGE, 2.0, 2.4, 0.0, 0, ENTITY_GRID_EXPORT_POWER, None),
+        (ActionKind.EXPORT, -2.0, 0.0, 1.5, 0, ENTITY_GRID_IMPORT_POWER, None),
     ],
 )
 async def test_active_monitor_restores_local_on_invalid_or_stale_grid_evidence(
@@ -845,7 +866,8 @@ async def test_active_monitor_restores_local_on_invalid_or_stale_grid_evidence(
     grid_import_kw: float,
     grid_export_kw: float,
     state_age_seconds: int,
-    expected_reason: str,
+    frozen_grid_entity: str | None,
+    expected_reason: str | None,
 ) -> None:
     base = _settings().model_dump()
     base.update(mode="control", battery_control_enabled=True, ha_token="token")
@@ -882,7 +904,13 @@ async def test_active_monitor_restores_local_on_invalid_or_stale_grid_evidence(
                 settings.battery_control_mode_select_entity: selected_mode,
             }
             return {
-                entity_id: _state(entity_id, values[entity_id], state_at)
+                entity_id: _state(
+                    entity_id,
+                    values[entity_id],
+                    now - dt.timedelta(seconds=121)
+                    if entity_id == frozen_grid_entity
+                    else state_at,
+                )
                 for entity_id in entity_ids
             }
 
@@ -905,6 +933,13 @@ async def test_active_monitor_restores_local_on_invalid_or_stale_grid_evidence(
     )
 
     result = await service.control_battery(now)
+
+    if expected_reason is None:
+        assert result["result"] == "active"
+        with service.store.session() as session:
+            action = session.get(BatteryActionRow, action_id)
+            assert action.status == ActionStatus.ACTIVE.value
+        return
 
     assert result["result"] == "failed"
     assert result["reason"] == expected_reason
@@ -929,6 +964,10 @@ async def test_active_monitor_restores_local_on_invalid_or_stale_grid_evidence(
             assert evidence["predicate"]["flow_invalid"] is True
             assert evidence["predicate"]["pv_saturation"] is False
             assert evidence["predicate"]["unsafe_grid_flow"] is True
+            if frozen_grid_entity is not None:
+                assert evidence["predicate"]["grid_telemetry_fresh"] is False
+                assert evidence["predicate"]["battery_effect_missing"] is False
+                assert evidence["predicate"]["meter_effect_missing"] is False
 
 
 async def test_active_monitor_cancels_export_absorbed_by_site_load(monkeypatch) -> None:

@@ -812,6 +812,45 @@ async def test_fallback_turns_remote_ems_off() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "off_status",
+    [AckStatus.ACKNOWLEDGED, AckStatus.UNACKNOWLEDGED, AckStatus.TRANSPORT_FAILURE],
+)
+async def test_fallback_standby_ack_failure_attempts_off_but_remains_unverified(
+    off_status: AckStatus,
+) -> None:
+    settings = _settings()
+    ha = _armed_ha(settings, remote="on")
+    ha.select_ack = AckStatus.UNACKNOWLEDGED
+    ha.switch_ack = off_status
+    controller = SigenergyController(ha, settings)  # type: ignore[arg-type]
+    cancelled = asyncio.Event()
+    cancelled.set()
+
+    result = await controller.fallback("test", cancel_event=cancelled)
+
+    assert result.service_calls == ha.calls == [
+        (
+            "select",
+            "select_option",
+            {"entity_id": settings.battery_control_mode_select_entity, "option": "Standby"},
+        ),
+        ("switch", "turn_off", {"entity_id": settings.battery_control_remote_ems_switch_entity}),
+    ]
+    assert [ack.status for ack in result.ack_results] == [
+        AckStatus.UNACKNOWLEDGED,
+        off_status,
+    ]
+    assert result.control.entity_readback["remote_off_ack"] == off_status.value
+    assert result.control.entity_readback["fallback_verified"] == "false"
+    assert result.control.physical_verified is False
+    assert result.control.failure_reason == "fallback_standby_unacknowledged"
+    assert result.control.observed_state == ControllerState.LOCKOUT
+    assert result.control.retries == 1
+    assert result.lockout is True
+
+
+@pytest.mark.asyncio
 async def test_fallback_verified_requires_restores_and_local_behavior() -> None:
     settings = _settings()
     ha = FakeHa(

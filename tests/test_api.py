@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -32,6 +33,46 @@ def test_healthz(client: TestClient) -> None:
     resp = client.get("/healthz")
     assert resp.status_code == 200
     assert resp.json()["status"] == "ok"
+
+
+@pytest.mark.parametrize(
+    ("path", "status", "body"),
+    [
+        ("/%2e%2e/static-private/secret.txt", 404, '{"detail":"Not Found"}'),
+        ("/%2e%2e/static-private/missing.txt", 404, '{"detail":"Not Found"}'),
+        ("/linked.txt", 404, '{"detail":"Not Found"}'),
+        ("/public.txt", 200, "public file"),
+        ("/assets/app.js", 200, "static asset"),
+        ("/", 200, "<html>SPA</html>"),
+        ("/dashboard/history", 200, "<html>SPA</html>"),
+    ],
+)
+def test_spa_path_containment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settings: Settings,
+    path: str,
+    status: int,
+    body: str,
+) -> None:
+    static = tmp_path / "static"
+    (static / "assets").mkdir(parents=True)
+    (static / "index.html").write_text("<html>SPA</html>", encoding="utf-8")
+    (static / "public.txt").write_text("public file", encoding="utf-8")
+    (static / "assets" / "app.js").write_text("static asset", encoding="utf-8")
+    outside = tmp_path / "static-private"
+    outside.mkdir()
+    secret = outside / "secret.txt"
+    secret.write_text("private secret", encoding="utf-8")
+    (static / "linked.txt").symlink_to(secret)
+    monkeypatch.setattr("energy_optimizer.web.app.STATIC_DIR", static)
+    app = create_app(settings, run_scheduler=False)
+
+    with TestClient(app) as client:
+        response = client.get(path)
+
+    assert response.status_code == status
+    assert response.text == body
 
 
 def test_status_empty(client: TestClient) -> None:
