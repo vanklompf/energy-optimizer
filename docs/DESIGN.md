@@ -142,6 +142,9 @@ measured SoC. Each interval selects `LOCAL_MSC`, `GRID_CHARGE`, or `EXPORT`, plu
 exceptional battery-side command and optional EV slot. It predicts only aggregate
 battery and grid energy. A pure transition approximates native MSC by charging forecast
 surplus and serving forecast deficit down to the operating reserve.
+The MILP enforces that same native dispatch with physical constraints, not an
+objective penalty: a full battery or exhausted reserve is normal, not a reason
+to enter Remote EMS.
 
 Objective (minimise): grid import cost - export revenue + battery-throughput
 degradation and exceptional-action margins - terminal stored-energy value. One-way
@@ -207,7 +210,10 @@ good state — not to act as a certified safety system.
   not an HTTP 200 or a displayed `0.0`.
 - **Independent OFF-only watchdog.** A heartbeat-driven HA fallback can force the
   inverter back to local control if the app stops; it can only turn Remote EMS
-  *off*, never on.
+  *off*, never on. Ordinary fallback and HA startup share an OFF-first restore
+  loop that retries service failures until local defaults read back. The fallback
+  latch blocks economic reentry, not restoration retries; only a fresh heartbeat
+  after restoration and with both guards idle can clear it.
 - **Single-owner lease.** Only one controller instance may actuate at a time.
 - **Fail-closed on stale inputs.** Missing/stale telemetry, SoC, prices, or plan
   → no economic actuation (fallback only).
