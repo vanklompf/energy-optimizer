@@ -51,6 +51,8 @@ from .store import (
 )
 from .watchdog import watchdog_health_from_ha
 
+WatchdogHealth = tuple[bool, str]
+
 logger = logging.getLogger(__name__)
 
 
@@ -64,6 +66,8 @@ class BatteryMixin:
     _battery_lease_healthy: bool
     _last_battery_cycle_at: dt.datetime | None
     _mqtt: MqttPublisher | None
+    _planning_in_progress: bool
+    _watchdog_observation: tuple[dt.datetime, WatchdogHealth] | None = None
 
     @property
     def effective_capabilities(self) -> EffectiveCapabilities:
@@ -95,6 +99,8 @@ class BatteryMixin:
         from .safety import select_current_interval
 
         now = now or utcnow()
+        if self._planning_in_progress:
+            raise ValueError("planning in progress")
         with self.store.session() as session:
             run = session.execute(
                 select(Run)
@@ -149,8 +155,8 @@ class BatteryMixin:
     async def control_battery(
         self, now: dt.datetime | None = None, *, force_fallback: bool = False
     ) -> dict[str, object]:
-        now = now or utcnow()
         async with self._battery_control_lock:
+            now = now or utcnow()
             lease = self._start_battery_lease()
             if lease is None:
                 return {"result": "lease_conflict"}
@@ -248,6 +254,8 @@ class BatteryMixin:
         if status is ActionStatus.QUEUED:
             if now >= _aware(action.interval_end):
                 return self._cancel_queued_action(action_id, "expired_before_start")
+            if self._planning_in_progress:
+                return {"result": "planning_in_progress", "action_id": action_id}
             intent = self._intent_from_action(action)
             with self.store.session() as session:
                 run = session.get(Run, action.source_run_id)
@@ -323,6 +331,19 @@ class BatteryMixin:
             return self._cancel_queued_action(action_id, "lease_lost_before_start")
         if checked_at >= intent.expiry:
             return self._cancel_queued_action(action_id, "expired_before_start")
+        with self.store.session() as session:
+            latest = session.execute(
+                select(Run).order_by(Run.ts.desc()).limit(1)
+            ).scalar_one_or_none()
+        if (
+            self._planning_in_progress or latest is None
+            or latest.run_id != intent.source_run_id or latest.status != "ok"
+        ):
+            return self._cancel_queued_action(action_id, "source_plan_superseded")
+        if plan_age + (checked_at - now).total_seconds() > (
+            self.settings.battery_control_max_plan_age_seconds
+        ):
+            return self._cancel_queued_action(action_id, "plan_stale")
         with self.store.session() as session:
             if not transition(
                 session,
@@ -1168,7 +1189,17 @@ class BatteryMixin:
         if self._mqtt is not None:
             self._mqtt.publish_battery_heartbeat(payload)
 
-    async def _watchdog_health(self, now: dt.datetime) -> tuple[bool, str]:
+    async def _watchdog_health(self, now: dt.datetime) -> WatchdogHealth:
+        observed_at = utcnow()
+        result = (False, "watchdog_health_unavailable")
+        try:
+            result = await self._read_watchdog_health(now)
+            return result
+        finally:
+            self._watchdog_observation = (observed_at, result)
+
+    async def _read_watchdog_health(self, now: dt.datetime) -> WatchdogHealth:
+        started = time.monotonic()
         s = self.settings
         if not (
             s.ha_token
@@ -1189,7 +1220,7 @@ class BatteryMixin:
         return watchdog_health_from_ha(
             states.get(s.battery_control_watchdog_health_entity),
             states.get(s.battery_control_watchdog_ack_entity),
-            now=now,
+            now=now + dt.timedelta(seconds=time.monotonic() - started),
             timezone=s.tz,
             expiry_seconds=s.battery_control_heartbeat_expiry_seconds,
         )
@@ -1207,6 +1238,11 @@ class BatteryMixin:
     ) -> tuple[SafetyReport, dict[str, object]]:
         from .control_store import expire_lockout_if_due, is_locked_out
 
+        started = time.monotonic()
+        watchdog_healthy, watchdog_reason = await self._watchdog_health(now)
+        elapsed = time.monotonic() - started
+        now += dt.timedelta(seconds=elapsed)
+        plan_age += elapsed
         blockers: list[str] = []
         blockers.extend(self.capability_control_blockers)
         s = self.settings
@@ -1282,7 +1318,6 @@ class BatteryMixin:
             blockers.append("grid_charge_disabled")
         if intent.export and not s.battery_export_enabled:
             blockers.append("export_disabled")
-        watchdog_healthy, watchdog_reason = await self._watchdog_health(now)
         if not watchdog_healthy:
             blockers.append("watchdog_unhealthy")
         with self.store.session() as session:

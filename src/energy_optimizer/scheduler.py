@@ -16,7 +16,6 @@ kills the scheduler.
 from __future__ import annotations
 
 import asyncio
-import datetime as dt
 import logging
 import time
 
@@ -94,12 +93,7 @@ def build_scheduler(service: Service) -> AsyncIOScheduler:
                 logger.exception("%s battery control exception fallback failed", context)
 
     async def _battery_control() -> None:
-        local_now = dt.datetime.now(tz=dt.UTC)
-        if local_now.minute % service.settings.step_minutes == 0 and local_now.second < 2:
-            # The optimiser is due at the same instant; let its fresh-plan pipeline lead.
-            await asyncio.sleep(0.05)
-        async with plan_pipeline_lock:
-            await _run_battery_control("control_job")
+        await _run_battery_control("control_job")
 
     async def _battery_heartbeat() -> None:
         try:
@@ -108,44 +102,36 @@ def build_scheduler(service: Service) -> AsyncIOScheduler:
             logger.exception("battery heartbeat job failed")
 
     async def _optimise() -> None:
-        async with plan_pipeline_lock, ev_pipeline_lock:
-            failed = False
-            try:
-                await service.collect_ev_telemetry()
-                await service.run_optimise()
-            except Exception:  # pragma: no cover
-                failed = True
-                logger.exception("run_optimise job failed; attempting fail-safe control")
-            try:
-                if failed:
-                    await service.control_ev_charging(force_off=True)
-                else:
-                    await service.control_ev_charging()
-            except Exception:  # pragma: no cover
-                logger.exception("post-optimise EV control failed")
-            if not failed:
-                await _run_battery_control("post_optimise")
+        await _plan(bootstrap=False)
 
     async def _bootstrap() -> None:
-        async with plan_pipeline_lock, ev_pipeline_lock:
-            failed = False
-            try:
+        await _plan(bootstrap=True)
+
+    async def _plan(*, bootstrap: bool) -> None:
+        async def prepare() -> None:
+            if bootstrap:
                 await service.bootstrap()
                 await service.collect_telemetry()
+            async with ev_pipeline_lock:
                 await service.collect_ev_telemetry()
-                await service.run_optimise()
+
+        failed = False
+        async with plan_pipeline_lock:
+            try:
+                await service.run_optimise(prepare=prepare)
             except Exception:  # pragma: no cover
                 failed = True
-                logger.exception("bootstrap job failed; attempting fail-safe control")
+                logger.exception("planning job failed; attempting fail-safe control")
+        async with ev_pipeline_lock:
             try:
                 if failed:
                     await service.control_ev_charging(force_off=True)
                 else:
                     await service.control_ev_charging()
             except Exception:  # pragma: no cover
-                logger.exception("post-bootstrap EV control failed")
-            if not failed:
-                await _run_battery_control("post_bootstrap")
+                logger.exception("post-plan EV control failed")
+        if not failed:
+            await _run_battery_control("post_bootstrap" if bootstrap else "post_optimise")
 
     # One-shot backfill at startup (no trigger => runs once, immediately) so calibration
     # and the price chart have history right away rather than only after live collection.

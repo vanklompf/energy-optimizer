@@ -68,7 +68,8 @@ async def test_startup_and_optimise_refresh_ev_before_planning_and_control() -> 
         async def collect_ev_telemetry(self):
             calls.append("ev")
 
-        async def run_optimise(self):
+        async def run_optimise(self, *, prepare):
+            await prepare()
             calls.append("optimise")
 
         async def control_ev_charging(self):
@@ -123,7 +124,7 @@ async def test_meter_refresh_runs_even_when_price_refresh_fails() -> None:
     assert calls == ["prices", "meter"]
 
 
-async def test_ev_control_waits_for_in_progress_optimisation_pipeline() -> None:
+async def test_ev_control_runs_during_in_progress_optimisation_pipeline() -> None:
     calls: list[str] = []
     optimise_started = asyncio.Event()
     release_optimise = asyncio.Event()
@@ -134,7 +135,8 @@ async def test_ev_control_waits_for_in_progress_optimisation_pipeline() -> None:
         async def collect_ev_telemetry(self):
             calls.append("ev")
 
-        async def run_optimise(self):
+        async def run_optimise(self, *, prepare):
+            await prepare()
             calls.append("optimise")
             optimise_started.set()
             await release_optimise.wait()
@@ -152,16 +154,16 @@ async def test_ev_control_waits_for_in_progress_optimisation_pipeline() -> None:
     optimise_task = asyncio.create_task(scheduler.get_job("optimise").func())
     await optimise_started.wait()
     control_task = asyncio.create_task(scheduler.get_job("ev_control").func())
-    await asyncio.sleep(0)
+    await asyncio.wait_for(control_task, 1)
 
-    assert calls == ["ev", "optimise"]
+    assert calls == ["ev", "optimise", "ev", "control"]
 
     release_optimise.set()
     await asyncio.gather(optimise_task, control_task)
-    assert calls == ["ev", "optimise", "control", "battery", "ev", "control"]
+    assert calls == ["ev", "optimise", "ev", "control", "control", "battery"]
 
 
-async def test_battery_control_waits_for_in_progress_optimisation_pipeline() -> None:
+async def test_battery_control_runs_during_in_progress_optimisation_pipeline() -> None:
     calls: list[str] = []
     optimise_started = asyncio.Event()
     release_optimise = asyncio.Event()
@@ -172,7 +174,8 @@ async def test_battery_control_waits_for_in_progress_optimisation_pipeline() -> 
         async def collect_ev_telemetry(self):
             calls.append("ev")
 
-        async def run_optimise(self):
+        async def run_optimise(self, *, prepare):
+            await prepare()
             calls.append("optimise")
             optimise_started.set()
             await release_optimise.wait()
@@ -190,13 +193,13 @@ async def test_battery_control_waits_for_in_progress_optimisation_pipeline() -> 
     optimise_task = asyncio.create_task(scheduler.get_job("optimise").func())
     await optimise_started.wait()
     battery_task = asyncio.create_task(scheduler.get_job("battery_control").func())
-    await asyncio.sleep(0)
+    await asyncio.wait_for(battery_task, 1)
 
-    assert calls == ["ev", "optimise"]
+    assert calls == ["ev", "optimise", "battery"]
 
     release_optimise.set()
     await asyncio.gather(optimise_task, battery_task)
-    assert calls == ["ev", "optimise", "ev_control", "battery", "battery"]
+    assert calls == ["ev", "optimise", "battery", "ev_control", "battery"]
 
 
 async def test_ev_control_still_attempts_fail_safe_control_when_collection_fails() -> None:
@@ -218,7 +221,8 @@ async def test_ev_control_still_attempts_fail_safe_control_when_collection_fails
         async def fallback_battery(self, reason: str, command_id=None):
             calls.append(f"battery_fallback:{reason}")
 
-        async def run_optimise(self):
+        async def run_optimise(self, *, prepare):
+            await prepare()
             calls.append("optimise")
 
     scheduler = build_scheduler(FakeService())  # type: ignore[arg-type]
@@ -240,7 +244,8 @@ async def test_optimise_failure_does_not_write_battery_while_local() -> None:
         async def collect_ev_telemetry(self):
             calls.append("ev")
 
-        async def run_optimise(self):
+        async def run_optimise(self, *, prepare):
+            await prepare()
             calls.append("optimise")
             raise RuntimeError("solver boom")
 

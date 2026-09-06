@@ -322,7 +322,10 @@ async def test_failed_local_restore_persists_recovery_and_retries(monkeypatch) -
         assert session.get(ControllerStateRow, "current").state == "RECOVERY_REQUIRED"
 
 
-async def test_expired_active_action_finishes_only_after_verified_local(monkeypatch) -> None:
+@pytest.mark.parametrize("planning_state", ["idle", "paused", "failed"])
+async def test_expired_active_action_finishes_only_after_verified_local(
+    monkeypatch, planning_state
+) -> None:
     values = _settings().model_dump()
     values.update(mode="control", battery_control_enabled=True, ha_token="token")
     settings = Settings.model_construct(**values)
@@ -402,7 +405,31 @@ async def test_expired_active_action_finishes_only_after_verified_local(monkeypa
         "energy_optimizer.sigenergy_control.SigenergyController", VerifiedController
     )
 
-    result = await service.control_battery(now)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def prepare():
+        entered.set()
+        await release.wait()
+        raise RuntimeError("forecast unavailable")
+
+    planning = None
+    if planning_state != "idle":
+        planning = asyncio.create_task(service.run_optimise(prepare=prepare))
+        await asyncio.wait_for(entered.wait(), 1)
+        if planning_state == "failed":
+            release.set()
+            with pytest.raises(RuntimeError, match="forecast unavailable"):
+                await planning
+    try:
+        result = await asyncio.wait_for(service.control_battery(now), 1)
+        if planning_state == "paused":
+            assert service._planning_in_progress
+    finally:
+        if planning is not None and not planning.done():
+            planning.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await planning
 
     assert result["result"] == "completed"
     assert result["verified_local"] is True
@@ -410,6 +437,39 @@ async def test_expired_active_action_finishes_only_after_verified_local(monkeypa
         row = session.get(BatteryActionRow, action_id)
         assert row.status == ActionStatus.COMPLETED.value
         assert session.get(ControllerStateRow, "current").state == "LOCAL_MSC"
+
+
+async def test_concurrent_control_cycles_are_serialized_and_cancellation_releases_lock(monkeypatch):
+    service = _service()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def drive(now, lease_lost):
+        calls.append(now)
+        entered.set()
+        await release.wait()
+        return {"result": "local_steady"}
+
+    monkeypatch.setattr(service, "_drive_battery_action", drive)
+    first = asyncio.create_task(service.control_battery())
+    await asyncio.wait_for(entered.wait(), 1)
+    waiting = asyncio.Event()
+
+    async def second_cycle():
+        waiting.set()
+        return await service.control_battery()
+
+    second = asyncio.create_task(second_cycle())
+    await asyncio.wait_for(waiting.wait(), 1)
+    assert len(calls) == 1
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    release.set()
+    assert (await asyncio.wait_for(second, 1))["result"] == "local_steady"
+    assert len(calls) == 2
+    assert not service._battery_control_lock.locked()
 
 
 async def test_heartbeat_reports_local_msc_for_healthy_no_action(monkeypatch) -> None:
@@ -466,6 +526,7 @@ async def test_entry_fallback_uses_reason_appropriate_terminal_status(
     settings = Settings.model_construct(**base)
     service = _service(settings)
     now = dt.datetime(2026, 8, 27, 12, 5, tzinfo=dt.UTC)
+    _seed_plan(service, now, grid_to_battery=0.5)
     start = now.replace(minute=0, second=0, microsecond=0)
     with service.store.session() as session:
         action, _ = create_for_interval(
@@ -556,6 +617,7 @@ async def test_verified_command_notifies_after_becoming_active(monkeypatch) -> N
     base.update(mode="control", battery_control_enabled=True, ha_token="token")
     service = _service(Settings.model_construct(**base))
     now = dt.datetime(2026, 8, 27, 12, 5, tzinfo=dt.UTC)
+    _seed_plan(service, now, grid_to_battery=0.5)
     action_id = _seed_active_action(
         service, now, kind=ActionKind.GRID_CHARGE, status=ActionStatus.QUEUED
     )
@@ -622,6 +684,7 @@ async def test_export_notification_reports_clamped_command_power(monkeypatch) ->
     base.update(mode="control", battery_control_enabled=True, ha_token="token")
     service = _service(Settings.model_construct(**base))
     now = dt.datetime(2026, 8, 27, 12, 5, tzinfo=dt.UTC)
+    _seed_plan(service, now, battery_to_grid=0.5)
     action_id = _seed_active_action(
         service,
         now,

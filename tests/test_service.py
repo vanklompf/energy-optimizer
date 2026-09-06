@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import json
 
@@ -49,6 +50,120 @@ from energy_optimizer.store import (
 
 async def _no_sleep(_seconds: float) -> None:
     return None
+
+
+@pytest.mark.parametrize("failure_stage", ["prepare", "forecast", "solver", "publication"])
+async def test_failed_attempt_is_atomic_blocks_old_ev_and_recovers(monkeypatch, failure_stage):
+    from sqlalchemy import event
+
+    settings = _settings()
+    settings.ev_control_enabled = True
+    store = Store(":memory:")
+    store.create_all()
+    service = Service(settings, store)
+    now = dt.datetime(2026, 9, 5, 12, 5, tzinfo=dt.UTC)
+    monkeypatch.setattr("energy_optimizer.service.utcnow", lambda: now)
+    with store.session() as session:
+        session.add(_run("old", now - dt.timedelta(minutes=1)))
+        session.add(PlanStep(run_id="old", interval_start=now.replace(minute=0),
+                             dt_hours=0.25, ev_planned_on=True))
+        session.add(Price(interval_start=now.replace(minute=0), buy_gross=1,
+                          full_price=1, sell_gross=0.5, source="api"))
+        session.add(Telemetry(ts=now, soc_pct=50, pv_kw=0, load_kw=1,
+                              grid_import_kw=1, grid_export_kw=0,
+                              batt_charge_kw=0, batt_discharge_kw=0, stale=False))
+
+    async def forecast(*args):
+        if failure_stage == "forecast":
+            raise RuntimeError("forecast boom")
+        start = now.replace(minute=0)
+        return ({start: 0.0}, {start: 1.0}, "ok", "ok", 1.0, {start: "ok"}, {})
+
+    async def prepare():
+        if failure_stage == "prepare":
+            raise RuntimeError("prepare boom")
+
+    from energy_optimizer import service as service_module
+    real_solver = service_module.optimise_modes_bounded
+
+    async def solve(*args):
+        if failure_stage == "solver":
+            raise RuntimeError("solver boom")
+        return await real_solver(*args)
+
+    def reject_step(mapper, connection, target):
+        raise RuntimeError("publication boom")
+
+    monkeypatch.setattr(service, "_forecast_maps_live", forecast)
+    monkeypatch.setattr(service_module, "optimise_modes_bounded", solve)
+    await service.control_ev_charging(now)
+    with store.session() as session:
+        assert session.get(EvControlStatus, "current").planned_on is True
+    if failure_stage == "publication":
+        event.listen(PlanStep, "before_insert", reject_step)
+    try:
+        with pytest.raises(RuntimeError, match=f"{failure_stage} boom"):
+            await service.run_optimise(prepare=prepare)
+    finally:
+        if failure_stage == "publication":
+            event.remove(PlanStep, "before_insert", reject_step)
+    assert not service._planning_in_progress
+    with store.session() as session:
+        failed = session.execute(select(Run).order_by(Run.ts.desc())).scalars().first()
+        assert failed.status == "blocked"
+        assert failure_stage in failed.reason
+        assert json.loads(failed.safety)["planning_outcome"] == "failed"
+        assert not session.execute(select(PlanStep).where(
+            PlanStep.run_id == failed.run_id)).scalars().all()
+        assert not session.execute(select(Forecast).where(
+            Forecast.run_id == failed.run_id)).scalars().all()
+    for _ in range(3):
+        await service.control_ev_charging(now)
+        with store.session() as session:
+            assert session.get(EvControlStatus, "current").planned_on is None
+    # A restarted process sees the durable failure, not the old plan.
+    restarted = Service(settings, store)
+    await restarted.control_ev_charging(now)
+    with store.session() as session:
+        assert session.get(EvControlStatus, "current").planned_on is None
+    failure_stage = "none"
+    now += dt.timedelta(seconds=1)
+    run_id = await service.run_optimise()
+    with store.session() as session:
+        assert session.get(Run, run_id).status != "blocked"
+        assert session.execute(select(PlanStep).where(PlanStep.run_id == run_id)).first()
+
+
+async def test_planning_cancellation_releases_state_and_serializes_attempts(monkeypatch):
+    store = Store(":memory:")
+    store.create_all()
+    service = Service(_settings(), store)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def prepare():
+        calls.append("prepare")
+        entered.set()
+        await release.wait()
+
+    first = asyncio.create_task(service.run_optimise(prepare=prepare))
+    await asyncio.wait_for(entered.wait(), 1)
+    assert service._planning_in_progress
+    assert not service._battery_control_lock.locked()
+    second = asyncio.create_task(service.run_optimise(prepare=prepare))
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    release.set()
+    await asyncio.wait_for(second, 2)
+    assert calls == ["prepare", "prepare"]
+    assert not service._planning_in_progress
+    assert not service._planning_lock.locked()
+    with store.session() as session:
+        runs = session.execute(select(Run).order_by(Run.ts)).scalars().all()
+        assert len(runs) == 2
+        assert "CancelledError" in runs[0].reason
 
 
 def test_zero_soc_is_not_replaced_by_the_operating_reserve() -> None:

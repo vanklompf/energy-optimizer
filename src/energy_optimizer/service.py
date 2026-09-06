@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import uuid
+from collections.abc import Awaitable, Callable
 
 from sqlalchemy import delete, select
 
@@ -98,6 +99,9 @@ class Service(BatteryMixin, PlanningMixin):
         self.ev_grid_connection_sampled_at: dt.datetime | None = None
         self.controller_owner_id = str(uuid.uuid4())
         self._battery_control_lock = asyncio.Lock()
+        self._planning_lock = asyncio.Lock()
+        self._ev_control_lock = asyncio.Lock()
+        self._planning_in_progress = False
         self._battery_lease_healthy = False
         self._last_battery_cycle_at: dt.datetime | None = None
         self.discovered_capabilities: EquipmentCapabilities | None = None
@@ -342,6 +346,7 @@ class Service(BatteryMixin, PlanningMixin):
                 )
             )
         logger.info("Collected telemetry (stale=%s)", snap.stale)
+        await self._watchdog_health(utcnow())
 
     async def collect_ev_telemetry(self) -> None:
         """Collect EV SoC/plug state and charger relay protection telemetry."""
@@ -407,6 +412,12 @@ class Service(BatteryMixin, PlanningMixin):
     async def control_ev_charging(
         self, now: dt.datetime | None = None, *, force_off: bool = False
     ) -> None:
+        async with self._ev_control_lock:
+            await self._control_ev_charging(now, force_off=force_off)
+
+    async def _control_ev_charging(
+        self, now: dt.datetime | None = None, *, force_off: bool = False
+    ) -> None:
         """Apply the current EV plan, or force an OFF-only recovery decision."""
         s = self.settings
         if not s.ev_control_enabled:
@@ -418,7 +429,12 @@ class Service(BatteryMixin, PlanningMixin):
         with self.store.session() as session:
             previous_control = session.get(EvControlStatus, "current")
             run = session.execute(select(Run).order_by(Run.ts.desc()).limit(1)).scalar_one_or_none()
-            if run is not None and (now - _aware(run.ts)).total_seconds() <= 30 * 60:
+            if (
+                not self._planning_in_progress
+                and run is not None
+                and run.status in {"ok", "low_confidence"}
+                and (now - _aware(run.ts)).total_seconds() <= 30 * 60
+            ):
                 step = session.execute(
                     select(PlanStep)
                     .where(PlanStep.run_id == run.run_id)
@@ -674,11 +690,44 @@ class Service(BatteryMixin, PlanningMixin):
         logger.info("Bootstrapped %d five-minute telemetry samples", count)
         return count
 
-    async def run_optimise(self) -> str:
-        """Build inputs, solve, evaluate safety, persist an audit record, publish MQTT."""
+    async def run_optimise(
+        self, *, prepare: Callable[[], Awaitable[None]] | None = None
+    ) -> str:
+        """Serialize attempts and retain failure evidence even before inputs exist."""
+        async with self._planning_lock:
+            now = utcnow()
+            run_id = uuid.uuid4().hex
+            self._planning_in_progress = True
+            try:
+                # A process exit leaves a non-actionable interrupted attempt, not an old plan.
+                with self.store.session() as session:
+                    session.add(Run(
+                        run_id=run_id, ts=now, mode=self.settings.mode,
+                        horizon_hours=0, known_price_hours=0, status="blocked",
+                        reason="planning attempt incomplete or interrupted",
+                        safety=json.dumps({"planning_outcome": "incomplete"}),
+                    ))
+                if prepare is not None:
+                    await prepare()
+                return await self._run_optimise(run_id, now)
+            except (Exception, asyncio.CancelledError) as exc:
+                reason = f"planning failed: {type(exc).__name__}: {exc}"
+                with self.store.session() as session:
+                    session.merge(Run(
+                        run_id=run_id, ts=now, mode=self.settings.mode,
+                        horizon_hours=0, known_price_hours=0, status="blocked",
+                        reason=reason,
+                        safety=json.dumps({
+                            "planning_outcome": "failed", "blockers": [reason],
+                            "control_authorized": False,
+                        }),
+                    ))
+                raise
+            finally:
+                self._planning_in_progress = False
+
+    async def _run_optimise(self, run_id: str, now: dt.datetime) -> str:
         s = self.settings
-        now = utcnow()
-        run_id = uuid.uuid4().hex
 
         soc_start_pct = self._latest_soc_pct()
         telemetry_stale, stale_reasons = self._telemetry_stale(now)
@@ -875,7 +924,7 @@ class Service(BatteryMixin, PlanningMixin):
                         ),
                     )
                 )
-            session.add(
+            session.merge(
                 Run(
                     run_id=run_id,
                     ts=now,
@@ -888,6 +937,7 @@ class Service(BatteryMixin, PlanningMixin):
                     safety=json.dumps(
                         {
                             **safety.as_dict(),
+                            "planning_outcome": "completed",
                             "forecast_diagnostics": {"load": load_diagnostics},
                             "capabilities": self.capability_status(),
                         }
