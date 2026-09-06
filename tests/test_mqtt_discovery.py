@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 
+import paho.mqtt.client as mqtt
+
 from energy_optimizer.mqtt_publish import (
     REMOVED_DISCOVERY_ENTITIES,
     MqttConfig,
@@ -13,8 +15,14 @@ class _FakeMqttClient:
     def __init__(self) -> None:
         self.published: list[tuple[str, str, int, bool]] = []
 
-    def publish(self, topic: str, payload: str = "", qos: int = 0, retain: bool = False) -> None:
+    def is_connected(self) -> bool:
+        return True
+
+    def publish(
+        self, topic: str, payload: str = "", qos: int = 0, retain: bool = False
+    ) -> mqtt.MQTTMessageInfo:
         self.published.append((topic, payload, qos, retain))
+        return mqtt.MQTTMessageInfo(len(self.published))
 
 
 def test_discovery_no_longer_advertises_recommendation_entities() -> None:

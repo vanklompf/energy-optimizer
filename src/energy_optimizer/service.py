@@ -287,6 +287,8 @@ class Service(BatteryMixin, PlanningMixin):
 
     # --- lifecycle ---------------------------------------------------------
     def start_mqtt(self) -> None:
+        if self._mqtt is not None:
+            return
         s = self.settings
         if not s.mqtt_enabled or not s.mqtt_host:
             logger.info("MQTT disabled or host unset; skipping MQTT startup")
@@ -304,9 +306,8 @@ class Service(BatteryMixin, PlanningMixin):
         try:
             pub = MqttPublisher(cfg)
             pub.connect()
-            pub.publish_discovery()
             self._mqtt = pub
-        except Exception as exc:  # pragma: no cover - network dependent
+        except Exception as exc:
             logger.warning("MQTT startup failed: %s", exc)
             self._mqtt = None
 
