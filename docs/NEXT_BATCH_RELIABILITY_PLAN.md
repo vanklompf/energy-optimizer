@@ -96,8 +96,8 @@ timers and server rendering, not browser-driven desktop/mobile verification.
 No additional implementation is pending within this expanded batch. Economic reporting,
 capability reconciliation, further solver changes, dependency upgrades, and broad
 refactoring remain deferred as originally scoped.
-The missing `ROADMAP.md` and `sigenergy-control-contract.md` references remain
-unresolved; no equipment guarantees were inferred from them.
+The missing `ROADMAP.md` and `sigenergy-control-contract.md` references are
+intentionally not restored; no equipment guarantees were inferred from them.
 
 ## Next Steps
 
@@ -111,10 +111,11 @@ unresolved; no equipment guarantees were inferred from them.
 3. Schedule dependency maintenance separately: frontend `npm audit` reports six
    advisories (two moderate and four high), and Vite reports the existing bundle
    size warning. Keep dependency upgrades isolated from control-behavior changes.
-4. Restore or remove stale documentation references to `OPERATIONS.md`,
-   `ROADMAP.md`, and `sigenergy-control-contract.md` only after locating their
-   authoritative replacements. Do not infer equipment behavior from missing files.
-5. Keep the unrelated worktrees out of this batch: PvOpti `.opencode/` and
+4. Take the deferred product work as a separate batch: economic savings reporting,
+   capability reconciliation, and solver improvements. Define acceptance tests from
+   measured behavior before changing actuation or equipment assumptions.
+5. Keep dependency upgrades and broad refactoring separate from that product batch.
+6. Keep the unrelated worktrees out of this batch: PvOpti `.opencode/` and
    `docs/solver_improvements.md`; Ansible inventory/vault/input changes and the
    `gabinet_lights` automation; and ansible-nas Zigbee/docs changes.
 
