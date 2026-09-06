@@ -160,9 +160,10 @@ objective penalty: a full battery or exhausted reserve is normal, not a reason
 to enter Remote EMS.
 
 Objective (minimise): grid import cost - export revenue + battery-throughput
-degradation and exceptional-action margins - terminal stored-energy value. One-way
-efficiencies are `sqrt(round_trip)`. Mode constraints prohibit simultaneous exceptional
-charge/export and aggregate import/export, including at negative prices, while enforcing
+degradation and exceptional-action margins - terminal stored-energy value. A fixed activation
+cost is charged once when each contiguous grid-charge or export session begins, rather than once
+per interval. One-way efficiencies are `sqrt(round_trip)`. Mode constraints prohibit simultaneous
+exceptional charge/export and aggregate import/export, including at negative prices, while enforcing
 battery, site, inverter, reserve, hard-floor, and SoC limits. Terminal value uses the
 cheapest real import visible in the horizon after discharge loss and degradation.
 

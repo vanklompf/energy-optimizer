@@ -392,6 +392,63 @@ def test_fixed_activation_cost_suppresses_marginal_export() -> None:
     assert with_fixed_cost.steps[0].mode is Mode.LOCAL_MSC
 
 
+def test_fixed_activation_cost_is_charged_once_for_contiguous_export_session() -> None:
+    result = optimise_modes(
+        [interval(0, sell_price=10.0), interval(1, sell_price=10.0)],
+        9.0,
+        params(
+            eta_charge=1.0,
+            eta_discharge=1.0,
+            degradation_cost_pln_per_kwh=0.0,
+            activation_margin_pln_kwh=0.0,
+            minimum_export_spread_pln_kwh=0.0,
+            fixed_activation_cost_pln=0.10,
+        ),
+    )
+
+    assert result.status == "optimal"
+    assert [step.mode for step in result.steps] == [Mode.EXPORT, Mode.EXPORT]
+    economic_cost_without_activation = sum(
+        -step.grid_export_kwh * 10.0 for step in result.steps
+    )
+    assert result.objective_pln == pytest.approx(economic_cost_without_activation + 0.10)
+    assert sum(step.expected_cost_pln for step in result.steps) == pytest.approx(
+        result.objective_pln
+    )
+
+
+def test_fixed_activation_cost_is_charged_again_after_local_interval() -> None:
+    inputs = [
+        interval(0, sell_price=10.0),
+        interval(1, sell_price=0.0, price_is_real=False),
+        interval(2, sell_price=10.0),
+    ]
+    result = optimise_modes(
+        inputs,
+        9.0,
+        params(
+            eta_charge=1.0,
+            eta_discharge=1.0,
+            degradation_cost_pln_per_kwh=0.0,
+            activation_margin_pln_kwh=0.0,
+            minimum_export_spread_pln_kwh=0.0,
+            fixed_activation_cost_pln=0.10,
+        ),
+    )
+
+    assert result.status == "optimal"
+    assert [step.mode for step in result.steps] == [
+        Mode.EXPORT,
+        Mode.LOCAL_MSC,
+        Mode.EXPORT,
+    ]
+    economic_cost_without_activation = sum(
+        -step.grid_export_kwh * input_step.sell_price
+        for step, input_step in zip(result.steps, inputs, strict=True)
+    )
+    assert result.objective_pln == pytest.approx(economic_cost_without_activation + 0.20)
+
+
 def test_grid_charge_requires_later_real_price() -> None:
     result = optimise_modes(
         [interval(0, buy_price=-2.0), interval(1, buy_price=2.0, price_is_real=False)],

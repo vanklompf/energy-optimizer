@@ -67,6 +67,7 @@ class ModeOptimiserParams:
     export_enabled: bool = True
     grid_charge_enabled: bool = True
     activation_margin_pln_kwh: float = 0.0
+    # Charged once when a contiguous GRID_CHARGE or EXPORT session begins.
     fixed_activation_cost_pln: float = 0.0
     grid_charge_margin_pln_kwh: float = 0.0
     minimum_export_spread_pln_kwh: float = 0.0
@@ -247,6 +248,8 @@ def optimise_modes(
     grid_export: list[pulp.LpVariable] = []
     grid_charge_mode: list[pulp.LpVariable] = []
     export_mode: list[pulp.LpVariable] = []
+    grid_charge_start: list[pulp.LpVariable] = []
+    export_start: list[pulp.LpVariable] = []
     ev_minimum: list[pulp.LpVariable] = []
     ev_opportunistic: list[pulp.LpVariable] = []
     reserve_available: list[pulp.LpVariable | pulp.LpAffineExpression | float] = []
@@ -289,6 +292,10 @@ def optimise_modes(
             if can_export
             else _zero("export_mode", i)
         )
+        # Session starts are implied by adjacent binary modes. They can remain
+        # continuous, avoiding two additional integer variables per interval.
+        grid_charge_start.append(variable("grid_charge_start", i, 1.0))
+        export_start.append(variable("export_start", i, 1.0))
         ev_minimum.append(
             _fixed("ev_minimum", i, 1.0) if interval.ev_minimum else _zero("ev_minimum", i)
         )
@@ -326,6 +333,20 @@ def optimise_modes(
         net_demand = interval.load_energy_kwh + ev_energy * ev_on - interval.pv_energy_kwh
 
         problem += grid_charge_mode[i] + export_mode[i] <= 1, f"one_mode_{i}"
+        previous_grid_charge_mode = 0 if i == 0 else grid_charge_mode[i - 1]
+        previous_export_mode = 0 if i == 0 else export_mode[i - 1]
+        for mode, previous_mode, session_start, name in (
+            (
+                grid_charge_mode[i],
+                previous_grid_charge_mode,
+                grid_charge_start[i],
+                "grid_charge",
+            ),
+            (export_mode[i], previous_export_mode, export_start[i], "export"),
+        ):
+            problem += session_start >= mode - previous_mode, f"{name}_start_lower_{i}"
+            problem += session_start <= mode, f"{name}_start_current_{i}"
+            problem += session_start <= 1 - previous_mode, f"{name}_start_previous_{i}"
         problem += local_charge[i] <= params.max_charge_kw * dt_h * local_mode
         problem += local_discharge[i] <= params.max_discharge_kw * dt_h * local_mode
         problem += grid_charge[i] <= params.max_charge_kw * dt_h * grid_charge_mode[i]
@@ -458,7 +479,7 @@ def optimise_modes(
                 -grid_export[i] * interval.sell_price,
                 throughput * params.degradation_cost_pln_per_kwh,
                 (grid_charge[i] + export_discharge[i]) * params.activation_margin_pln_kwh,
-                (grid_charge_mode[i] + export_mode[i]) * params.fixed_activation_cost_pln,
+                (grid_charge_start[i] + export_start[i]) * params.fixed_activation_cost_pln,
                 grid_charge[i] * params.grid_charge_margin_pln_kwh,
                 export_discharge[i] * params.minimum_export_spread_pln_kwh,
                 ev_opportunistic[i]
@@ -544,6 +565,9 @@ def optimise_modes(
     for i, interval in enumerate(intervals):
         is_grid_charge = _value(grid_charge_mode[i]) > 0.5
         is_export = _value(export_mode[i]) > 0.5
+        is_session_start = (
+            _value(grid_charge_start[i]) > 0.5 or _value(export_start[i]) > 0.5
+        )
         mode = Mode.GRID_CHARGE if is_grid_charge else Mode.EXPORT if is_export else Mode.LOCAL_MSC
         charge = _value(local_charge[i]) + _value(grid_charge[i])
         discharge = _value(local_discharge[i]) + _value(export_discharge[i])
@@ -561,7 +585,7 @@ def optimise_modes(
             + (charge + discharge) * params.degradation_cost_pln_per_kwh
             + (_value(grid_charge[i]) + _value(export_discharge[i]))
             * params.activation_margin_pln_kwh
-            + (float(is_grid_charge) + float(is_export)) * params.fixed_activation_cost_pln
+            + float(is_session_start) * params.fixed_activation_cost_pln
             + _value(grid_charge[i]) * params.grid_charge_margin_pln_kwh
             + _value(export_discharge[i]) * params.minimum_export_spread_pln_kwh
         )
