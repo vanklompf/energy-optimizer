@@ -18,6 +18,7 @@ from energy_optimizer.store import (
     Price,
     PstrykMeterInterval,
     Run,
+    Telemetry,
 )
 from energy_optimizer.web import create_app
 
@@ -103,7 +104,97 @@ def test_status_empty(client: TestClient) -> None:
     assert bc["steady_state"] == "LOCAL_MSC"
     assert bc["active_action"] is None
     assert bc["watchdog_healthy"] is False
-    assert bc["watchdog_reason"] == "watchdog_mapping_missing"
+    assert bc["watchdog_reason"] == "watchdog_unobserved"
+    assert bc["watchdog_observed_at"] is None
+    assert bc["watchdog_age_seconds"] is None
+    assert bc["watchdog_stale"] is True
+    assert body["planning_in_progress"] is False
+    assert bc["mqtt_configured"] is False
+    assert bc["mqtt_connected"] is False
+    assert bc["mqtt_heartbeat_published"] is False
+
+
+def test_status_exposes_failed_preparation_without_old_steps(client):
+    async def fail():
+        raise RuntimeError("forecast unavailable")
+
+    async def attempt():
+        with pytest.raises(RuntimeError, match="forecast unavailable"):
+            await client.app.state.service.run_optimise(prepare=fail)
+
+    client.portal.call(attempt)
+    status = client.get("/api/status").json()
+    assert status["planning_in_progress"] is False
+    assert status["last_run"]["status"] == "blocked"
+    assert status["last_run"]["safety"]["planning_outcome"] == "failed"
+    assert "forecast unavailable" in status["last_run"]["reason"]
+    assert client.get("/api/plan").json()["steps"] == []
+
+
+@pytest.mark.parametrize(
+    "age,original_stale,expected", [(0, False, False), (0, True, True), (601, False, True)]
+)
+def test_status_telemetry_freshness(client, age, original_stale, expected):
+    timestamp = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=age)
+    with client.app.state.store.session() as session:
+        session.add(Telemetry(ts=timestamp, soc_pct=42, stale=original_stale))
+        session.add(EvTelemetry(ts=timestamp, soc_pct=63, stale=original_stale))
+    body = client.get("/api/status").json()
+    for key in ("telemetry", "ev"):
+        sample = body[key]
+        assert sample["stale"] is expected
+        assert sample["age_seconds"] >= age
+        assert dt.datetime.fromisoformat(sample["ts"]) == timestamp
+    assert body["telemetry"]["max_age_seconds"] == (
+        client.app.state.settings.battery_control_max_telemetry_age_seconds
+    )
+    assert body["ev"]["max_age_seconds"] == 600
+
+
+def test_serializer_freshness_policy_boundary(settings):
+    from energy_optimizer.web.serializers import _ev_dict, _telemetry_dict
+
+    now = dt.datetime(2026, 9, 5, tzinfo=dt.UTC)
+    settings.battery_control_max_telemetry_age_seconds = 37
+    for model, serialize, limit in (
+        (Telemetry, _telemetry_dict, 37), (EvTelemetry, _ev_dict, 600)
+    ):
+        # SQLite returns naive timestamps; serialize them as UTC without changing them.
+        row = model(ts=(now - dt.timedelta(seconds=limit)).replace(tzinfo=None), stale=False)
+        assert serialize(row, settings, now)["stale"] is False
+        assert serialize(row, settings, now + dt.timedelta(microseconds=1))["stale"] is True
+        assert row.stale is False
+
+
+@pytest.mark.parametrize("age,healthy", [(0, True), (0, False), (601, True)])
+def test_status_uses_only_cached_watchdog(client, monkeypatch, age, healthy):
+    service = client.app.state.service
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("status must not call HA or refresh watchdog authorization")
+
+    monkeypatch.setattr(service, "_watchdog_health", forbidden)
+    observed_at = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=age)
+    service._watchdog_observation = (
+        observed_at, (healthy, "ok" if healthy else "watchdog_not_ready")
+    )
+    body = client.get("/api/status").json()["battery_control"]
+    stale = age > client.app.state.settings.battery_control_heartbeat_expiry_seconds
+    assert body["watchdog_healthy"] is (healthy and not stale)
+    assert body["watchdog_stale"] is stale
+    assert body["watchdog_observed_at"] == observed_at.isoformat()
+    assert body["watchdog_age_seconds"] >= age
+    assert body["watchdog_reason"] == (
+        "watchdog_observation_stale" if stale else "ok" if healthy else "watchdog_not_ready"
+    )
+
+
+def test_status_unobserved_watchdog_never_contacts_ha(client, monkeypatch):
+    async def forbidden(*args, **kwargs):
+        pytest.fail("unobserved watchdog must not trigger a request")
+
+    monkeypatch.setattr(client.app.state.service, "_watchdog_health", forbidden)
+    assert client.get("/api/status").json()["battery_control"]["watchdog_stale"] is True
 
 
 def test_status_exposes_run_safety_and_forecast_diagnostics(client: TestClient) -> None:

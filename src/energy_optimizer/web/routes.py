@@ -114,7 +114,20 @@ async def _battery_control_status(request: Request, now: dt.datetime) -> dict:
         except json.JSONDecodeError:
             physical = None
 
-    watchdog_healthy, watchdog_reason = await service._watchdog_health(now)
+    # Display evidence only: authorization continues to make its own live checks.
+    observation = getattr(service, "_watchdog_observation", None)
+    watchdog_at = observation[0] if observation is not None else None
+    watchdog_age = (
+        max(0.0, (now - _aware(watchdog_at)).total_seconds()) if watchdog_at else None
+    )
+    watchdog_stale = (
+        watchdog_age is None or watchdog_age > settings.battery_control_heartbeat_expiry_seconds
+    )
+    watchdog_healthy, watchdog_reason = False, "watchdog_unobserved"
+    if observation is not None:
+        watchdog_healthy, watchdog_reason = observation[1]
+        if watchdog_stale:
+            watchdog_healthy, watchdog_reason = False, "watchdog_observation_stale"
 
     active_action = await _active_action_status(service, now)
     if active_action is None:
@@ -135,6 +148,14 @@ async def _battery_control_status(request: Request, now: dt.datetime) -> dict:
         },
         "watchdog_healthy": watchdog_healthy,
         "watchdog_reason": watchdog_reason,
+        "watchdog_observed_at": _iso(watchdog_at),
+        "watchdog_age_seconds": watchdog_age,
+        "watchdog_stale": watchdog_stale,
+        "mqtt_configured": bool(settings.mqtt_enabled and settings.mqtt_host),
+        "mqtt_connected": bool(service._mqtt is not None and service._mqtt.connected),
+        "mqtt_heartbeat_published": bool(
+            service._mqtt is not None and service._mqtt.heartbeat_published
+        ),
         "heartbeat_age_seconds": heartbeat_age,
         "heartbeat_expiry_seconds": settings.battery_control_heartbeat_expiry_seconds,
         "current_intent": intent,
@@ -279,11 +300,12 @@ async def get_status(request: Request) -> dict:
         "control_enabled": settings.battery_actuation_live,
         "provenance": runtime_provenance(),
         "now": now.isoformat(),
-        "telemetry": _telemetry_dict(telem),
+        "telemetry": _telemetry_dict(telem, settings, now),
         "current_price": _price_dict(price),
         "billing_meter": _billing_meter_dict(billing_meter),
         "last_run": _run_dict(last_run),
-        "ev": _ev_dict(ev, settings),
+        "planning_in_progress": request.app.state.service._planning_in_progress,
+        "ev": _ev_dict(ev, settings, now),
         "ev_control": _ev_control_dict(
             ev_control,
             settings,

@@ -19,9 +19,10 @@ from ..store import (
 
 
 # --- serialisation helpers -------------------------------------------------
-def _ev_dict(ev: EvTelemetry | None, settings: Settings) -> dict | None:
+def _ev_dict(ev: EvTelemetry | None, settings: Settings, now: dt.datetime) -> dict | None:
     if ev is None:
         return None
+    age = max(0.0, (now - _aware(ev.ts)).total_seconds())
     return {
         "ts": _iso(ev.ts),
         "soc_pct": ev.soc_pct,
@@ -33,7 +34,9 @@ def _ev_dict(ev: EvTelemetry | None, settings: Settings) -> dict | None:
         "switch_on": ev.switch_on,
         "power_kw": ev.power_kw,
         "fault": ev.fault,
-        "stale": ev.stale,
+        "age_seconds": age,
+        "max_age_seconds": 10 * 60,
+        "stale": ev.stale or age > 10 * 60,
     }
 
 
@@ -88,9 +91,10 @@ def _billing_meter_dict(row: PstrykMeterInterval | None) -> dict | None:
     }
 
 
-def _telemetry_dict(t: Telemetry | None) -> dict | None:
+def _telemetry_dict(t: Telemetry | None, settings: Settings, now: dt.datetime) -> dict | None:
     if t is None:
         return None
+    age = max(0.0, (now - _aware(t.ts)).total_seconds())
     return {
         "ts": _iso(t.ts),
         "soc_pct": t.soc_pct,
@@ -101,7 +105,9 @@ def _telemetry_dict(t: Telemetry | None) -> dict | None:
         "grid_import_kw": t.grid_import_kw,
         "grid_export_kw": t.grid_export_kw,
         "ems_mode": t.ems_mode,
-        "stale": t.stale,
+        "age_seconds": age,
+        "max_age_seconds": settings.battery_control_max_telemetry_age_seconds,
+        "stale": t.stale or age > settings.battery_control_max_telemetry_age_seconds,
     }
 
 

@@ -9,6 +9,8 @@ export interface Telemetry {
   grid_export_kw: number | null;
   ems_mode: string | null;
   stale: boolean;
+  age_seconds: number;
+  max_age_seconds: number;
 }
 
 export interface PriceNow {
@@ -96,6 +98,7 @@ export interface StatusResponse {
   current_price: PriceNow | null;
   billing_meter: BillingMeter | null;
   last_run: RunSummary | null;
+  planning_in_progress: boolean;
   ev: EvTelemetry | null;
   ev_control: EvControl;
   battery_control: BatteryControlStatus;
@@ -166,6 +169,13 @@ export interface BatteryControlStatus {
     self_owner_id: string | null;
   };
   watchdog_healthy: boolean;
+  watchdog_reason: string;
+  watchdog_observed_at: string | null;
+  watchdog_age_seconds: number | null;
+  watchdog_stale: boolean;
+  mqtt_configured: boolean;
+  mqtt_connected: boolean;
+  mqtt_heartbeat_published: boolean;
   heartbeat_age_seconds: number | null;
   heartbeat_expiry_seconds: number;
   current_intent: Record<string, unknown> | null;
@@ -185,6 +195,8 @@ export interface BatteryControlStatus {
 
 export interface EvTelemetry {
   ts: string;
+  age_seconds: number;
+  max_age_seconds: number;
   soc_pct: number | null;
   charging_status: string | null;
   charging_active: boolean | null;
@@ -278,8 +290,8 @@ function redirectToLogin(): never {
   throw new Error("Authentication required");
 }
 
-async function getJSON<T>(url: string): Promise<T> {
-  const resp = await fetch(url);
+async function getJSON<T>(url: string, signal?: AbortSignal): Promise<T> {
+  const resp = await fetch(url, { signal });
   if (resp.status === 401) redirectToLogin();
   if (!resp.ok) throw new Error(`${url} -> ${resp.status}`);
   return resp.json() as Promise<T>;
@@ -287,8 +299,8 @@ async function getJSON<T>(url: string): Promise<T> {
 
 export const api = {
   authMe: () => getJSON<AuthMeResponse>("/api/auth/me"),
-  status: () => getJSON<StatusResponse>("/api/status"),
-  plan: () => getJSON<PlanResponse>("/api/plan"),
-  prices: (pastHours = 12, futureHours = 24) =>
-    getJSON<PricesResponse>(`/api/prices?past_hours=${pastHours}&future_hours=${futureHours}`),
+  status: (signal?: AbortSignal) => getJSON<StatusResponse>("/api/status", signal),
+  plan: (signal?: AbortSignal) => getJSON<PlanResponse>("/api/plan", signal),
+  prices: (pastHours = 12, futureHours = 24, signal?: AbortSignal) =>
+    getJSON<PricesResponse>(`/api/prices?past_hours=${pastHours}&future_hours=${futureHours}`, signal),
 };

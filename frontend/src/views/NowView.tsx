@@ -54,7 +54,7 @@ function priceChartOption(prices: { interval_start: string; buy_gross: number | 
 }
 
 function PriceChart() {
-  const { data, error } = usePolling(() => api.prices(12, 24), 60000);
+  const { data, error } = usePolling((signal) => api.prices(12, 24, signal), 60000);
   return (
     <div className="grid-single" style={{ marginBottom: 16 }}>
       <section className="panel">
@@ -247,7 +247,22 @@ function PlanChart() {
 
 function fmt(v: number | null | undefined, unit = "", digits = 2): string {
   if (v === null || v === undefined) return "—";
-  return `${v.toFixed(digits)}${unit}`;
+  return `${v.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits })}${unit}`;
+}
+
+function readableState(value: string | null | undefined): string {
+  if (!value) return "—";
+  if (value.toUpperCase() === "LOCAL_MSC") return "Local self-consumption";
+  return value
+    .toLowerCase()
+    .replace(/_/g, " ")
+    .replace(/^./, (letter) => letter.toUpperCase());
+}
+
+function projectedCost(value: number | null | undefined): string {
+  if (value === null || value === undefined) return "—";
+  const amount = fmt(Math.abs(value), " PLN");
+  return value < 0 ? `${amount} net income` : amount;
 }
 
 const STATUS_CLASS: Record<string, string> = {
@@ -274,10 +289,10 @@ const CONTROL_BADGE: Record<string, { label: string; className: string }> = {
 };
 
 export default function NowView() {
-  const { data, error, loading } = usePolling(api.status, 15000);
+  const { data, error, loading, elapsedSeconds } = usePolling(api.status, 15000);
 
   if (loading && !data) return <div className="panel">Loading…</div>;
-  if (error) return <div className="panel error">Error: {error}</div>;
+  if (error && !data) return <div className="panel error">Error: {error}</div>;
   if (!data) return null;
 
   const t = data.telemetry;
@@ -288,9 +303,13 @@ export default function NowView() {
   const ev = data.ev;
   const evControl = data.ev_control;
   const bc = data.battery_control;
+  const telemetryAge = t ? t.age_seconds + elapsedSeconds : null;
+  const evAge = ev ? ev.age_seconds + elapsedSeconds : null;
+  const watchdogAge = bc.watchdog_age_seconds === null ? null : bc.watchdog_age_seconds + elapsedSeconds;
+  const watchdogStale = bc.watchdog_stale || watchdogAge === null || watchdogAge > bc.heartbeat_expiry_seconds;
   const capabilities = data.capabilities;
   const controlBadge = CONTROL_BADGE[bc.effective_state] ?? {
-    label: bc.effective_state,
+    label: readableState(bc.effective_state),
     className: "badge-warn",
   };
   const intent = bc.current_intent;
@@ -307,36 +326,36 @@ export default function NowView() {
 
   return (
     <>
+      {error && <div className="panel error">Refresh failed: {error}. Showing last received data.</div>}
       <div className="panel" style={{ marginBottom: 16 }}>
         <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
           <div className={`badge ${controlBadge.className}`} style={{ fontSize: 14, padding: "6px 14px" }}>
             {controlBadge.label}
           </div>
           <span className="muted">
-            mode={bc.mode} · enabled={String(bc.battery_control_enabled)} · watchdog=
-            {bc.watchdog_healthy ? "healthy" : "unproven"}
+            {readableState(bc.mode)} mode · battery automation {bc.battery_control_enabled ? "enabled" : "disabled"} · watchdog {watchdogStale ? "unknown / stale" : bc.watchdog_healthy ? "healthy" : "unproven"}
           </span>
         </div>
         <ul className="metrics" style={{ marginTop: 12 }}>
-          <li><span>Controller state</span><b>{bc.controller_state}</b></li>
-          <li><span>Steady state</span><b>{bc.steady_state}</b></li>
-          <li><span>Active action</span><b>{bc.active_action ? `${bc.active_action.kind} · ${bc.active_action.status}` : "none"}</b></li>
-          <li><span>Lease</span><b>{bc.lease.held ? "held" : "free"}</b></li>
+          <li><span>Controller state</span><b>{readableState(bc.controller_state)}</b></li>
+          <li><span>Default operating mode</span><b>{readableState(bc.steady_state)}</b></li>
+          <li><span>Active action</span><b>{bc.active_action ? `${readableState(bc.active_action.kind)} · ${readableState(bc.active_action.status)}` : "None"}</b></li>
+          <li><span>Control lease</span><b>{bc.lease.held ? "Held" : "Free"}</b></li>
           <li><span>Requested power</span><b>{fmt(requestedPower, " kW")}</b></li>
           <li><span>Measured battery power</span><b>{fmt(measuredPower, " kW")}</b></li>
-          <li><span>Last result</span><b>{bc.last_action?.result ?? "—"}</b></li>
+          <li><span>Last action result</span><b>{readableState(bc.last_action?.result)}</b></li>
           <li><span>Last latency</span><b>{fmt(bc.last_action?.latency_ms, " ms", 0)}</b></li>
           <li><span>Last fallback</span><b>{bc.last_fallback_at ? new Date(bc.last_fallback_at).toLocaleString() : "—"}</b></li>
-          <li><span>Lockout</span><b>{bc.lockout.active ? bc.lockout.reason ?? "active" : "none"}</b></li>
+          <li><span>Lockout</span><b>{bc.lockout.active ? readableState(bc.lockout.reason ?? "active") : "None"}</b></li>
         </ul>
         {bc.last_action?.blockers && bc.last_action.blockers.length > 0 && (
           <p className="reason">Blockers: {bc.last_action.blockers.join(", ")}</p>
         )}
         {bc.last_action?.error_code && (
-          <p className="muted">Last error: {bc.last_action.error_code}</p>
+          <p className="muted">Last error: {readableState(bc.last_action.error_code)}</p>
         )}
         <p className={capabilities.control_blockers.length ? "reason" : "muted"}>
-          Capabilities: {capabilities.state}
+          System limits: {readableState(capabilities.state)}
           {capabilities.effective
             ? ` · battery ${capabilities.effective.battery_max_charge_kw.toFixed(1)}/${capabilities.effective.battery_max_discharge_kw.toFixed(1)} kW · grid ${capabilities.effective.grid_import_limit_kw.toFixed(1)}/${capabilities.effective.grid_export_limit_kw.toFixed(1)} kW`
             : " · unresolved"}
@@ -346,8 +365,8 @@ export default function NowView() {
         </p>
         <p className="muted">
           Physical verification is required for success; an HTTP 200 alone is never treated as actuated.
-          Heartbeat age {bc.heartbeat_age_seconds == null ? "n/a" : `${Math.round(bc.heartbeat_age_seconds)}s`}
-          {" "}/ expiry {bc.heartbeat_expiry_seconds}s.
+          Last watchdog heartbeat {bc.heartbeat_age_seconds == null ? "unknown" : `${Math.round(bc.heartbeat_age_seconds + elapsedSeconds)}s ago`}; expires after {bc.heartbeat_expiry_seconds}s.
+          {" "}Watchdog observation {watchdogAge === null ? "not yet available" : `${Math.floor(watchdogAge)}s ago`} ({readableState(bc.watchdog_reason)}).
         </p>
       </div>
       <PriceChart />
@@ -355,31 +374,34 @@ export default function NowView() {
       <div className="grid">
         <section className="panel">
           <h2>Live power</h2>
-          {t?.stale && <div className="badge badge-warn" style={{ marginBottom: 10 }}>telemetry stale</div>}
+          {(t?.stale || (t && telemetryAge! > t.max_age_seconds)) && <div className="badge badge-warn" style={{ marginBottom: 10 }}>Telemetry stale</div>}
+          <p className="muted" title={t?.ts}>Sample age: {telemetryAge === null ? "unknown" : `${Math.floor(telemetryAge)}s`}</p>
           <ul className="metrics">
             <li><span>Battery SoC</span><b>{fmt(t?.soc_pct, " %", 1)}</b></li>
             <li><span>Battery charge</span><b>{fmt(t?.batt_charge_kw, " kW")}</b></li>
             <li><span>Battery discharge</span><b>{fmt(t?.batt_discharge_kw, " kW")}</b></li>
-            <li><span>PV</span><b>{fmt(t?.pv_kw, " kW")}</b></li>
-            <li><span>Load</span><b>{fmt(t?.load_kw, " kW")}</b></li>
-            <li><span>Grid import (live inverter)</span><b>{fmt(t?.grid_import_kw, " kW")}</b></li>
-            <li><span>Grid export (live inverter)</span><b>{fmt(t?.grid_export_kw, " kW")}</b></li>
-            <li><span>EMS mode</span><b>{t?.ems_mode ?? "—"}</b></li>
+            <li><span>Solar generation</span><b>{fmt(t?.pv_kw, " kW")}</b></li>
+            <li><span>Home consumption</span><b>{fmt(t?.load_kw, " kW")}</b></li>
+            <li><span>Grid import</span><b>{fmt(t?.grid_import_kw, " kW")}</b></li>
+            <li><span>Grid export</span><b>{fmt(t?.grid_export_kw, " kW")}</b></li>
+            <li><span>Inverter mode</span><b>{readableState(t?.ems_mode)}</b></li>
           </ul>
         </section>
 
         <section className="panel">
           <h2>EV charging</h2>
           {ev?.fault && <div className="badge badge-block" style={{ marginBottom: 10 }}>Shelly protection fault</div>}
-          {ev?.stale && <div className="badge badge-warn" style={{ marginBottom: 10 }}>vehicle telemetry stale</div>}
+          {(ev?.stale || (ev && evAge! > ev.max_age_seconds)) && <div className="badge badge-warn" style={{ marginBottom: 10 }}>Vehicle telemetry stale</div>}
+          <p className="muted" title={ev?.ts}>Sample age: {evAge === null ? "unknown" : `${Math.floor(evAge)}s`}</p>
           <ul className="metrics">
             <li><span>Car SoC</span><b>{fmt(ev?.soc_pct, " %", 0)}</b></li>
-            <li><span>Connected</span><b>{ev ? (ev.plugged_in ? "yes" : "no") : "—"}</b></li>
-            <li><span>Charging</span><b>{ev?.charging_active ? "active" : "idle"}</b></li>
-            <li><span>Garage relay</span><b>{ev?.switch_on == null ? "unknown" : ev.switch_on ? "on" : "off"}</b></li>
+            <li><span>Connected</span><b>{ev ? (ev.plugged_in ? "Yes" : "No") : "—"}</b></li>
+            <li><span>Charging</span><b>{ev?.charging_active ? "Active" : "Idle"}</b></li>
+            <li><span>Garage relay</span><b>{ev?.switch_on == null ? "Unknown" : ev.switch_on ? "On" : "Off"}</b></li>
             <li><span>Charge power</span><b>{fmt(ev?.power_kw, " kW")}</b></li>
-            <li><span>Control</span><b>{evControl.enabled ? "automatic" : "disabled"}</b></li>
-            <li><span>Targets</span><b>{evControl.minimum_target_soc_pct.toFixed(0)}% by {String(evControl.departure_hour).padStart(2, "0")}:00 / {evControl.target_soc_pct.toFixed(0)}%</b></li>
+            <li><span>Charging control</span><b>{evControl.enabled ? "Automatic" : "Disabled"}</b></li>
+            <li><span>Departure minimum</span><b>{evControl.minimum_target_soc_pct.toFixed(0)}% by {String(evControl.departure_hour).padStart(2, "0")}:00</b></li>
+            <li><span>Full charge target</span><b>{evControl.target_soc_pct.toFixed(0)}%</b></li>
           </ul>
           <p className="reason">{evControl.reason}</p>
           <p className="muted">
@@ -401,42 +423,43 @@ export default function NowView() {
             <li><span>Imported</span><b>{fmt(meter?.import_kwh, " kWh", 3)}</b></li>
             <li><span>Exported</span><b>{fmt(meter?.export_kwh, " kWh", 3)}</b></li>
             <li><span>Net balance</span><b>{fmt(meter?.balance_kwh, " kWh", 3)}</b></li>
-            <li><span>Source</span><b>{meter?.source ?? "waiting for settled data"}</b></li>
+            <li><span>Data source</span><b>{meter ? "Pstryk" : "Waiting for settled data"}</b></li>
           </ul>
           <p className="muted">Settled hourly energy, not live power. Billing and load calibration use only Pstryk meter data; inverter grid readings are retained solely for live control.</p>
         </section>
 
         <section className="panel">
-          <h2>Price now</h2>
+          <h2>Current price</h2>
           <ul className="metrics">
             <li><span>Buy</span><b>{fmt(price?.buy_gross, " PLN/kWh", 3)}</b></li>
             <li><span>Sell</span><b>{fmt(price?.sell_gross, " PLN/kWh", 3)}</b></li>
             <li>
-              <span>Flag</span>
+              <span>Price level</span>
               <b>
-                {price?.is_expensive ? "expensive" : price?.is_cheap ? "cheap" : "normal"}
+                {price?.is_expensive ? "Expensive" : price?.is_cheap ? "Cheap" : "Normal"}
               </b>
             </li>
-            <li><span>Source</span><b>{price?.source ?? "—"}</b></li>
+            <li><span>Data source</span><b>{readableState(price?.source)}</b></li>
           </ul>
         </section>
 
         <section className="panel">
-          <h2>Recommendation</h2>
+          <h2>Latest plan decision</h2>
+          {data.planning_in_progress && <p className="muted">Planning in progress; active battery monitoring continues.</p>}
           {run ? (
             <>
-              <div className={`badge ${STATUS_CLASS[run.status] ?? ""}`}>{run.status}</div>
+              <div className={`badge ${STATUS_CLASS[run.status] ?? ""}`}>{readableState(run.status)}</div>
               <p className="reason">{run.reason ?? "No reason recorded"}</p>
               {run.safety?.warnings?.map((warning) => (
                 <p className="reason" key={warning}>{warning}</p>
               ))}
               <ul className="metrics">
-                <li><span>Expected value</span><b>{fmt(run.objective_pln ? -run.objective_pln : null, " PLN")}</b></li>
-                <li><span>Known prices</span><b>{fmt(run.known_price_hours, " h", 0)}</b></li>
+                <li><span>Projected net cost (next {fmt(run.horizon_hours, " h", 0)})</span><b>{projectedCost(run.objective_pln)}</b></li>
+                <li><span>Price forecast coverage</span><b>{fmt(run.known_price_hours, " h", 0)} of {fmt(run.horizon_hours, " h", 0)}</b></li>
                 {loadDiagnostics && (
                   <>
-                    <li><span>Matched load hours</span><b>{loadDiagnostics.matched_hours} / {loadDiagnostics.expected_completed_hours}</b></li>
-                    <li><span>Deficient load buckets</span><b>{loadDiagnostics.deficient_buckets.length}</b></li>
+                    <li><span>Usable load history</span><b>{loadDiagnostics.matched_hours} of {loadDiagnostics.expected_completed_hours} h</b></li>
+                    <li><span>Load history gaps</span><b>{loadDiagnostics.deficient_buckets.length}</b></li>
                   </>
                 )}
               </ul>
