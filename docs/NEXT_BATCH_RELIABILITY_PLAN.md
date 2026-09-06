@@ -1,6 +1,103 @@
 # Next Batch: Unattended Reliability
 
-Status: planned, not implemented. Handoff prepared on 2026-09-05.
+Status: implemented, deployed through ansible-nas, and verified on 2026-09-06.
+Original handoff prepared on 2026-09-05. The problem statements and acceptance
+criteria below describe the original batch; current results follow.
+
+## Implementation Results
+
+- Planning attempts now write an incomplete, non-actionable `Run` before preparing
+  inputs. Exceptions and cancellation persist a failed outcome and reason. Successful
+  run, forecasts, and steps publish atomically in one short transaction. A restart
+  cannot reuse an older plan after an interrupted attempt. No schema migration was
+  needed; `safety.planning_outcome` distinguishes incomplete, failed, and completed.
+- `/api/status` exposes `planning_in_progress` separately. Planning serialization
+  includes bootstrap preparation, and cancellation releases the in-memory admission
+  state. EV scheduled decisions reject blocked/incomplete attempts; charge-to-100
+  and its existing physical interlocks are unchanged.
+- Battery and EV control no longer wait behind forecasting/solving. Battery writes
+  retain their existing transaction lock; EV relay decisions are serialized. Active
+  actions still monitor and restore on expiry while planning is paused or failed.
+  Queued admissions recheck the latest run, interval expiry, and age after slow
+  authorization. Planning timestamps remain attempt-start timestamps.
+- MQTT uses one Paho asynchronous reconnecting network loop with 1-60 second backoff,
+  including initial broker failure. Startup is idempotent, disconnected heartbeat
+  calls do not enqueue messages, and shutdown/partial initialization stop the loop.
+  Connection callbacks never generate controller heartbeats. API transport fields
+  distinguish configured, connected, and latest heartbeat acknowledged by the broker;
+  broker acknowledgement is not proof of HA acceptance.
+- Status serialization computes plant/EV sample age at response time. Watchdog
+  observations are timestamped and cached, refreshed through telemetry collection
+  and live authorization, and become unknown/stale after expiry. Status HTTP requests
+  never fetch watchdog state from HA; authorization still performs live checks.
+- Frontend polling waits for each request to settle, aborts after ten seconds and
+  on unmount, and ignores late results. Cached sample age keeps increasing during
+  refresh failures, including request latency. Existing NowView wording and number
+  formatting changes were preserved.
+
+## Verification Results
+
+- `make build-dev` passed.
+- Full network-disabled Python suite with read-only `src`, `tests`, and `tools`
+  mounts: **428 passed**, including the deployment-discovered EV recovery regression.
+- Frontend deterministic polling/API/SSR freshness tests: **4 passed**, using
+  `docker run --rm --network none -v "$PWD/frontend:/app/frontend:ro" -w /app/frontend node:20-slim node --test tests/freshness.test.cjs`.
+- Existing HA watchdog contract suite in a network-disabled container: **14 passed**.
+- Expanded HA watchdog, Sigen overlay, and deployment-contract suite: **32 passed**.
+- `make lint`, `make typecheck` (37 source files), and `make fe-build` passed in order
+  after correcting new test fixtures and the Paho v2 callback/stub mismatch.
+- Tests cover preparation/forecast/solver/publication failures, atomic rollback,
+  repeated EV ticks and restart after failure, next-attempt recovery, cancellation,
+  independent scheduling, active expiry during paused/failed planning, serialized
+  battery cycles, MQTT lifecycle/safety checks, and stale/unobserved API evidence.
+- Frontend build still reports **six dependency advisories (two moderate, four high)**
+  and a bundle-size warning. Python dependencies emit deprecation warnings. Dependency
+  updates remain outside this batch.
+
+## Deployment Findings
+
+The user authorized deployment, live verification, and commits after verification,
+then explicitly approved fixing blockers found during deployment.
+
+- The first deployed planning attempt was infeasible. Offline reconstruction from
+  stored hourly forecasts reproduced infeasibility with seven optional EV slots,
+  but solved optimally without them. Service now retries once after infeasibility
+  with only the departure minimum retained. It records a warning, retains all
+  physical limits, and does not retry timeouts/errors or repeatedly drop requirements.
+- HA's pinned Sigen overlay hid the mode selector whenever Remote EMS was OFF,
+  deadlocking OFF-first restoration/readiness. Function-03 read-only diagnostics
+  confirmed Remote EMS=0, mode=1 (Standby), and local limits 8.8/9.6 kW, 100/15%.
+  Selector availability now requires a recognized mode-register value rather than
+  Remote EMS ON. Missing/invalid readback remains unavailable. The targeted
+  `homeassistant_overlays` Ansible tag preserves the version check and avoids
+  deploying unrelated HA/Zigbee/lighting changes. After restart, HA automatically
+  completed its startup guard and cleared the fallback latch on fresh heartbeats.
+- A subsequent app replacement encountered the previous process's five-minute
+  lease. Docker restart recovery eventually acquired it without manual intervention.
+  The deployment role now allows 180 seconds for graceful shutdown and 450 seconds
+  for readiness, covering lease expiry, restart backoff, and reconciliation. No lease
+  was cleared or bypassed.
+- Final live check at 17:37 UTC: container healthy, mode `control`, latest planning
+  attempt `ok`/`optimal` (876 ms), fresh telemetry, `LOCAL_MSC`, no active action or
+  lockout, watchdog healthy, MQTT connected and latest heartbeat acknowledged.
+  Runtime source digest:
+  `sha256:ff318bd3a693a7d0d537571f6fe6fab6ba275a8e9b7cc42698a44cf7da0d7f54`.
+  The image was built from the uncommitted worktree before commits, as requested;
+  its revision label names the pre-commit base, not the later commit history.
+
+## Remaining Boundaries
+
+No second live Compose stack was started. Live checks used status endpoints, HA
+readback, and the read-only Modbus diagnostic; no artificial charge/export action
+or broker outage was induced. HA tests are configuration-contract tests; MQTT
+fault tests use fakes plus Paho's real loop
+with network reconnect replaced by a fake. Frontend tests use deterministic hook
+timers and server rendering, not browser-driven desktop/mobile verification.
+No additional implementation is pending within this expanded batch. Economic reporting,
+capability reconciliation, further solver changes,
+dependency upgrades, and broad refactoring remain deferred as originally scoped.
+The missing `ROADMAP.md` and `sigenergy-control-contract.md` references remain
+unresolved; no equipment guarantees were inferred from them.
 
 ## Purpose
 

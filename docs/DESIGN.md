@@ -120,6 +120,19 @@ version 2 added mode and aggregate plan columns through a tested v1-to-v2 SQLite
 migration. Legacy source-flow columns remain dormant for the lifetime of existing
 databases and are no longer exposed.
 
+Each planning attempt first persists a non-actionable incomplete run. Preparation,
+solver, and publication failures (including cancellation) retain a failed outcome
+and reason in `safety.planning_outcome`; success atomically replaces the run and
+publishes its forecasts and steps. An interrupted attempt remains non-actionable
+after restart. Planning is serialized, but does not hold the battery or EV control
+locks through forecasting or solving. In-progress planning defers new admissions,
+not active battery monitoring or restoration. Completed failures supersede older
+scheduled plans; the next successful attempt recovers automatically.
+If fixed optional EV slots make a solve infeasible, planning retries once with
+only the departure minimum retained, preserving all physical constraints and
+recording the optional-charge omission as a warning. Other solver failures are
+not retried through this path.
+
 ### Capabilities
 
 The Sigen adapter reads dedicated rated-capacity and rated charge/discharge sensors plus
@@ -260,6 +273,20 @@ stable reason codes. It does not claim PV/grid/battery source attribution.
 The SPA dashboard shows measured live flows, SoC, prices, the aggregate expected plan, EV status,
 `LOCAL_MSC`, and the active bounded-action lifecycle. It has no manual or
 supervised-re-entry controls.
+
+`/api/status` computes current sample age and serves timestamped cached watchdog
+observations without contacting HA. Telemetry collection refreshes this display
+cache; actuation authorization still makes its own live checks. Unobserved or
+expired evidence is unknown/stale. Polling is serial, abortable, and bounded by a
+ten-second timeout; cached samples continue aging visibly during refresh failures.
+The API distinguishes planning in progress and MQTT configured/connected/latest
+heartbeat broker-acknowledged states. MQTT uses Paho's asynchronous reconnect loop,
+including initial broker failure, without bypassing controller-progress or lease
+checks. Broker acknowledgement alone does not establish HA watchdog health.
+
+The pinned HA Sigen overlay exposes a recognized Remote EMS mode-register readback
+even while Remote EMS is OFF, allowing OFF-first Standby restoration to complete.
+It does not mark missing/invalid register evidence available or enable Remote EMS.
 
 OIDC is **optional**. With `OIDC_ENABLED` unset the app is open (dev). In
 production it sits behind the operator's reverse proxy and can additionally use
