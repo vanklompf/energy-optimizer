@@ -94,10 +94,29 @@ fault tests use fakes plus Paho's real loop
 with network reconnect replaced by a fake. Frontend tests use deterministic hook
 timers and server rendering, not browser-driven desktop/mobile verification.
 No additional implementation is pending within this expanded batch. Economic reporting,
-capability reconciliation, further solver changes,
-dependency upgrades, and broad refactoring remain deferred as originally scoped.
+capability reconciliation, further solver changes, dependency upgrades, and broad
+refactoring remain deferred as originally scoped.
 The missing `ROADMAP.md` and `sigenergy-control-contract.md` references remain
 unresolved; no equipment guarantees were inferred from them.
+
+## Next Steps
+
+1. Push the verified commits in `PvOpti`, `ansible-nas`, and `AnsibleNasConfigs`.
+   The deployed image source digest includes the verified PvOpti worktree, but its
+   baked git revision predates the post-verification commits.
+2. Observe ordinary scheduled planning, heartbeat, and watchdog health over the
+   next unattended operating period. Do not induce a broker outage or economic
+   inverter action solely for verification; those paths are covered by fakes and
+   the controller remains fail-closed.
+3. Schedule dependency maintenance separately: frontend `npm audit` reports six
+   advisories (two moderate and four high), and Vite reports the existing bundle
+   size warning. Keep dependency upgrades isolated from control-behavior changes.
+4. Restore or remove stale documentation references to `OPERATIONS.md`,
+   `ROADMAP.md`, and `sigenergy-control-contract.md` only after locating their
+   authoritative replacements. Do not infer equipment behavior from missing files.
+5. Keep the unrelated worktrees out of this batch: PvOpti `.opencode/` and
+   `docs/solver_improvements.md`; Ansible inventory/vault/input changes and the
+   `gabinet_lights` automation; and ansible-nas Zigbee/docs changes.
 
 ## Purpose
 
@@ -115,7 +134,7 @@ Independent repositories:
 
 ## Previous Batch
 
-Implemented but **not committed or deployed** at handoff:
+Implemented at the original handoff; it was subsequently committed and deployed:
 
 - Replaced the optimiser's artificial native-dispatch penalty with physical constraints.
 - Simplified energy balance and reserve modelling.
