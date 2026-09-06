@@ -91,6 +91,25 @@ def test_native_saturation_is_not_an_economic_cost() -> None:
     assert result.objective_pln == pytest.approx(result.steps[0].expected_cost_pln)
 
 
+def test_optional_ev_terminal_target_can_make_native_dispatch_infeasible() -> None:
+    from dataclasses import replace
+
+    inputs = [
+        interval(0, pv_energy_kwh=4.0, ev_available=True),
+        interval(1, load_energy_kwh=1.0, ev_available=False),
+    ]
+    p = params(
+        ev_charge_power_kw=1.8, ev_target_slots=1,
+        ev_opportunistic_terminal_soc_kwh=9.5,
+        export_enabled=False, grid_charge_enabled=False,
+    )
+    assert optimise_modes(inputs, 9.8, p).status == "infeasible"
+    recovered = optimise_modes(inputs, 9.8, replace(p, ev_target_slots=0))
+    assert recovered.status == "optimal"
+    assert all(step.ev_charge_kwh == 0 for step in recovered.steps)
+    assert all(step.mode is Mode.LOCAL_MSC for step in recovered.steps)
+
+
 @pytest.mark.parametrize("sell_price", [0.0, -1.0])
 def test_full_battery_does_not_export_to_avoid_native_saturation(sell_price: float) -> None:
     result = optimise_modes(

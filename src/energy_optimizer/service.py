@@ -14,6 +14,7 @@ import json
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 
 from sqlalchemy import delete, select
 
@@ -863,6 +864,18 @@ class Service(BatteryMixin, PlanningMixin):
         status = safety.status
         if intervals and safety.status != Status.BLOCKED:
             result = await optimise_modes_bounded(intervals, soc_start_kwh, params)
+            if result.status == "infeasible" and params.ev_target_slots > params.ev_minimum_slots:
+                first_solve_ms = result.solve_ms
+                safety.warnings.append(
+                    "Optional EV charging removed after infeasible planning; "
+                    "departure minimum and physical limits retained"
+                )
+                # Fixed optional slots must not make the entire house plan unavailable.
+                result = await optimise_modes_bounded(
+                    intervals, soc_start_kwh,
+                    replace(params, ev_target_slots=params.ev_minimum_slots),
+                )
+                result = replace(result, solve_ms=first_solve_ms + result.solve_ms)
             objective = result.objective_pln
             solve_ms = result.solve_ms
             steps = result.steps
