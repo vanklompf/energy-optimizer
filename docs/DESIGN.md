@@ -147,6 +147,12 @@ sensors retain the last accepted snapshot and explicit ceilings, so an HA blip i
 boot gate. Drift blocks economic inverter writes while the optimiser continues producing
 normal plans from last-good limits. Live house demand is not a capability; the command
 path subtracts it from import headroom immediately before a charge write.
+Export authorization and the final write share an efficiency-aware battery-side
+clamp against the effective meter cap minus live PV surplus. Exhausted headroom
+still blocks entry. The final command and reduced remaining-energy target are
+persisted without creating a second action for the interval. Forecasts remain
+interval averages, not instantaneous command limits; live headroom is checked at
+entry even in the first planning slot.
 
 ## Optimisation model
 
@@ -217,7 +223,7 @@ good state — not to act as a certified safety system.
 - **Ordered Remote-EMS transactions with restore-to-known-limits.** Commands are
   applied in the verified order from the control contract, and on
   fallback/shutdown the inverter is returned to explicit local limits
-  (8.8 kW / 9.6 kW, 100% / 15% cutoffs) and local self-consumption — never to
+  (8.8 kW / 9.6 kW, 100% / 10% cutoffs in current HpeNas inventory) and local self-consumption — never to
   whatever HA happened to report.
 - **Physical read-back verification.** The Sigen HA integration has a known
   read-back defect, so success requires observing the actual power/mode response,

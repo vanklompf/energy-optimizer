@@ -331,11 +331,11 @@ def test_export_respects_reserve_and_commissioned_site_limit() -> None:
     )
     step = result.steps[0]
     assert step.mode is Mode.EXPORT
-    assert step.grid_export_kwh == pytest.approx(2.0)
+    assert step.grid_export_kwh == pytest.approx(1.5)
     assert step.soc_kwh_end >= 2.0 - 1e-6
 
 
-def test_transition_export_capacity_is_not_reduced_by_inverter_rating() -> None:
+def test_transition_export_capacity_respects_inverter_rating() -> None:
     result = predict_transition(
         soc_start_kwh=9.0,
         net_demand_kwh=-3.0,
@@ -345,8 +345,8 @@ def test_transition_export_capacity_is_not_reduced_by_inverter_rating() -> None:
         params=params(site_export_limit_kw=2.0, inverter_limit_kw=1.5),
     )
 
-    assert result.grid_export_kwh == pytest.approx(2.0)
-    assert result.spill_kwh == pytest.approx(1.0)
+    assert result.grid_export_kwh == pytest.approx(1.5)
+    assert result.spill_kwh == pytest.approx(1.5)
 
 
 def test_recovered_below_reserve_energy_cannot_be_spent_below_reserve() -> None:

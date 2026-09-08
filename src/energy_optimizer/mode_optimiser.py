@@ -180,6 +180,7 @@ def predict_transition(
     export_cap = params.site_export_limit_kw * dt_hours
     if params.inverter_limit_kw is not None:
         import_cap = min(import_cap, params.inverter_limit_kw * dt_hours)
+        export_cap = min(export_cap, params.inverter_limit_kw * dt_hours)
     spill = 0.0
     if exchange > import_cap:
         spill = exchange - import_cap
@@ -470,6 +471,9 @@ def optimise_modes(
             problem += (
                 grid_import[i] <= params.inverter_limit_kw * dt_h
             ), f"inverter_limit_{i}"
+            problem += (
+                grid_export[i] <= params.inverter_limit_kw * dt_h
+            ), f"inverter_export_limit_{i}"
 
         buy = interval.buy_price + params.import_price_adjustment_pln_kwh
         throughput = local_charge[i] + local_discharge[i] + grid_charge[i] + export_discharge[i]

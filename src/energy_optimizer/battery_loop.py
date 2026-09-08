@@ -24,7 +24,7 @@ from .battery_control import (
     PlanModeSnapshot,
     intent_from_plan_mode,
 )
-from .capabilities import EffectiveCapabilities
+from .capabilities import EffectiveCapabilities, export_command_limit_kw
 from .config import SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST, Settings
 from .ha_client import (
     ENTITY_BATTERY_POWER,
@@ -413,6 +413,7 @@ class BatteryMixin:
                 physical={
                     "verified": outcome.control.physical_verified,
                     "entity_readback": outcome.control.entity_readback,
+                    "commanded_power_kw": outcome.control.commanded_power_kw,
                 },
                 reason=outcome.trigger_failure_reason,
                 error_code=outcome.control.failure_reason,
@@ -452,6 +453,15 @@ class BatteryMixin:
                 action_id, ActionStatus.COMPLETED, "interval_expired", lease_lost
             )
         with self.store.session() as session:
+            action = session.get(BatteryActionRow, action_id)
+            commanded_power = outcome.control.commanded_power_kw
+            if action is not None and commanded_power is not None:
+                action.requested_power_kw = min(action.requested_power_kw, commanded_power)
+                action.target_energy_kwh = min(
+                    action.target_energy_kwh,
+                    action.requested_power_kw
+                    * (intent.expiry - checked_at).total_seconds() / 3600.0,
+                )
             transition(
                 session,
                 action_id,
@@ -1292,14 +1302,24 @@ class BatteryMixin:
                     pv_contribution_kw = (
                         pv_kw if pv_kw > s.battery_control_export_pv_threshold_kw else 0.0
                     )
+                    bounded_power_kw = export_command_limit_kw(
+                        intent.requested_power_kw,
+                        capabilities,
+                        house_demand_kw=telemetry.load_kw,
+                        pv_power_kw=pv_contribution_kw,
+                        eta_discharge=s.eta_discharge,
+                        meter_limit_kw=intent.expected_grid_kw_max
+                        if intent.expected_grid_kw_max is not None
+                        else capabilities.grid_export_limit_kw,
+                    )
                     expected_export_kw = (
-                        intent.requested_power_kw * s.eta_discharge
+                        bounded_power_kw * s.eta_discharge
                         + pv_contribution_kw
                         - telemetry.load_kw
                     )
                     if expected_export_kw < minimum_effect:
                         blockers.append("live_export_below_actionable_meter_effect")
-                    if expected_export_kw > capabilities.grid_export_limit_kw:
+                    if bounded_power_kw < s.battery_control_deadband_kw:
                         blockers.append("live_export_headroom_exceeded")
                 else:
                     expected_import_kw = (

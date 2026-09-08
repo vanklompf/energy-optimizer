@@ -23,7 +23,12 @@ from .battery_control import (
     ControlResult,
     require_neutral_before_reversal,
 )
-from .capabilities import EffectiveCapabilities, charge_command_limit_kw, resolve_capabilities
+from .capabilities import (
+    EffectiveCapabilities,
+    charge_command_limit_kw,
+    export_command_limit_kw,
+    resolve_capabilities,
+)
 from .config import (
     SIGENERGY_DISCHARGE_MODES,
     SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST,
@@ -306,6 +311,7 @@ class SigenergyController:
             capabilities,
             house_demand_kw=house_demand_kw,
             pv_power_kw=pv_power_kw,
+            eta_charge=self._settings.eta_charge,
         )
         if charge_limit < self._settings.battery_control_deadband_kw:
             return await self._failure_fallback(
@@ -398,22 +404,20 @@ class SigenergyController:
             )
 
         capabilities = self._require_capabilities()
-        pv_surplus_kw = 0.0
-        if mode == s.battery_control_export_pv_command_mode:
-            pv_surplus_kw = max(
-                0.0, (physical.pv_power_kw or 0.0) - (physical.load_power_kw or 0.0)
-            )
         meter_limit_kw = min(
             capabilities.grid_export_limit_kw,
             intent.expected_grid_kw_max
             if intent.expected_grid_kw_max is not None
             else capabilities.grid_export_limit_kw,
         )
-        export_headroom_kw = max(0.0, meter_limit_kw - pv_surplus_kw)
-        discharge_limit = min(
+        discharge_limit = export_command_limit_kw(
             intent.requested_power_kw,
-            capabilities.battery_max_discharge_kw,
-            export_headroom_kw,
+            capabilities,
+            house_demand_kw=physical.load_power_kw or 0.0,
+            pv_power_kw=(physical.pv_power_kw or 0.0)
+            if mode == s.battery_control_export_pv_command_mode else 0.0,
+            eta_discharge=s.eta_discharge,
+            meter_limit_kw=meter_limit_kw,
         )
         if discharge_limit < s.battery_control_deadband_kw:
             return await self._failure_fallback(

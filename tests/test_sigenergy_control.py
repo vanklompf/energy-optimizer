@@ -424,7 +424,7 @@ async def test_export_discharge_limit_is_clamped_to_meter_headroom() -> None:
                 grid_out=5.5,
                 soc=60.0,
                 ems_mode="Command Discharging (ESS First)",
-                discharge_limit_kw=6.0,
+                discharge_limit_kw=6.0 / settings.eta_discharge,
             ),
         ]
     )
@@ -443,8 +443,8 @@ async def test_export_discharge_limit_is_clamped_to_meter_headroom() -> None:
         and service == "set_value"
         and data["entity_id"] == settings.battery_control_discharge_limit_entity
     ]
-    assert writes[-1]["value"] == 6.0
-    assert result.control.commanded_power_kw == 6.0
+    assert writes[-1]["value"] == pytest.approx(6.0 / settings.eta_discharge)
+    assert result.control.commanded_power_kw == pytest.approx(6.0 / settings.eta_discharge)
 
 
 @pytest.mark.asyncio
@@ -460,7 +460,7 @@ async def test_daylight_export_subtracts_live_pv_surplus_from_meter_headroom() -
                 grid_out=5.5,
                 soc=60.0,
                 ems_mode="Command Discharging (PV First)",
-                discharge_limit_kw=4.5,
+                discharge_limit_kw=4.5 / settings.eta_discharge,
                 pv_kw=2.0,
                 load_kw=0.5,
             ),
@@ -481,7 +481,7 @@ async def test_daylight_export_subtracts_live_pv_surplus_from_meter_headroom() -
         and service == "set_value"
         and data["entity_id"] == settings.battery_control_discharge_limit_entity
     ]
-    assert writes[-1]["value"] == 4.5
+    assert writes[-1]["value"] == pytest.approx(4.5 / settings.eta_discharge)
 
 
 @pytest.mark.asyncio

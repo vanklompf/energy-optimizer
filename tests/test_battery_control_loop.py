@@ -569,6 +569,7 @@ async def test_entry_fallback_uses_reason_appropriate_terminal_status(
                     physical_verified=True,
                     observed_state=None,
                     entity_readback={"remote_ems": "off"},
+                    commanded_power_kw=None,
                     latency_ms=1.0,
                 ),
             )
@@ -748,6 +749,41 @@ async def test_export_notification_reports_clamped_command_power(monkeypatch) ->
             "tags": "battery,arrow_down",
         }
     ]
+    with service.store.session() as session:
+        action = session.get(BatteryActionRow, action_id)
+        assert action.requested_power_kw == 6.6
+        assert 0 < action.target_energy_kwh <= min(6.6 / 6, 2.0)
+
+
+@pytest.mark.parametrize("pv_kw,authorized", [(5.349, True), (6.5, False)])
+async def test_export_authorizes_clamped_live_headroom(monkeypatch, pv_kw, authorized) -> None:
+    base = _settings().model_dump()
+    base.update(mode="control", battery_control_enabled=True, ha_token="token")
+    service = _service(Settings.model_construct(**base))
+    now = dt.datetime(2026, 8, 27, 12, 5, tzinfo=dt.UTC)
+    _seed_plan(service, now, battery_to_grid=1.266)
+    with service.store.session() as session:
+        session.add(Price(
+            interval_start=now.replace(minute=0), buy_gross=1.0,
+            full_price=1.0, sell_gross=0.8, source="api",
+        ))
+        session.add(Telemetry(
+            ts=now, soc_pct=80.0, batt_charge_kw=0.0, batt_discharge_kw=0.0,
+            pv_kw=pv_kw, load_kw=0.225, grid_import_kw=0.0,
+            grid_export_kw=pv_kw - 0.225, ems_mode="Maximum Self Consumption", stale=False,
+        ))
+
+    async def healthy_watchdog(_now):
+        return True, "ok"
+
+    monkeypatch.setattr(service, "_watchdog_health", healthy_watchdog)
+    intent, run_id, interval_start, age = service.build_battery_control_intent(now)
+    report, _ = await service._evaluate_battery_authorization(
+        intent, now=now, interval_start=interval_start, plan_age=age,
+        lease_held=True, shadow=False, source_run_id=run_id,
+    )
+    assert report.control_authorized is authorized
+    assert ("live_export_headroom_exceeded" in report.control_blockers) is not authorized
 
 
 async def test_verified_failed_action_notifies_lockout(monkeypatch) -> None:

@@ -106,7 +106,7 @@ class EffectiveCapabilities:
 
     @property
     def grid_export_limit_kw(self) -> float:
-        return self.site_export_limit_kw
+        return min(self.site_export_limit_kw, self.inverter_ac_limit_kw)
 
     def as_dict(self) -> dict[str, float]:
         return {
@@ -201,6 +201,7 @@ def charge_command_limit_kw(
     *,
     house_demand_kw: float,
     pv_power_kw: float,
+    eta_charge: float,
 ) -> float:
     """Clamp battery charge against live non-PV demand and the symmetric AC limit."""
     net_demand_kw = max(0.0, house_demand_kw - pv_power_kw)
@@ -209,8 +210,26 @@ def charge_command_limit_kw(
         min(
             requested_kw,
             capabilities.battery_max_charge_kw,
-            capabilities.grid_import_limit_kw - net_demand_kw,
+            (capabilities.grid_import_limit_kw - net_demand_kw) * eta_charge,
         ),
+    )
+
+
+def export_command_limit_kw(
+    requested_kw: float,
+    capabilities: EffectiveCapabilities,
+    *,
+    house_demand_kw: float,
+    pv_power_kw: float,
+    eta_discharge: float,
+    meter_limit_kw: float,
+) -> float:
+    """Bound battery-side discharge by AC headroom, without relying on house load."""
+    surplus_kw = max(0.0, pv_power_kw - house_demand_kw)
+    headroom_kw = min(capabilities.grid_export_limit_kw, meter_limit_kw) - surplus_kw
+    return max(
+        0.0,
+        min(requested_kw, capabilities.battery_max_discharge_kw, headroom_kw / eta_discharge),
     )
 
 
