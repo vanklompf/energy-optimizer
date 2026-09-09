@@ -220,8 +220,9 @@ async def test_bounded_solver_keeps_event_loop_responsive(monkeypatch) -> None:
     release = threading.Event()
 
     def blocking_solve(intervals, soc_start_kwh, optimiser_params, *, solver):
+        assert isinstance(solver, pulp.HiGHS)
         assert solver.timeLimit == SOLVER_TIME_LIMIT_SECONDS
-        assert solver.optionsDict["threads"] == 1
+        assert solver.threads == 1
         started.set()
         assert release.wait(timeout=1)
         return "result"
@@ -238,6 +239,22 @@ async def test_bounded_solver_keeps_event_loop_responsive(monkeypatch) -> None:
 
     release.set()
     assert await task == "result"
+
+
+async def test_bounded_solver_falls_back_to_cbc_when_highs_is_unavailable(monkeypatch) -> None:
+    def unavailable(self) -> bool:
+        return False
+
+    def solve(intervals, soc_start_kwh, optimiser_params, *, solver):
+        assert isinstance(solver, pulp.PULP_CBC_CMD)
+        assert solver.timeLimit == SOLVER_TIME_LIMIT_SECONDS
+        assert solver.optionsDict["threads"] == 1
+        return "result"
+
+    monkeypatch.setattr(pulp.HiGHS, "available", unavailable)
+    monkeypatch.setattr("energy_optimizer.mode_optimiser.optimise_modes", solve)
+
+    assert await optimise_modes_bounded([interval(0)], 2.0, params()) == "result"
 
 
 def test_integer_feasible_solution_is_rejected_for_control(monkeypatch) -> None:

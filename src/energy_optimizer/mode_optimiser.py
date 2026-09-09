@@ -655,7 +655,25 @@ async def optimise_modes_bounded(
     soc_start_kwh: float,
     params: ModeOptimiserParams,
 ) -> ModeOptimiseResult:
-    """Run the production MILP out of process without blocking the event loop."""
+    """Run the production MILP off-thread with a hard solver time limit."""
+    try:
+        solver = pulp.HiGHS(
+            msg=False,
+            timeLimit=SOLVER_TIME_LIMIT_SECONDS,
+            threads=1,
+        )
+        if solver.available():
+            return await asyncio.to_thread(
+                optimise_modes,
+                intervals,
+                soc_start_kwh,
+                params,
+                solver=solver,
+            )
+        logger.warning("HiGHS unavailable; falling back to CBC")
+    except (AttributeError, pulp.PulpSolverError):
+        logger.warning("HiGHS unavailable; falling back to CBC")
+
     with tempfile.NamedTemporaryFile(prefix="pvopti-cbc-", suffix=".log") as log:
         solver = pulp.PULP_CBC_CMD(
             msg=False,
