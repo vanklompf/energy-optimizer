@@ -29,6 +29,14 @@ REMOVED_DISCOVERY_ENTITIES: tuple[tuple[str, str], ...] = (
     ("sensor", "confidence"),
     ("binary_sensor", "control_enabled"),
     ("sensor", "battery_control_state"),
+    ("sensor", "actual_cost_today"),
+    ("sensor", "missed_opportunity_today"),
+    ("binary_sensor", "battery_control_armed"),
+    ("binary_sensor", "battery_control_lease_held"),
+    ("binary_sensor", "battery_control_watchdog_healthy"),
+    ("sensor", "battery_control_effective"),
+    ("sensor", "battery_control_last_result"),
+    ("sensor", "battery_control_blockers"),
 )
 
 
@@ -48,8 +56,6 @@ class MqttPublisher:
     def __init__(self, config: MqttConfig) -> None:
         self._cfg = config
         self._availability_topic = f"{config.node_id}/status"
-        self._legacy_state_topic = f"{config.node_id}/state"
-        self._legacy_battery_state_topic = f"{config.node_id}/battery_control/state"
         self._battery_heartbeat_topic = f"{config.node_id}/battery_control/heartbeat"
         self._client: mqtt.Client | None = None
         self._last_heartbeat: mqtt.MQTTMessageInfo | None = None
@@ -156,8 +162,6 @@ class MqttPublisher:
         """Tombstone removed HA MQTT entities; do not advertise new ones."""
         client = self._require_client()
         for topic in self.tombstone_discovery_topics():
-            client.publish(topic, payload="", qos=1, retain=True)
-        for topic in (self._legacy_state_topic, self._legacy_battery_state_topic):
             client.publish(topic, payload="", qos=1, retain=True)
         logger.info(
             "Published MQTT tombstones for %d removed discovery entities",
