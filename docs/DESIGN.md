@@ -29,7 +29,7 @@ The only other authoritative reference is the empirically verified
 |---|---|
 | PV | ~7 kWp |
 | Battery | Sigen, 18.08 kWh, 8.8 kW charge / 9.6 kW discharge |
-| Inverter/site | Sigen Hybrid 6.0 TP2: import 11 kW, export 6.6 kW, inverter 6.0 kW |
+| Inverter/site | Sigen Hybrid 6.0 TP2: site import 14 kW, site export 6.6 kW, inverter AC input/output 6.6 kW (6.0 kW nominal) |
 | Pricing | Pstryk dynamic hourly tariff (day-ahead horizon, asymmetric) |
 | Infra | Home Assistant, Mosquitto (MQTT), reverse proxy |
 
@@ -139,16 +139,19 @@ The Sigen adapter reads dedicated rated-capacity and rated charge/discharge sens
 the configured Remote EMS mode selector. A single optional configured value per rating
 is a conservative ceiling when discovery is valid and the fallback when it is not. The
 site import/export constraints and inverter AC limit remain explicit inventory values.
-HpeNas therefore uses `min(11, 6) = 6 kW` meter import and
-`min(6.6, 6) = 6 kW` meter export.
+HpeNas uses independent 14 kW meter import and 6.6 kW meter export limits.
+The shared PV/battery inverter AC interface is bounded separately at 6.6 kW in
+either direction; house and EV consumption do not pass through that converter.
 
 Only a new valid discovery can create capability drift. Unavailable or malformed static
 sensors retain the last accepted snapshot and explicit ceilings, so an HA blip is not a
 boot gate. Drift blocks economic inverter writes while the optimiser continues producing
 normal plans from last-good limits. Live house demand is not a capability; the command
-path subtracts it from import headroom immediately before a charge write.
-Export authorization and the final write share an efficiency-aware battery-side
-clamp against the effective meter cap minus live PV surplus. Exhausted headroom
+path subtracts it from site import headroom immediately before a charge write.
+Authorization and final writes share efficiency-aware battery-side clamps against
+both site meter headroom and shared inverter headroom, using fresh load/PV evidence.
+PV offsets converter input during charging and consumes converter output during
+discharging. Exhausted headroom
 still blocks entry. The final command and reduced remaining-energy target are
 persisted without creating a second action for the interval. Forecasts remain
 interval averages, not instantaneous command limits; live headroom is checked at
@@ -164,6 +167,19 @@ surplus and serving forecast deficit down to the operating reserve.
 The MILP enforces that same native dispatch with physical constraints, not an
 objective penalty: a full battery or exhausted reserve is normal, not a reason
 to enter Remote EMS.
+
+Displayed usable-empty and the control minimum are fixed at 0%; neither is an
+`EO_*` setting. The BMS owns the physical protection reserve.
+`EO_BATTERY_SOC_MIN_PCT` is the only configurable minimum-SoC policy and remains
+the planner operating reserve, including for EV load. Action-specific discharge
+cutoffs and their verification margins still apply. Local restoration uses the
+explicit commissioned discharge cutoff, independently of the planner reserve.
+
+Signed inverter AC output is usable PV minus battery charge divided by charge
+efficiency plus battery discharge times discharge efficiency. Site meter exchange
+is house/EV consumption minus that output. The planner and replay enforce both
+boundaries independently, account for PV clipping only at physical saturation,
+and reject unserviceable demand rather than silently clipping billed import.
 
 Objective (minimise): grid import cost - export revenue + battery-throughput
 degradation and exceptional-action margins - terminal stored-energy value. A fixed activation

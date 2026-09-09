@@ -357,7 +357,7 @@ export default function NowView() {
         <p className={capabilities.control_blockers.length ? "reason" : "muted"}>
           System limits: {readableState(capabilities.state)}
           {capabilities.effective
-            ? ` · battery ${capabilities.effective.battery_max_charge_kw.toFixed(1)}/${capabilities.effective.battery_max_discharge_kw.toFixed(1)} kW · grid ${capabilities.effective.grid_import_limit_kw.toFixed(1)}/${capabilities.effective.grid_export_limit_kw.toFixed(1)} kW`
+            ? ` · battery ${capabilities.effective.battery_max_charge_kw.toFixed(1)}/${capabilities.effective.battery_max_discharge_kw.toFixed(1)} kW · site import/export ${capabilities.effective.grid_import_limit_kw.toFixed(1)}/${capabilities.effective.grid_export_limit_kw.toFixed(1)} kW · shared PV+battery inverter AC ${capabilities.effective.inverter_ac_limit_kw.toFixed(1)} kW`
             : " · unresolved"}
           {capabilities.control_blockers.length
             ? ` · blockers: ${capabilities.control_blockers.join(", ")}`

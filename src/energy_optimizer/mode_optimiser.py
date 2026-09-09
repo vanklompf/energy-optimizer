@@ -90,7 +90,9 @@ class NativeTransition:
     battery_discharge_kwh: float
     grid_import_kwh: float
     grid_export_kwh: float
+    # Exceptional command rejected by site/inverter headroom, in AC kWh.
     spill_kwh: float = 0.0
+    pv_clipped_kwh: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,22 +134,34 @@ def predict_transition(
     *,
     soc_start_kwh: float,
     net_demand_kwh: float,
+    pv_energy_kwh: float,
     dt_hours: float,
     mode: Mode,
     commanded_battery_kwh: float,
     params: ModeOptimiserParams,
 ) -> NativeTransition:
-    """Predict one interval without source attribution or solver state."""
+    """Predict dispatch and physical PV clipping; reject unserved site demand."""
     if dt_hours <= 0:
         raise ValueError("dt_hours must be positive")
     soc = min(params.battery_capacity_kwh, max(params.battery_hard_min_kwh, soc_start_kwh))
     upper_soc = min(params.battery_capacity_kwh, params.soc_max_kwh)
     floor = min(soc, params.soc_min_kwh)
-    charge = discharge = 0.0
+    charge = discharge = spill = 0.0
+    load = net_demand_kwh + pv_energy_kwh
+    import_cap = params.site_import_limit_kw * dt_hours
+    output_cap = load + params.site_export_limit_kw * dt_hours
+    inverter_cap = (
+        params.inverter_limit_kw * dt_hours
+        if params.inverter_limit_kw is not None else float("inf")
+    )
+    output_cap = min(output_cap, inverter_cap)
+    discharge_headroom = max(0.0, output_cap - pv_energy_kwh) / params.eta_discharge
 
     if mode is Mode.LOCAL_MSC:
-        if net_demand_kwh < 0:
-            surplus = -net_demand_kwh
+        # PV beyond the AC bridge can charge the DC battery even during site import.
+        native_net = min(load, inverter_cap) - pv_energy_kwh
+        if native_net < 0:
+            surplus = -native_net
             charge = min(
                 surplus * params.eta_charge,
                 params.max_charge_kw * dt_hours,
@@ -158,6 +172,7 @@ def predict_transition(
             discharge = min(
                 net_demand_kwh / params.eta_discharge,
                 params.max_discharge_kw * dt_hours,
+                discharge_headroom,
                 max(0.0, soc - floor),
             )
             exchange = net_demand_kwh - discharge * params.eta_discharge
@@ -165,8 +180,15 @@ def predict_transition(
         charge = min(
             max(0.0, commanded_battery_kwh),
             params.max_charge_kw * dt_hours,
-            max(0.0, params.soc_max_kwh - soc),
+            max(0.0, upper_soc - soc),
         )
+        bounded_charge = min(
+            charge,
+            max(0.0, min(import_cap - net_demand_kwh, inverter_cap + pv_energy_kwh))
+            * params.eta_charge,
+        )
+        spill = (charge - bounded_charge) / params.eta_charge
+        charge = bounded_charge
         exchange = net_demand_kwh + charge / params.eta_charge
     else:
         discharge = min(
@@ -174,34 +196,23 @@ def predict_transition(
             params.max_discharge_kw * dt_hours,
             max(0.0, soc - floor),
         )
+        bounded_discharge = min(discharge, discharge_headroom)
+        spill = (discharge - bounded_discharge) * params.eta_discharge
+        discharge = bounded_discharge
         exchange = net_demand_kwh - discharge * params.eta_discharge
 
-    import_cap = params.site_import_limit_kw * dt_hours
-    export_cap = params.site_export_limit_kw * dt_hours
-    if params.inverter_limit_kw is not None:
-        import_cap = min(import_cap, params.inverter_limit_kw * dt_hours)
-        export_cap = min(export_cap, params.inverter_limit_kw * dt_hours)
-    spill = 0.0
-    if exchange > import_cap:
-        spill = exchange - import_cap
-        if mode is Mode.GRID_CHARGE:
-            reduction = min(charge, spill * params.eta_charge)
-            charge -= reduction
-            exchange -= reduction / params.eta_charge
-    elif exchange < -export_cap:
-        spill = -exchange - export_cap
-        if mode is Mode.EXPORT:
-            reduction = min(discharge, spill / params.eta_discharge)
-            discharge -= reduction
-            exchange += reduction * params.eta_discharge
-
+    pv_clipped = max(0.0, load - exchange - output_cap)
+    exchange += pv_clipped
+    if exchange > import_cap + 1e-6:
+        raise ValueError("site import limit leaves unserved demand")
     return NativeTransition(
         soc_kwh_end=soc + charge - discharge,
         battery_charge_kwh=charge,
         battery_discharge_kwh=discharge,
-        grid_import_kwh=min(import_cap, max(0.0, exchange)),
-        grid_export_kwh=min(export_cap, max(0.0, -exchange)),
+        grid_import_kwh=max(0.0, exchange),
+        grid_export_kwh=max(0.0, -exchange),
         spill_kwh=spill,
+        pv_clipped_kwh=pv_clipped,
     )
 
 
@@ -331,7 +342,13 @@ def optimise_modes(
             1.0,
         )
         big_m = 4.0 * max_energy + params.battery_capacity_kwh
-        net_demand = interval.load_energy_kwh + ev_energy * ev_on - interval.pv_energy_kwh
+        load = interval.load_energy_kwh + ev_energy * ev_on
+        fixed_load = interval.load_energy_kwh + (
+            ev_energy if interval.ev_minimum or interval.ev_opportunistic else 0.0
+        )
+        output_cap = fixed_load + params.site_export_limit_kw * dt_h
+        if params.inverter_limit_kw is not None:
+            output_cap = min(output_cap, params.inverter_limit_kw * dt_h)
 
         problem += grid_charge_mode[i] + export_mode[i] <= 1, f"one_mode_{i}"
         previous_grid_charge_mode = 0 if i == 0 else grid_charge_mode[i - 1]
@@ -391,28 +408,45 @@ def optimise_modes(
             <= params.soc_max_kwh + big_m * (1 - grid_charge_mode[i])
         ), f"grid_charge_ceiling_{i}"
 
-        # The same physical energy balance holds in every mode.
+        # PV and battery share the signed AC bridge, not the site's meter cap.
+        raw_output = (
+            interval.pv_energy_kwh
+            - (local_charge[i] + grid_charge[i]) / params.eta_charge
+            + (local_discharge[i] + export_discharge[i]) * params.eta_discharge
+        )
+        clipped = variable("pv_clipped", i, interval.pv_energy_kwh)
+        output = raw_output - clipped
+        problem += output <= output_cap
+        problem += (
+            local_discharge[i] + export_discharge[i]
+            <= max(0.0, output_cap - interval.pv_energy_kwh) / params.eta_discharge
+        )
+        # Clipping is physical saturation only, never a free economic curtailment.
+        if interval.pv_energy_kwh > output_cap:
+            clipping = pulp.LpVariable(f"pv_clipping_{i}", cat="Binary")
+            problem += clipped <= interval.pv_energy_kwh * clipping
+            problem += output >= output_cap - big_m * (1 - clipping)
+        else:
+            problem += clipped == 0
         problem += (
             grid_import[i]
             - grid_export[i]
-            == net_demand
-            + (local_charge[i] + grid_charge[i]) / params.eta_charge
-            - (local_discharge[i] + export_discharge[i]) * params.eta_discharge
+            == load - output
         ), f"meter_balance_{i}"
 
         # Native dispatch is the minimum of demand/surplus, power and available
         # energy/headroom. Physical saturation must not become an economic penalty
         # that rewards switching out of LOCAL_MSC.
         upper_soc = min(params.battery_capacity_kwh, params.soc_max_kwh)
-        ev_fixed_on = 1 if interval.ev_minimum or interval.ev_opportunistic else 0
         inactive = 1 - local_mode
-        fixed_net = interval.load_energy_kwh + ev_energy * ev_fixed_on - interval.pv_energy_kwh
+        fixed_net = min(fixed_load, output_cap) - interval.pv_energy_kwh
         limiter = pulp.LpVariable(f"native_limiter_{i}", cat="Binary")
         problem += limiter <= local_mode
         if fixed_net >= 0:
             fixed_discharge = min(
                 fixed_net / params.eta_discharge,
                 params.max_discharge_kw * dt_h,
+                max(0.0, output_cap - interval.pv_energy_kwh) / params.eta_discharge,
             )
             problem += local_charge[i] == 0
             problem += grid_export[i] <= params.site_export_limit_kw * dt_h * inactive
@@ -433,7 +467,10 @@ def optimise_modes(
                 params.max_charge_kw * dt_h,
             )
             problem += local_discharge[i] == 0
-            problem += grid_import[i] <= params.site_import_limit_kw * dt_h * inactive
+            if fixed_load <= output_cap:
+                problem += grid_import[i] <= params.site_import_limit_kw * dt_h * inactive
+            else:
+                problem += grid_export[i] <= params.site_export_limit_kw * dt_h * inactive
             problem += local_charge[i] <= fixed_charge
             problem += (
                 local_charge[i] >= fixed_charge * (local_mode + limiter - 1)
@@ -469,10 +506,10 @@ def optimise_modes(
         ), f"opportunistic_ev_no_import_{i}"
         if params.inverter_limit_kw is not None:
             problem += (
-                grid_import[i] <= params.inverter_limit_kw * dt_h
+                output >= -params.inverter_limit_kw * dt_h
             ), f"inverter_limit_{i}"
             problem += (
-                grid_export[i] <= params.inverter_limit_kw * dt_h
+                output <= params.inverter_limit_kw * dt_h
             ), f"inverter_export_limit_{i}"
 
         buy = interval.buy_price + params.import_price_adjustment_pln_kwh

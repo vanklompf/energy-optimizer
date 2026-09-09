@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import logging
+import math
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -70,6 +71,8 @@ class PhysicalSnapshot:
     load_power_kw: float | None = None
     ems_mode: str | None = None
     pv_power_kw: float | None = None
+    load_power_updated_at: dt.datetime | None = None
+    pv_power_updated_at: dt.datetime | None = None
     sampled_at: dt.datetime | None = None
     battery_power_updated_at: dt.datetime | None = None
     grid_import_updated_at: dt.datetime | None = None
@@ -293,29 +296,32 @@ class SigenergyController:
         cancel_event: asyncio.Event | None,
     ) -> SigenergyControlResult:
         mode = SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST
-        # Write charge limit for this command from explicit config/intent power.
-        # The effective import cap is an AC meter limit. House/EV demand is live state,
-        # not a capability, so remove it from the headroom immediately before the write.
+        # Recheck live site and shared inverter headroom immediately before the write.
         physical = await self._read_physical()
-        if physical.load_power_kw is not None:
-            house_demand_kw = physical.load_power_kw
-            pv_power_kw = physical.pv_power_kw or 0.0
-        else:
-            house_demand_kw = max(
-                0.0, (physical.grid_import_kw or 0.0) - (physical.grid_export_kw or 0.0)
+        if not self._headroom_telemetry_fresh(physical):
+            return await self._failure_fallback(
+                command_id, "live_headroom_telemetry_unavailable", t0, cancel_event
             )
-            pv_power_kw = 0.0
+        assert physical.load_power_kw is not None and physical.pv_power_kw is not None
         capabilities = self._require_capabilities()
         charge_limit = charge_command_limit_kw(
             intent.requested_power_kw,
             capabilities,
-            house_demand_kw=house_demand_kw,
-            pv_power_kw=pv_power_kw,
+            house_demand_kw=physical.load_power_kw,
+            pv_power_kw=physical.pv_power_kw,
             eta_charge=self._settings.eta_charge,
         )
         if charge_limit < self._settings.battery_control_deadband_kw:
             return await self._failure_fallback(
                 command_id, "site_import_headroom_exhausted", t0, cancel_event
+            )
+        if (
+            charge_limit / self._settings.eta_charge
+            + physical.load_power_kw - physical.pv_power_kw
+            < self._settings.battery_control_min_actionable_meter_effect_kw
+        ):
+            return await self._failure_fallback(
+                command_id, "live_grid_charge_below_actionable_meter_effect", t0, cancel_event
             )
         ack = await self._tracked_number(
             self._settings.battery_control_charge_limit_entity,
@@ -366,8 +372,8 @@ class SigenergyController:
 
         ESS First zeroes PV whenever it is producing, at any discharge limit, so under
         it a daylight export sells stored energy while discarding generation. PV First
-        keeps PV on and exports PV plus battery. An unreadable PV sensor keeps ESS
-        First: it exports strictly less, and the export bounds still fail closed.
+        keeps PV on and exports PV plus battery. Missing/stale headroom evidence
+        blocks the subsequent power write regardless of the selected mode.
         """
         s = self._settings
         physical = await self._read_physical()
@@ -385,14 +391,10 @@ class SigenergyController:
         cancel_event: asyncio.Event | None,
     ) -> SigenergyControlResult:
         s = self._settings
-        mode, physical = await self._export_mode()
-        if mode not in SIGENERGY_DISCHARGE_MODES:
-            return self._fail(command_id, ControllerState.ARMED_IDLE, "discharge_mode_invalid", t0)
-
-        # Give the inverter the operating reserve as a hard floor as well. Cut-off
+        # Give the inverter the action-specific cut-off. Cut-off
         # enforcement is uncharacterized here, so physical verification below still
         # rejects samples that cross it.
-        soc_floor_pct = max(intent.cutoff_soc_pct, s.battery_control_min_soc_pct)
+        soc_floor_pct = max(intent.cutoff_soc_pct, 0.0)
         cutoff_ack = await self._tracked_number(
             s.battery_control_discharge_cutoff_entity,
             soc_floor_pct,
@@ -403,6 +405,14 @@ class SigenergyController:
                 command_id, "discharge_cutoff_unacknowledged", t0, cancel_event
             )
 
+        mode, physical = await self._export_mode()
+        if mode not in SIGENERGY_DISCHARGE_MODES:
+            return self._fail(command_id, ControllerState.ARMED_IDLE, "discharge_mode_invalid", t0)
+        if not self._headroom_telemetry_fresh(physical):
+            return await self._failure_fallback(
+                command_id, "live_headroom_telemetry_unavailable", t0, cancel_event
+            )
+        assert physical.load_power_kw is not None and physical.pv_power_kw is not None
         capabilities = self._require_capabilities()
         meter_limit_kw = min(
             capabilities.grid_export_limit_kw,
@@ -422,6 +432,17 @@ class SigenergyController:
         if discharge_limit < s.battery_control_deadband_kw:
             return await self._failure_fallback(
                 command_id, "site_export_headroom_exhausted", t0, cancel_event
+            )
+        pv_contribution_kw = (
+            physical.pv_power_kw if mode == s.battery_control_export_pv_command_mode else 0.0
+        )
+        if (
+            intent.export
+            and discharge_limit * s.eta_discharge + pv_contribution_kw - physical.load_power_kw
+            < s.battery_control_min_actionable_meter_effect_kw
+        ):
+            return await self._failure_fallback(
+                command_id, "live_export_below_actionable_meter_effect", t0, cancel_event
             )
         limit_ack = await self._tracked_number(
             s.battery_control_discharge_limit_entity,
@@ -716,7 +737,7 @@ class SigenergyController:
             (s.battery_control_charge_cutoff_entity, charge_cutoff),
             (
                 s.battery_control_discharge_cutoff_entity,
-                max(discharge_cutoff, s.battery_control_min_soc_pct),
+                discharge_cutoff,
             ),
         )
 
@@ -1098,6 +1119,8 @@ class SigenergyController:
             soc_pct=soc.as_float() if soc else None,
             ems_mode=mode.state if mode else None,
             pv_power_kw=pv.as_float() if pv else None,
+            load_power_updated_at=(load.last_reported or load.last_updated) if load else None,
+            pv_power_updated_at=(pv.last_reported or pv.last_updated) if pv else None,
             sampled_at=now,
             battery_power_updated_at=batt.last_updated if batt else None,
             grid_import_updated_at=grid_in.last_updated if grid_in else None,
@@ -1107,6 +1130,31 @@ class SigenergyController:
             discharge_limit_kw=discharge_lim.as_float() if discharge_lim else None,
             charge_cutoff_pct=charge_cut.as_float() if charge_cut else None,
             discharge_cutoff_pct=discharge_cut.as_float() if discharge_cut else None,
+        )
+
+    def _headroom_telemetry_fresh(self, physical: PhysicalSnapshot) -> bool:
+        now = dt.datetime.now(tz=dt.UTC)
+
+        def fresh(value: float | None, updated_at: dt.datetime | None) -> bool:
+            return bool(
+                value is not None
+                and math.isfinite(value)
+                and value >= 0.0
+                and updated_at is not None
+                and 0.0 <= (now - updated_at).total_seconds()
+                <= self._settings.battery_control_max_telemetry_age_seconds
+            )
+
+        # Sigen stops reporting PV after it reaches zero at sunset. A fresh load
+        # report proves the integration is live, so pinned zero PV remains valid.
+        return fresh(physical.load_power_kw, physical.load_power_updated_at) and (
+            physical.pv_power_kw is not None
+            and math.isfinite(physical.pv_power_kw)
+            and physical.pv_power_kw >= 0.0
+            and (
+                abs(physical.pv_power_kw) < 1e-9
+                or fresh(physical.pv_power_kw, physical.pv_power_updated_at)
+            )
         )
 
     def _require_capabilities(self) -> EffectiveCapabilities:

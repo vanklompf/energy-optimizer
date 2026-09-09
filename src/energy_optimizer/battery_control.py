@@ -166,9 +166,7 @@ def intent_from_plan_mode(
         interval_start=step.interval_start,
         direction=ControlDirection.DISCHARGE,
         requested_power_kw=command_kw,
-        cutoff_soc_pct=settings.battery_control_min_soc_pct
-        if cutoff_soc_pct is None
-        else cutoff_soc_pct,
+        cutoff_soc_pct=0.0 if cutoff_soc_pct is None else cutoff_soc_pct,
         expiry=expiry,
         grid_charge=False,
         export=True,

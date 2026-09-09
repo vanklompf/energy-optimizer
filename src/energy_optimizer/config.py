@@ -126,10 +126,8 @@ class Settings(BaseSettings):
     battery_capacity_kwh: float | None = Field(default=None, gt=0)
     battery_max_charge_kw: float | None = Field(default=None, gt=0)
     battery_max_discharge_kw: float | None = Field(default=None, gt=0)
-    # Manufacturer/BMS protected usable-empty point. The ordinary operating reserve
-    # is separate so EV charging can deliberately consume it without permitting
-    # household discharge or economic export below the reserve.
-    battery_hard_soc_min_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+    # Displayed usable-empty and the control minimum are fixed at zero; the BMS
+    # owns physical protection. Only the planner operating reserve is configurable.
     battery_soc_min_pct: float = 15.0
     battery_soc_max_pct: float = 100.0
     battery_round_trip_efficiency: float = 0.90
@@ -251,7 +249,6 @@ class Settings(BaseSettings):
     battery_control_local_charge_cutoff_pct: float | None = Field(default=None, ge=0, le=100)
     battery_control_local_discharge_cutoff_pct: float | None = Field(default=None, ge=0, le=100)
 
-    battery_control_min_soc_pct: float = Field(default=15.0, ge=0, le=100)
     battery_control_max_soc_pct: float = Field(default=100.0, ge=0, le=100)
     battery_control_charge_cutoff_margin_pct: float = Field(default=0.5, ge=0, le=100)
     battery_control_discharge_cutoff_margin_pct: float = Field(default=0.5, ge=0, le=100)
@@ -307,10 +304,6 @@ class Settings(BaseSettings):
         return self._configured_battery_capacity() * self.battery_soc_min_pct / 100.0
 
     @property
-    def hard_soc_min_kwh(self) -> float:
-        return self._configured_battery_capacity() * self.battery_hard_soc_min_pct / 100.0
-
-    @property
     def soc_max_kwh(self) -> float:
         return self._configured_battery_capacity() * self.battery_soc_max_pct / 100.0
 
@@ -352,11 +345,9 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_battery_soc_thresholds(self) -> Self:
-        if not (
-            self.battery_hard_soc_min_pct <= self.battery_soc_min_pct <= self.battery_soc_max_pct
-        ):
+        if not (0.0 <= self.battery_soc_min_pct <= self.battery_soc_max_pct <= 100.0):
             raise ValueError(
-                "battery SoC thresholds must be ordered: hard floor <= reserve <= maximum"
+                "battery SoC thresholds must be ordered: 0 <= reserve <= maximum <= 100"
             )
         return self
 
@@ -472,20 +463,9 @@ class Settings(BaseSettings):
                     "control requires explicit local restore values: "
                     + ", ".join(missing_restore)
                 )
-            if not (
-                self.battery_hard_soc_min_pct
-                <= self.battery_control_min_soc_pct
-                <= self.battery_control_max_soc_pct
-                <= self.battery_soc_max_pct
-            ):
+            if not (0.0 <= self.battery_control_max_soc_pct <= self.battery_soc_max_pct):
                 raise ValueError(
-                    "battery control SoC must be ordered: hard floor <= control minimum "
-                    "<= control maximum <= battery maximum"
-                )
-            if self.battery_control_min_soc_pct < self.battery_soc_min_pct - 1e-9:
-                raise ValueError(
-                    "battery_control_min_soc_pct must be at least the operating reserve "
-                    "(battery_soc_min_pct)"
+                    "battery control SoC must be ordered: 0 <= control maximum <= battery maximum"
                 )
 
     @field_validator("pv_planes", mode="before")

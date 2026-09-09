@@ -16,7 +16,6 @@ def test_derived_efficiencies_and_soc(monkeypatch) -> None:
     assert abs(s.eta_charge - math.sqrt(0.9)) < 1e-9
     assert abs(s.eta_discharge - math.sqrt(0.9)) < 1e-9
     assert abs(s.soc_min_kwh - 18.08 * 0.20) < 1e-9
-    assert abs(s.hard_soc_min_kwh - 0.0) < 1e-9
     assert abs(s.soc_max_kwh - 18.08) < 1e-9
 
 
@@ -41,13 +40,13 @@ def test_load_history_bootstrap_defaults_cover_forecast_lookback() -> None:
     assert s.telemetry_history_bootstrap_days == 28
 
 
-def test_battery_soc_thresholds_must_be_ordered() -> None:
-    with pytest.raises(ValueError, match="hard.*reserve.*maximum"):
+@pytest.mark.parametrize("reserve,maximum", [(-1, 100), (20, 15), (15, 101)])
+def test_battery_soc_thresholds_must_be_ordered(reserve: float, maximum: float) -> None:
+    with pytest.raises(ValueError, match="0.*reserve.*maximum"):
         Settings(
             db=":memory:",
-            battery_hard_soc_min_pct=20,
-            battery_soc_min_pct=15,
-            battery_soc_max_pct=100,
+            battery_soc_min_pct=reserve,
+            battery_soc_max_pct=maximum,
         )
 
 
@@ -187,6 +186,16 @@ def test_control_mode_allows_direction_flags_off() -> None:
     )  # type: ignore[arg-type]
 
 
+def test_removed_soc_floors_are_not_configurable(monkeypatch) -> None:
+    for name in ("battery_hard_soc_min_pct", "battery_control_min_soc_pct"):
+        assert name not in Settings.model_fields
+        monkeypatch.setenv(f"EO_{name.upper()}", "90")
+    s = Settings(**_control_kwargs(battery_soc_min_pct=25.0))  # type: ignore[arg-type]
+    assert s.battery_soc_min_pct == 25.0
+    assert "battery_hard_soc_min_pct" not in s.model_dump()
+    assert "battery_control_min_soc_pct" not in s.model_dump()
+
+
 def test_dry_run_with_direction_flags_does_not_actuate() -> None:
     s = Settings(
         db=":memory:",
@@ -224,7 +233,7 @@ def test_dry_run_with_direction_flags_does_not_actuate() -> None:
         ("battery_control_cadence_seconds", 0, "cadence|positive|non.?positive"),
         ("battery_control_max_plan_age_seconds", -1, "plan.?age|positive|non.?positive"),
         (
-            "battery_control_min_soc_pct",
+            "battery_control_max_soc_pct",
             101.0,
             "SoC|soc|ordered|reserve|maximum|minimum",
         ),

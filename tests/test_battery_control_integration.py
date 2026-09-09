@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from dataclasses import replace
 
 import pytest
 
@@ -100,7 +101,20 @@ def _seed_plan(store: Store, now: dt.datetime, *, grid_to_batt: float = 0.5) -> 
 
 
 @pytest.mark.asyncio
-async def test_charge_happy_path(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "missing_field",
+    ["load_power_kw", "pv_power_kw", "load_power_updated_at", "pv_power_updated_at"],
+)
+async def test_emulated_physical_preserves_missing_headroom_evidence(missing_field) -> None:
+    snapshot = replace(
+        phys(0.0, load_kw=0.1, pv_kw=0.0), **{missing_field: None}
+    )
+    observed = await EmulatedPhysical([snapshot]).read_physical()
+    assert getattr(observed, missing_field) is None
+
+
+@pytest.mark.asyncio
+async def test_charge_happy_path() -> None:
     settings = _settings()
     ha = EmulatedHa(
         states={
@@ -123,17 +137,21 @@ async def test_charge_happy_path(monkeypatch) -> None:
     )
     physical = EmulatedPhysical(
         [
-            phys(0.0, ems_mode="Standby"),
-            phys(0.05, ems_mode="Standby"),
+            phys(0.0, ems_mode="Standby", load_kw=0.1, pv_kw=0.0),
+            phys(0.05, ems_mode="Standby", load_kw=0.1, pv_kw=0.0),
             phys(
                 0.5,
                 grid_in=0.6,
+                load_kw=0.1,
+                pv_kw=0.0,
                 ems_mode="Command Charging (Grid First)",
                 charge_limit_kw=0.5,
             ),
             phys(
                 0.5,
                 grid_in=0.6,
+                load_kw=0.1,
+                pv_kw=0.0,
                 ems_mode="Command Charging (Grid First)",
                 charge_limit_kw=0.5,
             ),
@@ -157,7 +175,8 @@ async def test_charge_happy_path(monkeypatch) -> None:
         monotonic=mono,
     )
     ok = await controller.apply_intent(_intent())
-    assert ok.control.failure_reason is None or ok.control.physical_verified
+    assert ok.control.failure_reason is None
+    assert ok.control.physical_verified is True
 
 
 @pytest.mark.asyncio

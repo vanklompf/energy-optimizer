@@ -419,20 +419,17 @@ policy fields.
 
 ### D3 — SoC floors on this site
 
-HpeNas deploys `battery_soc_min_pct` and `battery_control_min_soc_pct` both at
-15%, with validators forcing control min ≥ reserve. That is one operating
-reserve copied twice.
+Implemented: usable-empty and the control minimum are fixed at 0%; the BMS
+owns physical reserve. `battery_soc_min_pct` is the only configurable minimum
+SoC policy and remains the planner operating reserve.
 
-- Write discharge cut-off from `battery_soc_min_pct` (the operating reserve).
-- Delete `battery_control_min_soc_pct` if no remaining caller needs a distinct
-  control floor.
-- Keep `battery_hard_soc_min_pct` (BMS usable-empty / EV-may-consume-reserve
-  distinction in DESIGN.md).
+- Removed `battery_hard_soc_min_pct` and `battery_control_min_soc_pct`, their
+  environment/inventory surfaces, and the control-minimum >= reserve validation.
+- Discharge commands retain explicit action cutoffs and verification margins;
+  the default control cutoff is zero, not a duplicate planner reserve.
 - Keep `battery_control_local_discharge_cutoff_pct` as the **idle restore**
   value (Step C). It happens to equal the reserve on HpeNas; it is still a
   restore number, not a planner constraint.
-- Inventory: drop `energy_optimizer_battery_control_min_soc_pct` if the
-  setting dies.
 
 ### D4 — skip EV relay actuation when disabled
 

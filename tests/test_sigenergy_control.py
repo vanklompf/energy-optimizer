@@ -12,7 +12,14 @@ from energy_optimizer.battery_control import (
     ControllerState,
 )
 from energy_optimizer.config import Settings
-from energy_optimizer.ha_client import ENTITY_EMS_MODE, AckResult, AckStatus, HaState
+from energy_optimizer.ha_client import (
+    ENTITY_CONSUMED_POWER,
+    ENTITY_EMS_MODE,
+    ENTITY_PV_POWER,
+    AckResult,
+    AckStatus,
+    HaState,
+)
 from energy_optimizer.sigenergy_control import PhysicalSnapshot, SigenergyController
 
 
@@ -125,6 +132,8 @@ class FakePhysical:
             soc_pct=snap.soc_pct,
             ems_mode=snap.ems_mode,
             pv_power_kw=snap.pv_power_kw,
+            load_power_updated_at=now,
+            pv_power_updated_at=now,
             sampled_at=now,
             battery_power_updated_at=now,
             grid_import_updated_at=now,
@@ -156,8 +165,8 @@ def _phys(
     updated_at: dt.datetime | None = None,
     charge_limit_kw: float | None = None,
     discharge_limit_kw: float | None = None,
-    pv_kw: float | None = None,
-    load_kw: float | None = None,
+    pv_kw: float | None = 0.0,
+    load_kw: float | None = 0.0,
 ) -> PhysicalSnapshot:
     ts = updated_at or dt.datetime.now(tz=dt.UTC)
     return PhysicalSnapshot(
@@ -168,6 +177,8 @@ def _phys(
         soc_pct=soc,
         ems_mode=ems_mode,
         pv_power_kw=pv_kw,
+        load_power_updated_at=ts,
+        pv_power_updated_at=ts,
         sampled_at=ts,
         battery_power_updated_at=ts,
         grid_import_updated_at=ts,
@@ -383,7 +394,8 @@ async def test_non_export_discharge_is_not_a_supported_remote_action() -> None:
 
 
 @pytest.mark.asyncio
-async def test_export_uses_ess_first_mode_and_requires_physical_export() -> None:
+@pytest.mark.parametrize("cutoff", [0.0, 5.0, 15.0, 30.0])
+async def test_export_uses_ess_first_mode_and_requires_physical_export(cutoff: float) -> None:
     settings = _discharge_settings(battery_export_enabled=True)
     ha = _armed_ha(settings)
     physical = FakePhysical(
@@ -400,7 +412,9 @@ async def test_export_uses_ess_first_mode_and_requires_physical_export() -> None
         ]
     )
     controller = _stepping_controller(ha, physical, settings)
-    result = await controller.apply_intent(_discharge_intent(power=2.0, export=True))
+    result = await controller.apply_intent(
+        _discharge_intent(power=2.0, export=True, cutoff=cutoff)
+    )
 
     assert result.control.failure_reason is None
     assert result.control.physical_verified is True
@@ -409,6 +423,10 @@ async def test_export_uses_ess_first_mode_and_requires_physical_export() -> None
         data["option"] for domain, _, data in result.service_calls if domain == "select"
     ]
     assert options[-1] == "Command Discharging (ESS First)"
+    assert (
+        "number", "set_value",
+        {"entity_id": settings.battery_control_discharge_cutoff_entity, "value": cutoff},
+    ) in result.service_calls
 
 
 @pytest.mark.asyncio
@@ -448,7 +466,7 @@ async def test_export_discharge_limit_is_clamped_to_meter_headroom() -> None:
 
 
 @pytest.mark.asyncio
-async def test_daylight_export_subtracts_live_pv_surplus_from_meter_headroom() -> None:
+async def test_daylight_export_shares_inverter_with_pv_despite_house_load() -> None:
     settings = _discharge_settings(battery_export_enabled=True)
     ha = _armed_ha(settings)
     physical = FakePhysical(
@@ -460,7 +478,7 @@ async def test_daylight_export_subtracts_live_pv_surplus_from_meter_headroom() -
                 grid_out=5.5,
                 soc=60.0,
                 ems_mode="Command Discharging (PV First)",
-                discharge_limit_kw=4.5 / settings.eta_discharge,
+                discharge_limit_kw=4.0 / settings.eta_discharge,
                 pv_kw=2.0,
                 load_kw=0.5,
             ),
@@ -481,7 +499,104 @@ async def test_daylight_export_subtracts_live_pv_surplus_from_meter_headroom() -
         and service == "set_value"
         and data["entity_id"] == settings.battery_control_discharge_limit_entity
     ]
-    assert writes[-1]["value"] == pytest.approx(4.5 / settings.eta_discharge)
+    assert writes[-1]["value"] == pytest.approx(4.0 / settings.eta_discharge)
+
+
+@pytest.mark.parametrize("house,pv,ac_bound", [(5.0, 0.0, 6.6), (12.0, 1.0, 3.0)])
+async def test_final_charge_write_uses_independent_live_bounds(
+    monkeypatch, house, pv, ac_bound,
+) -> None:
+    settings = _settings(site_import_limit_kw=14.0, inverter_limit_kw=6.6)
+    ha = _armed_ha(settings)
+    controller = _stepping_controller(
+        ha, FakePhysical([_phys(0.0, load_kw=house, pv_kw=pv)]), settings,
+    )
+
+    async def verified(*args, **kwargs):
+        return True, None
+
+    monkeypatch.setattr(controller, "_verify_charge_command", verified)
+    result = await controller._command_charge(
+        _intent(power=8.8), "test", 0.0, cancel_event=None,
+    )
+    assert result.control.commanded_power_kw == pytest.approx(ac_bound * settings.eta_charge)
+    assert ha.calls[0][2]["value"] == pytest.approx(ac_bound * settings.eta_charge)
+
+
+@pytest.mark.parametrize("export", [False, True])
+@pytest.mark.parametrize("field", ["load_power", "pv_power"])
+@pytest.mark.parametrize("invalid", ["stale", "missing_timestamp", "missing_value", "nan"])
+async def test_final_power_write_requires_fresh_headroom_evidence(
+    monkeypatch, export, field, invalid,
+) -> None:
+    settings = _discharge_settings(battery_export_enabled=True)
+    ha = _armed_ha(settings)
+    snapshot = _phys(0.0, pv_kw=1.0, load_kw=0.5)
+    if invalid == "stale":
+        setattr(snapshot, f"{field}_updated_at", snapshot.sampled_at - dt.timedelta(minutes=10))
+    elif invalid == "missing_timestamp":
+        setattr(snapshot, f"{field}_updated_at", None)
+    else:
+        setattr(snapshot, f"{field}_kw", None if invalid == "missing_value" else float("nan"))
+    controller = _stepping_controller(
+        ha, FakePhysical([snapshot], freeze_timestamps=True), settings,
+    )
+    failures = []
+
+    async def fallback(command_id, reason, *args):
+        failures.append(reason)
+        return None
+
+    monkeypatch.setattr(controller, "_failure_fallback", fallback)
+    if export:
+        await controller._command_discharge(
+            _discharge_intent(power=2.0, export=True), "test", 0.0, cancel_event=None,
+        )
+    else:
+        await controller._command_charge(_intent(power=2.0), "test", 0.0, cancel_event=None)
+    assert failures == ["live_headroom_telemetry_unavailable"]
+    assert not any(
+        data["entity_id"] in {
+            settings.battery_control_charge_limit_entity,
+            settings.battery_control_discharge_limit_entity,
+        }
+        for _, _, data in ha.calls
+    )
+
+
+@pytest.mark.parametrize("fresh_report", [False, True])
+async def test_live_headroom_uses_sensor_report_time_not_fetch_time(fresh_report) -> None:
+    settings = _settings()
+    now = dt.datetime.now(tz=dt.UTC)
+    ha = FakeHa(states={
+        entity: replace(
+            _state(entity, value), last_updated=now - dt.timedelta(minutes=10),
+            last_reported=now if fresh_report else None,
+        )
+        for entity, value in ((ENTITY_CONSUMED_POWER, "5.0"), (ENTITY_PV_POWER, "1.0"))
+    })
+    controller = SigenergyController(ha, settings)
+    snapshot = await controller._read_physical()
+    assert snapshot.sampled_at >= now
+    assert controller._headroom_telemetry_fresh(snapshot) is fresh_report
+
+
+async def test_live_headroom_accepts_pinned_zero_pv_when_load_is_fresh() -> None:
+    settings = _settings()
+    now = dt.datetime.now(tz=dt.UTC)
+    ha = FakeHa(states={
+        ENTITY_CONSUMED_POWER: replace(_state(ENTITY_CONSUMED_POWER, "0.5"), last_reported=now),
+        ENTITY_PV_POWER: replace(
+            _state(ENTITY_PV_POWER, "0.0"),
+            last_updated=now - dt.timedelta(hours=3),
+            last_reported=None,
+        ),
+    })
+    controller = SigenergyController(ha, settings)
+
+    snapshot = await controller._read_physical()
+
+    assert controller._headroom_telemetry_fresh(snapshot) is True
 
 
 @pytest.mark.asyncio
@@ -682,6 +797,27 @@ def test_discharge_sample_rejection_reasons(
     assert reason == expected
 
 
+@pytest.mark.parametrize("soc", [0.0, 0.5, 0.6])
+def test_zero_discharge_floor_retains_verification_margin(soc: float) -> None:
+    settings = _discharge_settings(battery_export_enabled=True)
+    snapshot = _phys(
+        -1.0, grid_out=0.5, soc=soc,
+        ems_mode=settings.battery_control_export_command_mode,
+        discharge_limit_kw=1.0,
+    )
+    controller = _stepping_controller(_armed_ha(settings), FakePhysical([snapshot]), settings)
+    reason = controller._reject_discharge_sample(
+        snapshot,
+        _discharge_intent(power=1.0, export=True, cutoff=0.0),
+        min_kw=0.5,
+        commanded_mode=settings.battery_control_export_command_mode,
+        commanded_discharge_limit_kw=1.0,
+        soc_floor_pct=0.0,
+        command_started_at=dt.datetime(2020, 1, 1, tzinfo=dt.UTC),
+    )
+    assert reason == ("soc_floor_breached" if soc <= 0.5 else None)
+
+
 def test_verified_discharge_is_accepted_when_site_load_absorbs_export() -> None:
     settings = _discharge_settings(battery_export_enabled=True)
     snapshot = _phys(
@@ -768,8 +904,9 @@ async def test_characterized_charge_order_when_ack_reliable() -> None:
 
 
 @pytest.mark.asyncio
-async def test_fallback_turns_remote_ems_off() -> None:
-    settings = _settings()
+@pytest.mark.parametrize("cutoff", [0.0, 10.0, 15.0])
+async def test_fallback_turns_remote_ems_off(cutoff: float) -> None:
+    settings = _settings(battery_control_local_discharge_cutoff_pct=cutoff)
     ha = FakeHa(
         states={
             settings.battery_control_remote_ems_switch_entity: _state(
@@ -809,6 +946,10 @@ async def test_fallback_turns_remote_ems_off() -> None:
     # HA number display defect is not treated as a failed restore.
     assert result.control.physical_verified is True
     assert result.control.observed_state.value == "DISARMED"
+    assert (
+        "number", "set_value",
+        {"entity_id": settings.battery_control_discharge_cutoff_entity, "value": cutoff},
+    ) in result.service_calls
 
 
 @pytest.mark.asyncio

@@ -124,7 +124,7 @@ class FakeHaWatchdog:
                 "set_value",
                 {
                     "entity_id": s.battery_control_discharge_cutoff_entity,
-                    "value": max(discharge_cutoff, s.battery_control_min_soc_pct),
+                    "value": discharge_cutoff,
                 },
             ),
             (

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import datetime as dt
 
+import pytest
+
 from energy_optimizer.config import Settings
 from energy_optimizer.watchdog import (
     FakeHaWatchdog,
@@ -52,8 +54,12 @@ def test_expired_and_retained_heartbeats_are_unhealthy() -> None:
     assert heartbeat_is_healthy(None, now=now, expiry_seconds=60) is False
 
 
-def test_fake_watchdog_fallback_on_heartbeat_expiry_uses_configured_restores() -> None:
+@pytest.mark.parametrize("cutoff", [0.0, 10.0, 15.0])
+def test_fake_watchdog_fallback_on_heartbeat_expiry_uses_configured_restores(
+    cutoff: float,
+) -> None:
     settings = _settings()
+    settings.battery_control_local_discharge_cutoff_pct = cutoff
     watchdog = FakeHaWatchdog(
         settings,
         displayed_number_values={
@@ -74,7 +80,7 @@ def test_fake_watchdog_fallback_on_heartbeat_expiry_uses_configured_restores() -
         for call in watchdog.service_calls
         if call[0] == "number" and call[1] == "set_value"
     ]
-    assert values == [8.8, 9.6, 100.0, 15.0]
+    assert values == [8.8, 9.6, 100.0, cutoff]
     assert (
         "switch",
         "turn_off",

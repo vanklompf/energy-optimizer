@@ -56,6 +56,7 @@ def test_native_transition_charges_surplus_and_exports_remainder() -> None:
     result = predict_transition(
         soc_start_kwh=9.5,
         net_demand_kwh=-2.0,
+        pv_energy_kwh=2.0,
         dt_hours=1.0,
         mode=Mode.LOCAL_MSC,
         commanded_battery_kwh=0.0,
@@ -71,6 +72,7 @@ def test_native_transition_discharges_only_to_operating_reserve() -> None:
     result = predict_transition(
         soc_start_kwh=3.0,
         net_demand_kwh=5.0,
+        pv_energy_kwh=0.0,
         dt_hours=1.0,
         mode=Mode.LOCAL_MSC,
         commanded_battery_kwh=0.0,
@@ -165,6 +167,7 @@ def test_local_dispatch_matches_native_transition_regardless_of_prices(
         native = predict_transition(
             soc_start_kwh=soc,
             net_demand_kwh=input_step.load_energy_kwh - input_step.pv_energy_kwh,
+            pv_energy_kwh=input_step.pv_energy_kwh,
             dt_hours=input_step.dt_hours,
             mode=Mode.LOCAL_MSC,
             commanded_battery_kwh=0.0,
@@ -202,6 +205,7 @@ async def test_daily_plan_with_production_solver_matches_native_dispatch() -> No
         physical = predict_transition(
             soc_start_kwh=soc,
             net_demand_kwh=input_step.load_energy_kwh - input_step.pv_energy_kwh,
+            pv_energy_kwh=input_step.pv_energy_kwh,
             dt_hours=input_step.dt_hours,
             mode=step.mode,
             commanded_battery_kwh=step.commanded_battery_kwh,
@@ -281,16 +285,16 @@ def test_integer_feasible_solution_is_rejected_for_control(monkeypatch) -> None:
 
 
 def test_transition_respects_site_limit_and_reports_shortfall() -> None:
-    result = predict_transition(
-        soc_start_kwh=2.0,
-        net_demand_kwh=5.0,
-        dt_hours=1.0,
-        mode=Mode.LOCAL_MSC,
-        commanded_battery_kwh=0.0,
-        params=params(site_import_limit_kw=2.0),
-    )
-    assert result.grid_import_kwh == 2.0
-    assert result.spill_kwh == 3.0
+    with pytest.raises(ValueError, match="unserved demand"):
+        predict_transition(
+            soc_start_kwh=2.0,
+            net_demand_kwh=5.0,
+            pv_energy_kwh=0.0,
+            dt_hours=1.0,
+            mode=Mode.LOCAL_MSC,
+            commanded_battery_kwh=0.0,
+            params=params(site_import_limit_kw=2.0),
+        )
 
 
 def test_transition_rejects_zero_duration() -> None:
@@ -298,6 +302,7 @@ def test_transition_rejects_zero_duration() -> None:
         predict_transition(
             soc_start_kwh=2.0,
             net_demand_kwh=0.0,
+            pv_energy_kwh=0.0,
             dt_hours=0.0,
             mode=Mode.LOCAL_MSC,
             commanded_battery_kwh=0.0,
@@ -356,6 +361,7 @@ def test_transition_export_capacity_respects_inverter_rating() -> None:
     result = predict_transition(
         soc_start_kwh=9.0,
         net_demand_kwh=-3.0,
+        pv_energy_kwh=3.0,
         dt_hours=1.0,
         mode=Mode.EXPORT,
         commanded_battery_kwh=0.0,
@@ -363,7 +369,8 @@ def test_transition_export_capacity_respects_inverter_rating() -> None:
     )
 
     assert result.grid_export_kwh == pytest.approx(1.5)
-    assert result.spill_kwh == pytest.approx(1.5)
+    assert result.pv_clipped_kwh == pytest.approx(1.5)
+    assert result.spill_kwh == 0.0
 
 
 def test_recovered_below_reserve_energy_cannot_be_spent_below_reserve() -> None:
@@ -539,3 +546,126 @@ def test_partial_interval_uses_its_actual_duration() -> None:
     )
     assert result.status == "optimal"
     assert result.steps[0].battery_discharge_kwh <= 0.2 + 1e-6
+
+
+@pytest.mark.parametrize("soc_start", [2.0, 15.0, 20.0])
+@pytest.mark.parametrize("load,pv", [(12.0, 0.0), (12.0, 3.0), (12.0, 8.0),
+                                          (1.0, 12.0), (0.0, 20.0)])
+@pytest.mark.parametrize("sell", [-2.0, 2.0])
+def test_independent_limits_native_matches_simulation(soc_start, load, pv, sell) -> None:
+    p = params(
+        battery_capacity_kwh=20.0, soc_max_kwh=20.0,
+        max_charge_kw=8.8, max_discharge_kw=9.6,
+        site_import_limit_kw=14.0, site_export_limit_kw=6.6, inverter_limit_kw=6.6,
+        grid_charge_enabled=False, export_enabled=False,
+    )
+    result = optimise_modes([interval(0, load_energy_kwh=load, pv_energy_kwh=pv,
+                                      sell_price=sell)], soc_start, p)
+    physical = predict_transition(
+        soc_start_kwh=soc_start, net_demand_kwh=load-pv, pv_energy_kwh=pv,
+        dt_hours=1.0, mode=Mode.LOCAL_MSC, commanded_battery_kwh=0.0, params=p,
+    )
+    assert result.status == "optimal"
+    step = result.steps[0]
+    for name in ("battery_charge_kwh", "battery_discharge_kwh", "grid_import_kwh",
+                 "grid_export_kwh", "soc_kwh_end"):
+        assert getattr(step, name) == pytest.approx(getattr(physical, name), abs=1e-6)
+    output = pv - physical.pv_clipped_kwh - step.battery_charge_kwh / p.eta_charge
+    output += step.battery_discharge_kwh * p.eta_discharge
+    assert abs(output) <= 6.6 + 1e-6
+    assert step.grid_import_kwh - step.grid_export_kwh == pytest.approx(load-output)
+
+
+@pytest.mark.parametrize("load,pv,expected_ac", [(0.0, 0.0, 6.6), (10.0, 0.0, 4.0),
+                                                  (10.0, 2.0, 6.0), (2.0, 2.0, 8.6)])
+def test_grid_charge_has_independent_site_and_inverter_headroom(load, pv, expected_ac) -> None:
+    p = params(
+        battery_capacity_kwh=30.0, soc_max_kwh=30.0, max_charge_kw=20.0,
+        site_import_limit_kw=14.0, site_export_limit_kw=6.6, inverter_limit_kw=6.6,
+    )
+    result = optimise_modes([
+        interval(0, load_energy_kwh=load, pv_energy_kwh=pv, buy_price=-10.0),
+        interval(1, buy_price=0.0, sell_price=0.0),
+    ], 2.0, p)
+    assert result.status == "optimal"
+    step = result.steps[0]
+    assert step.mode is Mode.GRID_CHARGE
+    assert step.battery_charge_kwh == pytest.approx(expected_ac*p.eta_charge, abs=1e-6)
+    physical = predict_transition(
+        soc_start_kwh=2.0, net_demand_kwh=load-pv, pv_energy_kwh=pv,
+        dt_hours=1.0, mode=step.mode, commanded_battery_kwh=step.commanded_battery_kwh,
+        params=p,
+    )
+    assert step.grid_import_kwh == pytest.approx(physical.grid_import_kwh, abs=1e-6)
+
+
+def test_export_shares_output_with_pv_before_serving_house() -> None:
+    p = params(max_discharge_kw=9.6, inverter_limit_kw=6.6, site_export_limit_kw=6.6)
+    result = optimise_modes([interval(0, load_energy_kwh=2.0, pv_energy_kwh=3.0,
+                                      sell_price=10.0)], 9.8, p)
+    assert result.status == "optimal"
+    step = result.steps[0]
+    assert step.mode is Mode.EXPORT
+    assert step.battery_discharge_kwh * p.eta_discharge == pytest.approx(3.6, abs=1e-6)
+    assert step.grid_export_kwh == pytest.approx(4.6)
+
+
+def test_load_beyond_site_plus_inverter_is_infeasible() -> None:
+    result = optimise_modes([interval(0, load_energy_kwh=22.0)], 9.8,
+                            params(inverter_limit_kw=6.6, max_discharge_kw=9.6))
+    assert result.status == "infeasible"
+    assert result.steps == []
+
+
+def test_pv_clipping_at_site_export_cap_preserves_native_charging() -> None:
+    p = params(site_export_limit_kw=1.0, inverter_limit_kw=6.6,
+               grid_charge_enabled=False, export_enabled=False)
+    result = optimise_modes([interval(0, pv_energy_kwh=10.0, load_energy_kwh=1.0,
+                                      sell_price=-10.0)], 8.8, p)
+    assert result.status == "optimal"
+    step = result.steps[0]
+    assert step.battery_charge_kwh == pytest.approx(1.0)
+    assert step.grid_export_kwh == pytest.approx(1.0)
+
+
+def test_ev_and_house_can_import_above_inverter_rating() -> None:
+    result = optimise_modes(
+        [interval(0, load_energy_kwh=5.0, ev_available=True, ev_required_soon=True)],
+        2.0,
+        params(inverter_limit_kw=6.6, ev_charge_power_kw=7.0,
+               ev_minimum_slots=1, ev_target_slots=1),
+    )
+    assert result.status == "optimal"
+    assert result.steps[0].ev_charge_kwh == 7.0
+    assert result.steps[0].grid_import_kwh == 12.0
+
+
+@pytest.mark.parametrize("soc,max_charge,expected_ac_charge", [
+    (5.0, 8.8, 1.4),
+    (9.8, 8.8, 0.0),
+    (9.3, 8.8, 0.5 / math.sqrt(0.9)),
+    (5.0, 0.5, 0.5 / math.sqrt(0.9)),
+])
+@pytest.mark.parametrize("buy", [-10.0, 10.0])
+@pytest.mark.parametrize("load", [7.0, 8.0, 12.0])
+def test_native_stores_dc_excess_while_grid_serves_house(
+    soc, max_charge, expected_ac_charge, buy, load,
+) -> None:
+    p = params(inverter_limit_kw=6.6, site_export_limit_kw=6.6,
+               max_charge_kw=max_charge, grid_charge_enabled=False, export_enabled=False)
+    physical = predict_transition(
+        soc_start_kwh=soc, net_demand_kwh=load-8.0, pv_energy_kwh=8.0,
+        dt_hours=1.0, mode=Mode.LOCAL_MSC, commanded_battery_kwh=0.0, params=p,
+    )
+    result = optimise_modes([
+        interval(0, load_energy_kwh=load, pv_energy_kwh=8.0, buy_price=buy),
+    ], soc, p)
+    assert result.status == "optimal"
+    step = result.steps[0]
+    assert physical.battery_charge_kwh == pytest.approx(expected_ac_charge*p.eta_charge)
+    assert physical.battery_discharge_kwh == 0.0
+    assert physical.grid_import_kwh == pytest.approx(load-6.6)
+    assert physical.pv_clipped_kwh == pytest.approx(1.4-expected_ac_charge)
+    for name in ("battery_charge_kwh", "battery_discharge_kwh", "grid_import_kwh",
+                 "grid_export_kwh", "soc_kwh_end"):
+        assert getattr(step, name) == pytest.approx(getattr(physical, name), abs=1e-6)

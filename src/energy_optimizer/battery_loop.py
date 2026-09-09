@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import logging
+import math
 import time
 
 from sqlalchemy import select
@@ -24,7 +25,11 @@ from .battery_control import (
     PlanModeSnapshot,
     intent_from_plan_mode,
 )
-from .capabilities import EffectiveCapabilities, export_command_limit_kw
+from .capabilities import (
+    EffectiveCapabilities,
+    charge_command_limit_kw,
+    export_command_limit_kw,
+)
 from .config import SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST, Settings
 from .ha_client import (
     ENTITY_BATTERY_POWER,
@@ -693,7 +698,10 @@ class BatteryMixin:
             and battery_effect_missing
             and not opposite_grid_flow
             and not site_limit_exceeded
-            and capabilities.grid_export_limit_kw - grid_export <= deadband
+            and (
+                capabilities.grid_export_limit_kw - grid_export <= deadband
+                or capabilities.inverter_ac_limit_kw - pv <= deadband
+            )
         )
         export_absorbed_by_load = (
             kind is ActionKind.EXPORT
@@ -705,6 +713,7 @@ class BatteryMixin:
         )
         flow_invalid = (
             not grid_telemetry_fresh
+            or (pv_export_mode and (pv is None or not saturation_telemetry_fresh))
             or battery_effect_missing
             or meter_effect_missing
             or opposite_grid_flow
@@ -1292,9 +1301,13 @@ class BatteryMixin:
                 telemetry = session.execute(
                     select(Telemetry).order_by(Telemetry.ts.desc()).limit(1)
                 ).scalar_one_or_none()
-            if telemetry is None or telemetry.load_kw is None:
+            if telemetry is None or any(
+                value is None or not math.isfinite(value) or value < 0.0
+                for value in (telemetry.load_kw, telemetry.pv_kw)
+            ):
                 blockers.append("live_meter_effect_unavailable")
             else:
+                assert telemetry.load_kw is not None and telemetry.pv_kw is not None
                 pv_kw = telemetry.pv_kw or 0.0
                 minimum_effect = s.battery_control_min_actionable_meter_effect_kw
                 capabilities = self.effective_capabilities
@@ -1322,14 +1335,21 @@ class BatteryMixin:
                     if bounded_power_kw < s.battery_control_deadband_kw:
                         blockers.append("live_export_headroom_exceeded")
                 else:
+                    bounded_power_kw = charge_command_limit_kw(
+                        intent.requested_power_kw,
+                        capabilities,
+                        house_demand_kw=telemetry.load_kw,
+                        pv_power_kw=pv_kw,
+                        eta_charge=s.eta_charge,
+                    )
                     expected_import_kw = (
-                        intent.requested_power_kw / s.eta_charge
+                        bounded_power_kw / s.eta_charge
                         + telemetry.load_kw
                         - pv_kw
                     )
                     if expected_import_kw < minimum_effect:
                         blockers.append("live_grid_charge_below_actionable_meter_effect")
-                    if expected_import_kw > capabilities.grid_import_limit_kw:
+                    if bounded_power_kw < s.battery_control_deadband_kw:
                         blockers.append("live_grid_charge_headroom_exceeded")
         prices = self._future_prices(now)
         if not self._have_current_price(prices, now):

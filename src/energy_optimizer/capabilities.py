@@ -102,11 +102,11 @@ class EffectiveCapabilities:
 
     @property
     def grid_import_limit_kw(self) -> float:
-        return min(self.site_import_limit_kw, self.inverter_ac_limit_kw)
+        return self.site_import_limit_kw
 
     @property
     def grid_export_limit_kw(self) -> float:
-        return min(self.site_export_limit_kw, self.inverter_ac_limit_kw)
+        return self.site_export_limit_kw
 
     def as_dict(self) -> dict[str, float]:
         return {
@@ -203,14 +203,14 @@ def charge_command_limit_kw(
     pv_power_kw: float,
     eta_charge: float,
 ) -> float:
-    """Clamp battery charge against live non-PV demand and the symmetric AC limit."""
-    net_demand_kw = max(0.0, house_demand_kw - pv_power_kw)
+    """Bound battery-side charge by independent hybrid AC and whole-site limits."""
     return max(
         0.0,
         min(
             requested_kw,
             capabilities.battery_max_charge_kw,
-            (capabilities.grid_import_limit_kw - net_demand_kw) * eta_charge,
+            (capabilities.inverter_ac_limit_kw + pv_power_kw) * eta_charge,
+            (capabilities.site_import_limit_kw - house_demand_kw + pv_power_kw) * eta_charge,
         ),
     )
 
@@ -224,12 +224,18 @@ def export_command_limit_kw(
     eta_discharge: float,
     meter_limit_kw: float,
 ) -> float:
-    """Bound battery-side discharge by AC headroom, without relying on house load."""
-    surplus_kw = max(0.0, pv_power_kw - house_demand_kw)
-    headroom_kw = min(capabilities.grid_export_limit_kw, meter_limit_kw) - surplus_kw
+    """Bound shared PV/battery AC output separately from whole-site export."""
+    headroom_kw = (
+        min(capabilities.site_export_limit_kw, meter_limit_kw) + house_demand_kw - pv_power_kw
+    )
     return max(
         0.0,
-        min(requested_kw, capabilities.battery_max_discharge_kw, headroom_kw / eta_discharge),
+        min(
+            requested_kw,
+            capabilities.battery_max_discharge_kw,
+            (capabilities.inverter_ac_limit_kw - pv_power_kw) / eta_discharge,
+            headroom_kw / eta_discharge,
+        ),
     )
 
 

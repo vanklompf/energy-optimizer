@@ -911,8 +911,8 @@ async def test_grid_charge_without_live_import_headroom_is_cancelled_before_entr
                 batt_charge_kw=0.0,
                 batt_discharge_kw=0.0,
                 pv_kw=0.0,
-                load_kw=3.0,
-                grid_import_kw=3.0,
+                load_kw=11.0,
+                grid_import_kw=11.0,
                 grid_export_kw=0.0,
                 ems_mode="Maximum Self Consumption",
                 stale=False,
@@ -928,6 +928,46 @@ async def test_grid_charge_without_live_import_headroom_is_cancelled_before_entr
 
     assert result["result"] == "cancelled"
     assert result["reason"] == "control_blocked:live_grid_charge_headroom_exceeded"
+
+
+@pytest.mark.parametrize("house,pv,stale,authorized", [
+    (5.0, 0.0, False, True),
+    (12.0, 0.0, False, True),  # Admit the bounded command, not the unbounded request.
+    (14.0, 0.0, False, False),
+    (5.0, None, False, False),
+    (5.0, 0.0, True, False),
+])
+async def test_charge_admission_uses_independent_live_bounds(
+    monkeypatch, house, pv, stale, authorized,
+) -> None:
+    base = _settings().model_dump()
+    base.update(mode="control", battery_control_enabled=True, ha_token="token",
+                site_import_limit_kw=14.0, inverter_limit_kw=6.6)
+    service = _service(Settings.model_construct(**base))
+    now = dt.datetime(2026, 8, 27, 12, 5, tzinfo=dt.UTC)
+    _seed_plan(service, now, grid_to_battery=1.0)
+    with service.store.session() as session:
+        session.add(Price(
+            interval_start=now.replace(minute=0), buy_gross=0.2,
+            full_price=0.2, sell_gross=0.1, source="api",
+        ))
+        session.add(Telemetry(
+            ts=now - dt.timedelta(minutes=10) if stale else now,
+            soc_pct=40.0, batt_charge_kw=0.0, batt_discharge_kw=0.0,
+            pv_kw=pv, load_kw=house, grid_import_kw=house, grid_export_kw=0.0,
+            ems_mode="Maximum Self Consumption", stale=stale,
+        ))
+
+    async def healthy_watchdog(_now):
+        return True, "ok"
+
+    monkeypatch.setattr(service, "_watchdog_health", healthy_watchdog)
+    intent, run_id, interval_start, age = service.build_battery_control_intent(now)
+    report, _ = await service._evaluate_battery_authorization(
+        intent, now=now, interval_start=interval_start, plan_age=age,
+        lease_held=True, shadow=False, source_run_id=run_id,
+    )
+    assert report.control_authorized is authorized
 
 
 @pytest.mark.parametrize(
@@ -1145,7 +1185,10 @@ async def test_active_monitor_cancels_export_absorbed_by_site_load(monkeypatch) 
         assert evidence["predicate"]["unsafe_grid_flow"] is False
 
 
-async def test_active_monitor_cancels_pv_saturation_without_lockout(monkeypatch) -> None:
+@pytest.mark.parametrize("house_load_kw", [0.0, 3.0])
+async def test_active_monitor_cancels_pv_saturation_without_lockout(
+    monkeypatch, house_load_kw,
+) -> None:
     base = _settings().model_dump()
     base.update(mode="control", battery_control_enabled=True, ha_token="token")
     settings = Settings.model_construct(**base)
@@ -1155,6 +1198,7 @@ async def test_active_monitor_cancels_pv_saturation_without_lockout(monkeypatch)
     saturated_export_kw = (
         service.effective_capabilities.grid_export_limit_kw
         - settings.battery_control_deadband_kw / 2
+        - house_load_kw
     )
 
     class FakeHa:

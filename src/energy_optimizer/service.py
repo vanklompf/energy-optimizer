@@ -268,7 +268,7 @@ class Service(BatteryMixin, PlanningMixin):
             "battery_capacity_kwh": s.battery_capacity_kwh,
             "battery_max_charge_kw": s.battery_max_charge_kw,
             "battery_max_discharge_kw": s.battery_max_discharge_kw,
-            "battery_hard_soc_min_pct": s.battery_hard_soc_min_pct,
+            "battery_hard_soc_min_pct": 0.0,
             "battery_soc_min_pct": s.battery_soc_min_pct,
             "battery_soc_max_pct": s.battery_soc_max_pct,
             "battery_round_trip_efficiency": s.battery_round_trip_efficiency,
@@ -1012,9 +1012,7 @@ class Service(BatteryMixin, PlanningMixin):
         return ModeOptimiserParams(
             battery_capacity_kwh=capabilities.battery_capacity_kwh,
             soc_min_kwh=capabilities.battery_capacity_kwh * s.battery_soc_min_pct / 100.0,
-            battery_hard_min_kwh=(
-                capabilities.battery_capacity_kwh * s.battery_hard_soc_min_pct / 100.0
-            ),
+            battery_hard_min_kwh=0.0,
             soc_max_kwh=capabilities.battery_capacity_kwh * s.battery_soc_max_pct / 100.0,
             max_charge_kw=capabilities.battery_max_charge_kw,
             max_discharge_kw=capabilities.battery_max_discharge_kw,

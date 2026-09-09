@@ -117,6 +117,9 @@ class EmulatedPhysical:
         return PhysicalSnapshot(
             battery_power_kw=snap.battery_power_kw,
             load_power_kw=snap.load_power_kw,
+            pv_power_kw=snap.pv_power_kw,
+            load_power_updated_at=now if snap.load_power_updated_at is not None else None,
+            pv_power_updated_at=now if snap.pv_power_updated_at is not None else None,
             grid_import_kw=snap.grid_import_kw,
             grid_export_kw=snap.grid_export_kw,
             soc_pct=snap.soc_pct,
@@ -142,12 +145,16 @@ def phys(
     ems_mode: str | None = None,
     charge_limit_kw: float | None = None,
     load_kw: float | None = None,
+    pv_kw: float | None = None,
     updated_at: dt.datetime | None = None,
 ) -> PhysicalSnapshot:
     ts = updated_at or dt.datetime.now(tz=dt.UTC)
     return PhysicalSnapshot(
         battery_power_kw=battery_power_kw,
         load_power_kw=load_kw,
+        pv_power_kw=pv_kw,
+        load_power_updated_at=ts if load_kw is not None else None,
+        pv_power_updated_at=ts if pv_kw is not None else None,
         grid_import_kw=grid_in,
         grid_export_kw=grid_out,
         soc_pct=soc,

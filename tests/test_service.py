@@ -423,6 +423,8 @@ def test_optimiser_params_follow_direction_flags() -> None:
     store.create_all()
     off = Service(_settings(), store)
     off_params = off.optimiser_params()
+    assert off_params.battery_hard_min_kwh == 0.0
+    assert off_params.soc_min_kwh == 2.0
     assert off_params.grid_charge_enabled is False
     assert off_params.export_enabled is False
 

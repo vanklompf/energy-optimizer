@@ -46,28 +46,50 @@ def evaluate_replay(
     realized_cost = native_cost = throughput = 0.0
     for interval, decision in zip(intervals, decisions, strict=True):
         net = interval.load_energy_kwh + decision.ev_charge_kwh - interval.pv_energy_kwh
-        planned = predict_transition(
-            soc_start_kwh=planned_soc,
-            net_demand_kwh=net,
-            dt_hours=interval.dt_hours,
-            mode=decision.mode,
-            commanded_battery_kwh=decision.commanded_battery_kwh,
-            params=params,
-        )
+        try:
+            planned = predict_transition(
+                soc_start_kwh=planned_soc,
+                net_demand_kwh=net,
+                pv_energy_kwh=interval.pv_energy_kwh,
+                dt_hours=interval.dt_hours,
+                mode=decision.mode,
+                commanded_battery_kwh=decision.commanded_battery_kwh,
+                params=params,
+            )
+        except ValueError:
+            if decision.mode is Mode.LOCAL_MSC:
+                raise
+            planned = None
         native = predict_transition(
             soc_start_kwh=native_soc,
             net_demand_kwh=net,
+            pv_energy_kwh=interval.pv_energy_kwh,
             dt_hours=interval.dt_hours,
             mode=Mode.LOCAL_MSC,
             commanded_battery_kwh=0.0,
             params=params,
         )
-        # A realized site-limit contradiction would fail physical verification and return
-        # the inverter to local MSC rather than silently rewriting the live command.
-        if decision.mode is not Mode.LOCAL_MSC and planned.spill_kwh > 0:
+        # Live control accepts headroom-clamped commands if still actionable.
+        if planned is not None and decision.mode is not Mode.LOCAL_MSC:
+            battery_energy = (
+                planned.battery_charge_kwh if decision.mode is Mode.GRID_CHARGE
+                else planned.battery_discharge_kwh
+            )
+            meter_energy = (
+                planned.grid_import_kwh if decision.mode is Mode.GRID_CHARGE
+                else planned.grid_export_kwh
+            )
+            if (
+                battery_energy + 1e-6 < params.minimum_action_power_kw * interval.dt_hours
+                or meter_energy + 1e-6
+                < params.minimum_meter_effect_power_kw * interval.dt_hours
+            ):
+                planned = None
+        if planned is None:
             planned = predict_transition(
                 soc_start_kwh=planned_soc,
                 net_demand_kwh=net,
+                pv_energy_kwh=interval.pv_energy_kwh,
                 dt_hours=interval.dt_hours,
                 mode=Mode.LOCAL_MSC,
                 commanded_battery_kwh=0.0,

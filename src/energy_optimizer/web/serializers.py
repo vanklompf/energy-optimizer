@@ -57,7 +57,7 @@ def _ev_control_dict(
         "opportunistic_grid_allowed": False,
         "forecast_surplus_factor": settings.ev_forecast_surplus_factor,
         "battery_reserve_pct": settings.battery_soc_min_pct,
-        "battery_hard_floor_pct": settings.battery_hard_soc_min_pct,
+        "battery_hard_floor_pct": 0.0,
         "battery_full_target_pct": settings.ev_battery_full_soc_pct,
         "policy_explanation": (
             "After the guaranteed departure minimum, the EV is prioritised over "
