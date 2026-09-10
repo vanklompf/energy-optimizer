@@ -613,7 +613,10 @@ def test_soc_age_uses_fresh_reports_when_value_is_unchanged() -> None:
     assert _state_age_seconds(state, now, use_last_reported=True) == 4
 
 
-async def test_verified_command_notifies_after_becoming_active(monkeypatch) -> None:
+@pytest.mark.parametrize("repeated_action", [False, True])
+async def test_verified_command_notifies_after_becoming_active(
+    monkeypatch, repeated_action
+) -> None:
     base = _settings().model_dump()
     base.update(mode="control", battery_control_enabled=True, ha_token="token")
     service = _service(Settings.model_construct(**base))
@@ -625,6 +628,22 @@ async def test_verified_command_notifies_after_becoming_active(monkeypatch) -> N
     with service.store.session() as session:
         action = session.get(BatteryActionRow, action_id)
         intent = service._intent_from_action(action)
+        if repeated_action:
+            previous, _ = create_for_interval(
+                session,
+                ActionSpec(
+                    interval_start=intent.interval_start - dt.timedelta(minutes=15),
+                    interval_end=intent.interval_start,
+                    source_run_id="run-0",
+                    kind=ActionKind.GRID_CHARGE,
+                    requested_power_kw=2.0,
+                    target_energy_kwh=0.5,
+                    cutoff_soc_pct=100.0,
+                ),
+            )
+            previous.status = ActionStatus.COMPLETED.value
+            previous.reason = "interval_expired"
+            previous.active_at = intent.interval_start - dt.timedelta(minutes=15)
 
     async def authorized(*args, **kwargs):
         return SimpleNamespace(control_authorized=True, control_blockers=[]), {}
@@ -671,13 +690,17 @@ async def test_verified_command_notifies_after_becoming_active(monkeypatch) -> N
     result = await service._start_action(action_id, intent, 0.0, now, asyncio.Event())
 
     assert result["result"] == "active"
-    assert notifications == [
-        {
-            "title": "PvOpti: Grid import command active",
-            "message": "Grid import command issued at 2.0 kW until 14:15.",
-            "tags": "battery,arrow_up",
-        }
-    ]
+    assert notifications == (
+        []
+        if repeated_action
+        else [
+            {
+                "title": "PvOpti: Grid import command active",
+                "message": "Grid import command issued at 2.0 kW until 14:15.",
+                "tags": "battery,arrow_up",
+            }
+        ]
+    )
 
 
 async def test_export_notification_reports_clamped_command_power(monkeypatch) -> None:

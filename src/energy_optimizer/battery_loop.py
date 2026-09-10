@@ -457,6 +457,7 @@ class BatteryMixin:
             return await self._restore_action(
                 action_id, ActionStatus.COMPLETED, "interval_expired", lease_lost
             )
+        repeated_action = False
         with self.store.session() as session:
             action = session.get(BatteryActionRow, action_id)
             commanded_power = outcome.control.commanded_power_kw
@@ -466,6 +467,20 @@ class BatteryMixin:
                     action.target_energy_kwh,
                     action.requested_power_kw
                     * (intent.expiry - checked_at).total_seconds() / 3600.0,
+                )
+            if action is not None:
+                previous = session.execute(
+                    select(BatteryActionRow)
+                    .where(BatteryActionRow.interval_start < action.interval_start)
+                    .order_by(BatteryActionRow.interval_start.desc())
+                    .limit(1)
+                ).scalar_one_or_none()
+                repeated_action = bool(
+                    previous is not None
+                    and previous.kind == action.kind
+                    and previous.status == ActionStatus.COMPLETED.value
+                    and previous.reason == "interval_expired"
+                    and _aware(previous.interval_end) == _aware(action.interval_start)
                 )
             transition(
                 session,
@@ -489,12 +504,13 @@ class BatteryMixin:
             if commanded_power_kw is not None
             else " active"
         )
-        await send_battery_notification(
-            self.settings,
-            title=f"PvOpti: {kind} command active",
-            message=f"{kind} command{command_summary} until {until}.",
-            tags="battery,arrow_up" if intent.grid_charge else "battery,arrow_down",
-        )
+        if not repeated_action:
+            await send_battery_notification(
+                self.settings,
+                title=f"PvOpti: {kind} command active",
+                message=f"{kind} command{command_summary} until {until}.",
+                tags="battery,arrow_up" if intent.grid_charge else "battery,arrow_down",
+            )
         return {"result": "active", "action_id": action_id}
 
     async def _monitor_action(
