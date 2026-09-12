@@ -12,7 +12,6 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 
 from ..config import Settings, get_settings
-from ..provenance import runtime_provenance
 from ..scheduler import build_scheduler
 from ..service import Service
 from ..store import Store
@@ -100,9 +99,7 @@ def create_app(settings: Settings | None = None, *, run_scheduler: bool = True) 
 
     @app.get("/healthz")
     def healthz() -> JSONResponse:
-        return JSONResponse(
-            {"status": "ok", "mode": settings.mode, "provenance": runtime_provenance()}
-        )
+        return JSONResponse({"status": "ok", "mode": settings.mode})
 
     @app.get("/auth/login")
     async def auth_login(request: Request):

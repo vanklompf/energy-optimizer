@@ -11,11 +11,6 @@ services:
     build:
       context: .
       target: runtime
-      args:
-        BUILD_GIT_COMMIT: ${EO_BUILD_GIT_COMMIT:-unknown}
-        BUILD_GIT_DIRTY: ${EO_BUILD_GIT_DIRTY:-unknown}
-        BUILD_SOURCE_DIGEST: ${EO_BUILD_SOURCE_DIGEST:-unknown}
-        BUILD_TIMESTAMP: ${EO_BUILD_TIMESTAMP:-unknown}
     image: ${EO_IMAGE:-energy-optimizer:latest}
     container_name: energy-optimizer
     env_file:
@@ -26,7 +21,6 @@ services:
       EO_DB: /data/energy_optimizer.sqlite
       EO_HTTP_HOST: 0.0.0.0
       EO_HTTP_PORT: "8320"
-      EO_CONFIG_DIGEST: ${EO_CONFIG_DIGEST:-unknown}
       TZ: Europe/Warsaw
     ports:
       - "${EO_PORT:-8320}:8320"

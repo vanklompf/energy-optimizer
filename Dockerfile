@@ -43,19 +43,6 @@ CMD ["python", "-m", "uvicorn", "energy_optimizer.web:create_app", "--factory", 
 
 # --- Stage 4: production runtime ---
 FROM python-base AS runtime
-ARG BUILD_GIT_COMMIT=unknown
-ARG BUILD_GIT_DIRTY=unknown
-ARG BUILD_SOURCE_DIGEST=unknown
-ARG BUILD_TIMESTAMP=unknown
-LABEL org.opencontainers.image.revision="${BUILD_GIT_COMMIT}" \
-      org.opencontainers.image.created="${BUILD_TIMESTAMP}" \
-      io.energy-optimizer.git-dirty="${BUILD_GIT_DIRTY}" \
-      io.energy-optimizer.source-digest="${BUILD_SOURCE_DIGEST}"
-ENV EO_BUILD_GIT_COMMIT="${BUILD_GIT_COMMIT}" \
-    EO_BUILD_GIT_DIRTY="${BUILD_GIT_DIRTY}" \
-    EO_BUILD_SOURCE_DIGEST="${BUILD_SOURCE_DIGEST}" \
-    EO_BUILD_TIMESTAMP="${BUILD_TIMESTAMP}" \
-    EO_CONFIG_DIGEST=unknown
 # Place the built SPA in the source tree and reinstall the package (deps already present)
 # so the static assets are bundled into the installed package and served by FastAPI.
 COPY --from=frontend /app/src/energy_optimizer/web/static ./src/energy_optimizer/web/static
