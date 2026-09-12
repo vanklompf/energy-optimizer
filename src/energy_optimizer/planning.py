@@ -15,8 +15,8 @@ from .forecast.load import LoadForecaster, LoadSample
 from .forecast.pv import CORRECTION_MAX, CORRECTION_MIN, PvForecaster
 from .ha_client import HaState
 from .mode_optimiser import ModeIntervalInput
-from .store import Forecast, Price, PstrykMeterInterval, Run, Store, Telemetry
-from .telemetry_energy import complete_hourly_energy
+from .store import EvTelemetry, Forecast, Price, PstrykMeterInterval, Run, Store, Telemetry
+from .telemetry_energy import complete_ev_hourly_energy, complete_hourly_energy
 
 LOAD_LOOKBACK_DAYS = 28
 FORECAST_HISTORY_RETENTION_DAYS = 14
@@ -88,14 +88,12 @@ class PlanningMixin:
                         ev_required_soon=bool(
                             ev_available and ev_departure_at and start < ev_departure_at
                         ),
-                        ev_opportunistic_allowed=bool(
-                            p.is_expensive is not True
-                            and (
-                                now is None
-                                or start.astimezone(ZoneInfo(self.settings.tz)).date()
-                                == now.astimezone(ZoneInfo(self.settings.tz)).date()
-                            )
+                        ev_readiness_active=(
+                            self.settings.ev_readiness_start_hour
+                            <= start.astimezone(ZoneInfo(self.settings.tz)).hour
+                            < self.settings.ev_readiness_end_hour
                         ),
+                        ev_opportunistic_allowed=True,
                     )
                 )
         return intervals
@@ -291,6 +289,12 @@ class PlanningMixin:
                 .scalars()
                 .all()
             )
+            ev_rows = session.execute(
+                select(EvTelemetry)
+                .where(EvTelemetry.ts >= lookback)
+                .where(EvTelemetry.ts < completed_end)
+                .order_by(EvTelemetry.ts)
+            ).scalars().all()
             meter_rows = (
                 session.execute(
                     select(PstrykMeterInterval)
@@ -305,11 +309,16 @@ class PlanningMixin:
             for row in meter_rows
         }
         energy_by_hour = complete_hourly_energy(rows)
+        ev_by_hour = complete_ev_hourly_energy(ev_rows)
+        missing_ev_hours = 0
 
         samples: list[LoadSample] = []
         for hour, energy in sorted(energy_by_hour.items()):
             meter = meter_by_hour.get(hour)
             if meter is None:
+                continue
+            if self.settings.ev_control_enabled and hour not in ev_by_hour:
+                missing_ev_hours += 1
                 continue
 
             # Settlement-boundary balance. Pstryk import/export replace Sigen's grid
@@ -322,6 +331,8 @@ class PlanningMixin:
                 - meter.export_kwh
                 - energy["charge"],
             )
+            if hour in ev_by_hour:
+                corrected_load = max(0.0, corrected_load - ev_by_hour[hour])
             samples.append(LoadSample(ts=hour, load_kw=corrected_load))
         complete_hours = set(energy_by_hour)
         meter_hours = set(meter_by_hour)
@@ -336,6 +347,7 @@ class PlanningMixin:
                 "incomplete_telemetry": max(0, expected_hours - len(complete_hours)),
                 "missing_settlement": len(complete_hours - meter_hours),
                 "settlement_without_complete_telemetry": len(meter_hours - complete_hours),
+                "missing_ev_coverage": missing_ev_hours,
             },
         }
         return samples, diagnostics

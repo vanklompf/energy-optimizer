@@ -212,6 +212,19 @@ export interface EvControl {
   target_soc_pct: number;
   minimum_target_soc_pct: number;
   departure_hour: number;
+  readiness_start_hour: number;
+  readiness_end_hour: number;
+  timezone: string;
+  optional_value_pln_kwh: number;
+  full_value_pln_kwh: number;
+  commitment: {
+    status: string;
+    ready_now: boolean;
+    ready_at: string | null;
+    current_deficit_stored_kwh: number | null;
+    shortfall_minutes: number;
+    soc_trajectory: { interval_end: string; soc_pct: number }[];
+  } | null;
   relay_settle_seconds: number;
   relay_verify_interval_seconds: number;
   relay_verify_timeout_seconds: number;

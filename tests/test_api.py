@@ -88,11 +88,13 @@ def test_status_empty(client: TestClient) -> None:
     assert body["ev_control"]["relay_settle_seconds"] == 5.0
     assert body["ev_control"]["relay_verify_timeout_seconds"] == 30.0
     assert body["ev_control"]["relay_failure_backoff_minutes"] == 30
-    assert body["ev_control"]["opportunistic_grid_allowed"] is False
+    assert body["ev_control"]["opportunistic_grid_allowed"] is True
+    assert body["ev_control"]["readiness_start_hour"] == 9
+    assert body["ev_control"]["readiness_end_hour"] == 18
     assert body["ev_control"]["forecast_surplus_factor"] == 0.8
     assert body["ev_control"]["battery_reserve_pct"] == 15.0
     assert body["ev_control"]["battery_hard_floor_pct"] == 0.0
-    assert "kept above its operating reserve" in body["ev_control"]["policy_explanation"]
+    assert "above reserve" in body["ev_control"]["policy_explanation"]
     assert body["billing_meter"] is None
     assert body["capabilities"]["state"] == "fallback"
     assert body["capabilities"]["effective"]["grid_import_limit_kw"] == 14.0

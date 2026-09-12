@@ -68,6 +68,7 @@ class BatteryMixin:
     store: Store
     controller_owner_id: str
     _battery_control_lock: asyncio.Lock
+    _ev_control_lock: asyncio.Lock
     _battery_lease_healthy: bool
     _last_battery_cycle_at: dt.datetime | None
     _mqtt: MqttPublisher | None
@@ -1299,6 +1300,28 @@ class BatteryMixin:
         telemetry_stale, _ = self._telemetry_stale(now)
         if telemetry_stale:
             blockers.append("telemetry_stale")
+        if s.ev_control_enabled:
+            if self._ev_control_lock.locked():
+                blockers.append("ev_control_transaction_in_progress")
+            ev = self._latest_ev_telemetry()
+            if ev is not None and ev.switch_on:
+                with self.store.session() as session:
+                    site_ts = session.execute(
+                        select(Telemetry.ts).order_by(Telemetry.ts.desc()).limit(1)
+                    ).scalar_one_or_none()
+                if ev.switch_changed is not None and (
+                    site_ts is None or _aware(site_ts) < _aware(ev.switch_changed)
+                ):
+                    blockers.append("ev_start_waiting_for_site_measurement")
+                if ev.stale or (now - _aware(ev.ts)).total_seconds() > 120:
+                    blockers.append("active_ev_telemetry_stale")
+                elif (
+                    ev.switch_changed is not None
+                    and (now - _aware(ev.switch_changed)).total_seconds()
+                    < s.ev_power_start_grace_minutes * 60
+                    and (ev.power_kw is None or ev.power_kw < s.ev_min_charging_power_kw)
+                ):
+                    blockers.append("ev_start_waiting_for_measured_load")
         soc_pct, soc_age = self._latest_soc_with_age(now)
         if soc_pct is None:
             blockers.append("soc_unavailable")

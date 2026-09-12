@@ -400,7 +400,11 @@ export default function NowView() {
             <li><span>Garage relay</span><b>{ev?.switch_on == null ? "Unknown" : ev.switch_on ? "On" : "Off"}</b></li>
             <li><span>Charge power</span><b>{fmt(ev?.power_kw, " kW")}</b></li>
             <li><span>Charging control</span><b>{evControl.enabled ? "Automatic" : "Disabled"}</b></li>
-            <li><span>Departure minimum</span><b>{evControl.minimum_target_soc_pct.toFixed(0)}% by {String(evControl.departure_hour).padStart(2, "0")}:00</b></li>
+            <li><span>Daily readiness</span><b>{evControl.minimum_target_soc_pct.toFixed(0)}% during {String(evControl.readiness_start_hour).padStart(2, "0")}:00–{String(evControl.readiness_end_hour).padStart(2, "0")}:00 ({evControl.timezone})</b></li>
+            <li><span>Commitment at last plan</span><b>{evControl.commitment?.status ?? "Unknown"}</b></li>
+            <li><span>Expected ready</span><b>{evControl.commitment?.ready_at ? new Date(evControl.commitment.ready_at).toLocaleString() : "—"}</b></li>
+            <li><span>Current readiness deficit</span><b>{fmt(evControl.commitment?.current_deficit_stored_kwh, " kWh", 2)}</b></li>
+            <li><span>Planned end SoC</span><b>{fmt(evControl.commitment?.soc_trajectory.at(-1)?.soc_pct, " %", 0)}</b></li>
             <li><span>Full charge target</span><b>{evControl.target_soc_pct.toFixed(0)}%</b></li>
           </ul>
           <p className="reason">{evControl.reason}</p>
@@ -411,8 +415,7 @@ export default function NowView() {
             is forced off and retried no sooner than {evControl.relay_failure_backoff_minutes} minutes later.
           </p>
           <p className="muted">
-            <b>Opportunistic policy:</b> {evControl.policy_explanation} Only {Math.round(evControl.forecast_surplus_factor * 100)}%
-            of predicted same-day surplus is counted; stationary-battery reserve is {evControl.battery_reserve_pct.toFixed(0)}% and its later-fill target is {evControl.battery_full_target_pct.toFixed(0)}%.
+            <b>Opportunistic policy:</b> {evControl.policy_explanation} Value is {evControl.optional_value_pln_kwh.toFixed(2)} PLN/kWh stored below 80%, then {evControl.full_value_pln_kwh.toFixed(2)} PLN/kWh. Stationary-battery reserve: {evControl.battery_reserve_pct.toFixed(0)}%.
           </p>
         </section>
 

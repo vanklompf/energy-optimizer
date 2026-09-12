@@ -16,7 +16,6 @@ from ..control_store import (
     expire_lockout_if_due,
     is_locked_out,
 )
-from ..provenance import runtime_provenance
 from ..store import (
     BatteryActionRow,
     ControllerLease,
@@ -298,7 +297,6 @@ async def get_status(request: Request) -> dict:
     return {
         "mode": settings.mode,
         "control_enabled": settings.battery_actuation_live,
-        "provenance": runtime_provenance(),
         "now": now.isoformat(),
         "telemetry": _telemetry_dict(telem, settings, now),
         "current_price": _price_dict(price),
@@ -310,6 +308,9 @@ async def get_status(request: Request) -> dict:
             ev_control,
             settings,
             override_active=request.app.state.service.ev_charge_to_100_active,
+            commitment=(
+                json.loads(last_run.safety or "{}").get("ev_commitment") if last_run else None
+            ),
         ),
         "battery_control": await _battery_control_status(request, now),
         "capabilities": request.app.state.service.capability_status(),

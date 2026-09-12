@@ -128,10 +128,10 @@ after restart. Planning is serialized, but does not hold the battery or EV contr
 locks through forecasting or solving. In-progress planning defers new admissions,
 not active battery monitoring or restoration. Completed failures supersede older
 scheduled plans; the next successful attempt recovers automatically.
-If fixed optional EV slots make a solve infeasible, planning retries once with
-only the departure minimum retained, preserving all physical constraints and
-recording the optional-charge omission as a warning. Other solver failures are
-not retried through this path.
+EV readiness deficits are soft commitment constraints within the joint model;
+unachievable readiness is reported independently of core plan confidence. Optional
+EV charging is a decision rather than a fixed load that requires an infeasibility
+retry. Physical infeasibility and unproven solver outcomes remain non-actionable.
 
 ### Capabilities
 
@@ -198,10 +198,45 @@ appear in a plan and whether they may be written:
 by themselves actuate the inverter; that still needs `EO_MODE=control` and
 `battery_control_enabled`.
 
-**EV**: guarantee `ev_minimum_target_soc_pct` by `ev_departure_hour`, then shift
-remaining charge into forecast solar / cheap grid slots. A charge-to-100 HA input
-bypasses economics for an immediate full charge. EV relay control is independent
-of battery control.
+**EV**: maintain `ev_minimum_target_soc_pct` readiness during the daily local-time
+window (`ev_readiness_start_hour=9`, `ev_readiness_end_hour=18`). Reach the minimum
+before opening, and recover at the earliest feasible planning intervals after a
+return below target during the window. After closing, prepare for next morning.
+The first solve minimizes readiness deficit; the second preserves that optimum
+and trades charging toward 100% against whole-site cost. PV, grid and stationary
+battery energy above reserve are all eligible. The default value is 1.00 PLN/kWh
+stored below 80%, tapering to 0.70 above 80%, with a small early-charge preference.
+These are willingness-to-pay defaults, not claims about the household's measured
+value of mobility. The full-charge HA input requests earliest feasible full charging
+in the same model and takes effect when its integrated plan is published.
+
+For horizons with more than 24 available EV intervals, the joint decisions use a
+shortlist: enough earliest, lowest marginal-cost, highest-surplus and cheapest
+pre-window intervals to fill the EV under each ranking. Mandatory dwell intervals
+are included. The solve is optimal within this candidate set, not a claim of globally
+optimal scheduling over every slot. This bounds the scheduling search that previously
+caused timeouts. Candidate sets are rebuilt at each replan. Full fixed-power slots
+plus one final partial slot preserve charger physics and the 100% energy ceiling.
+The solver phases share one wall-time budget. If the economic joint search reaches
+its reserved time slice with a feasible incumbent, its EV schedule may be fixed and
+the battery/grid problem re-solved in the remaining budget, retaining the previously
+proven readiness optimum. This restriction is recorded in `ev_commitment` and run
+warnings. An unproven battery solution is never promoted to actionable status; the
+restricted final solve must itself finish optimally.
+
+EV availability/SoC changes and full-charge overrides trigger debounced replanning
+from the minute collector in addition to quarter-hour planning. Charging retains the
+15-minute planning grid and relay minimum dwell times. Future availability assumes
+continued connection; there is no inferred trip or return schedule. EV power is
+subtracted from settled site consumption when building the household baseline;
+when automatic EV control is enabled, hours without covered charger telemetry are
+excluded and reported in load diagnostics. Billing remains entirely Pstryk-based.
+
+Each run's existing JSON diagnostics persist `ev_commitment`, including current
+readiness, recovery ETA, missing energy, policy values and predicted EV SoC trajectory.
+No SQLite schema change is required. The API/UI expose this separately from battery
+authorization. Legacy departure configuration is accepted as a start-hour alias;
+old surplus-factor and house-battery-fill settings no longer gate production EV charging.
 
 ## Control: dry-run vs live
 

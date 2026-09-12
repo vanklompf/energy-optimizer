@@ -14,15 +14,15 @@ from energy_optimizer.store import EvTelemetry, Price, Run, Telemetry
 @pytest.mark.parametrize(
     "first_status,retry_status,minimum,target,attempts,blocked",
     [
-        ("infeasible", "optimal", 1, 3, 2, False),
-        ("infeasible", "infeasible", 1, 3, 2, True),
+        ("infeasible", "optimal", 1, 3, 1, True),
+        ("infeasible", "infeasible", 1, 3, 1, True),
         ("infeasible", "optimal", 1, 1, 1, True),
         ("feasible_timeout", "optimal", 1, 3, 1, True),
         ("error", "optimal", 1, 3, 1, True),
         ("optimal", "optimal", 1, 3, 1, False),
     ],
 )
-async def test_optional_ev_retry_is_bounded_and_preserves_minimum(
+async def test_joint_plan_failure_is_not_retried_as_a_different_ev_commitment(
     settings, store, monkeypatch,
     first_status, retry_status, minimum, target, attempts, blocked,
 ):
@@ -54,10 +54,7 @@ async def test_optional_ev_retry_is_bounded_and_preserves_minimum(
     run_id = await service.run_optimise()
     assert len(seen) == attempts
     assert seen[0].ev_target_slots == target
-    if attempts == 2:
-        from dataclasses import replace
-
-        assert seen[1] == replace(seen[0], ev_target_slots=minimum)
+    assert seen[0].ev_joint
     with store.session() as session:
         run = session.get(Run, run_id)
         assert (run.status == "blocked") is blocked

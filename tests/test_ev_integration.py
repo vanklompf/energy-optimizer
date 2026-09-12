@@ -1,0 +1,333 @@
+"""Policy, physical dispatch and whole-horizon regressions for joint EV planning."""
+import datetime as dt
+from dataclasses import replace
+from zoneinfo import ZoneInfo
+
+import pulp
+import pytest
+
+from energy_optimizer.config import Settings
+from energy_optimizer.ev import apply_ev_shortfall_warning, build_ev_requirements, ev_commitment
+from energy_optimizer.mode_optimiser import Mode, optimise_modes, predict_transition
+from energy_optimizer.safety import SafetyReport, Status
+from test_mode_optimiser import interval, params
+
+
+def joint(**overrides):
+    return params(ev_joint=True, ev_charge_power_kw=1.8, ev_target_ac_kwh=3.0,
+                  ev_optional_value_pln_kwh=1.0, ev_full_value_pln_kwh=0.7,
+                  **overrides)
+
+
+def test_cheap_grid_reaches_full_with_a_final_partial_slot():
+    slots = [interval(i, ev_available=True, buy_price=0.2) for i in range(4)]
+    p = joint(grid_charge_enabled=False, export_enabled=False)
+    result = optimise_modes(slots, 2, p)
+    assert result.status == "optimal"
+    energy = [s.ev_charge_kwh for s in result.steps if s.ev_charge_kwh > 1e-6]
+    assert energy == pytest.approx([1.8, 1.2])
+    assert sum(s.grid_import_kwh for s in result.steps) == pytest.approx(3)
+
+
+def test_expensive_optional_grid_is_deferred():
+    result = optimise_modes(
+        [interval(i, ev_available=True, buy_price=2.0) for i in range(4)], 2, joint()
+    )
+    assert result.status == "optimal"
+    assert sum(s.ev_charge_kwh for s in result.steps) == pytest.approx(0)
+
+
+def test_daytime_recovery_precedes_economics():
+    slots = [
+        interval(i, ev_available=True, ev_readiness_active=True, buy_price=3 if i < 2 else 0.1)
+        for i in range(4)
+    ]
+    result = optimise_modes(slots, 2, joint(ev_minimum_ac_kwh=2.0))
+    assert result.status == "optimal"
+    assert result.steps[0].ev_charge_kwh == pytest.approx(1.8)
+    assert result.steps[1].ev_charge_kwh == pytest.approx(1.2)
+
+
+def test_reach_minimum_before_window_opens():
+    slots = [
+        interval(i, ev_available=True, ev_readiness_active=i >= 2, buy_price=2 if i < 2 else 0.1)
+        for i in range(4)
+    ]
+    result = optimise_modes(slots, 2, joint(ev_minimum_ac_kwh=1.8))
+    assert result.status == "optimal"
+    assert sum(s.ev_charge_kwh for s in result.steps[:2]) >= 1.8 - 1e-6
+
+
+def test_unattainable_readiness_leaves_feasible_house_plan():
+    slots = [
+        interval(i, ev_available=True, ev_readiness_active=True, load_energy_kwh=1, buy_price=2)
+        for i in range(3)
+    ]
+    result = optimise_modes(
+        slots, 2, joint(ev_minimum_ac_kwh=2, site_import_limit_kw=2, max_discharge_kw=0)
+    )
+    assert result.status == "optimal"
+    assert all(s.ev_charge_kwh == 0 for s in result.steps)
+
+
+@pytest.mark.parametrize("pv", [0, 1, 3, 10])
+@pytest.mark.parametrize("soc", [2, 5, 9.8])
+def test_joint_native_dispatch_matches_independent_transition(pv, soc):
+    slots = [
+        interval(i, ev_available=True, pv_energy_kwh=pv, load_energy_kwh=0.7, buy_price=0.2)
+        for i in range(3)
+    ]
+    p = joint(
+        grid_charge_enabled=False, export_enabled=False,
+        inverter_limit_kw=4, site_export_limit_kw=3,
+    )
+    result = optimise_modes(slots, soc, p)
+    assert result.status == "optimal"
+    for slot, step in zip(slots, result.steps, strict=True):
+        actual = predict_transition(
+            soc_start_kwh=soc, net_demand_kwh=slot.load_energy_kwh + step.ev_charge_kwh - pv,
+            pv_energy_kwh=pv, dt_hours=1, mode=Mode.LOCAL_MSC,
+            commanded_battery_kwh=0, params=p,
+        )
+        assert step.soc_kwh_end == pytest.approx(actual.soc_kwh_end)
+        assert step.grid_import_kwh == pytest.approx(actual.grid_import_kwh)
+        assert step.grid_export_kwh == pytest.approx(actual.grid_export_kwh)
+        soc = step.soc_kwh_end
+
+
+@pytest.mark.parametrize("hour,active,next_day", [
+    (8, False, False), (9, True, False), (12, True, False),
+    (17, True, False), (18, False, True), (23, False, True),
+])
+@pytest.mark.parametrize("date", [dt.date(2026, 3, 29), dt.date(2026, 10, 25)])
+def test_local_readiness_window_and_dst(hour, active, next_day, date):
+    now = dt.datetime.combine(date, dt.time(hour), ZoneInfo("Europe/Warsaw"))
+    req = build_ev_requirements(20, now, [], Settings())
+    assert req.readiness_active is active
+    local_deadline = req.departure_at.astimezone(ZoneInfo("Europe/Warsaw"))
+    assert local_deadline.hour == 9
+    assert local_deadline.date() == date + dt.timedelta(days=int(next_day))
+
+
+def test_ev_only_shortfall_does_not_downgrade_core_plan():
+    now = dt.datetime(2026, 9, 12, 14, tzinfo=dt.UTC)
+    s = Settings()
+    req = build_ev_requirements(1, now, [], s)
+    report = SafetyReport(Status.OK)
+    apply_ev_shortfall_warning(report, req, 15)
+    assert report.status == Status.OK
+    assert report.warnings
+    assert ev_commitment(req, [], s, now, available=False)["status"] == "unavailable"
+
+
+def test_optional_ev_does_not_disable_battery_grid_charge():
+    slots = [
+        interval(0, ev_available=True, buy_price=0.1),
+        interval(1, load_energy_kwh=5, buy_price=3),
+    ]
+    result = optimise_modes(slots, 2, joint())
+    assert result.status == "optimal"
+    assert result.steps[0].ev_charge_kwh > 0
+    assert result.steps[0].mode is Mode.GRID_CHARGE
+
+
+def test_override_charges_earliest_despite_price():
+    slots = [interval(i, ev_available=True, buy_price=3 if i == 0 else 0.1) for i in range(4)]
+    result = optimise_modes(slots, 2, joint(ev_force_charge=True))
+    assert result.status == "optimal"
+    assert result.steps[0].ev_charge_kwh == pytest.approx(1.8)
+
+
+@pytest.mark.parametrize("target,minimum", [(3.0, 1.8), (11.99, 5.94)])
+def test_realistic_quarter_hour_horizon_finishes_with_optimal_plan(target, minimum):
+    start = dt.datetime(2026, 9, 12, 18, tzinfo=dt.UTC)
+    slots = [replace(interval(0), interval_start=(start + dt.timedelta(minutes=15*i)).isoformat(),
+                     dt_hours=0.25, ev_available=True, ev_readiness_active=60 <= i < 96,
+                     pv_energy_kwh=max(0, 1.3 - abs(i - 72) * 0.06),
+                     load_energy_kwh=0.25, buy_price=0.3 if i < 32 else 1.1, sell_price=0.15)
+             for i in range(108)]
+    result = optimise_modes(
+        slots, 4,
+        replace(
+            joint(ev_minimum_ac_kwh=minimum, fixed_activation_cost_pln=0.1,
+                  minimum_export_spread_pln_kwh=0.1, grid_charge_margin_pln_kwh=0.1),
+            ev_target_ac_kwh=target,
+        ),
+        solver=pulp.HiGHS(msg=False, timeLimit=50),
+    )
+    assert result.status == "optimal"
+    assert result.solve_ms < 60_000
+
+
+@pytest.mark.parametrize("export", [False, True])
+async def test_unplugged_ev_shortfall_preserves_real_battery_authorization(monkeypatch, export):
+    from energy_optimizer.store import EvTelemetry, Price, Run, Telemetry
+    from test_battery_control_loop import _service, _settings
+
+    service = _service(_settings(
+        mode="control", battery_control_enabled=True, ev_control_enabled=True,
+    ))
+    now = dt.datetime(2026, 9, 12, 14, tzinfo=dt.UTC)
+    monkeypatch.setattr("energy_optimizer.service.utcnow", lambda: now)
+    with service.store.session() as session:
+        session.add(Telemetry(ts=now, soc_pct=90 if export else 20, pv_kw=0, load_kw=1,
+                              grid_import_kw=1, grid_export_kw=0, batt_charge_kw=0,
+                              batt_discharge_kw=0, stale=False))
+        session.add(EvTelemetry(ts=now, soc_pct=1, charging_status="3", switch_on=False,
+                                power_kw=0, stale=False, fault=False))
+        for i in range(8):
+            price = (3 if i == 0 else 0.2) if export else (0.2 if i == 0 else 3)
+            session.add(Price(interval_start=now + dt.timedelta(hours=i), buy_gross=price,
+                              full_price=price, sell_gross=price if export else 0.1, source="api"))
+
+    async def forecast(at, prices):
+        starts = [t for t, _ in service._interval_grid(prices, at)]
+        return ({t: 0 for t in starts}, {t: 0.25 for t in starts}, "ok", "ok", 1, {}, {})
+
+    async def watchdog(at):
+        return True, "ok"
+
+    monkeypatch.setattr(service, "_forecast_maps_live", forecast)
+    monkeypatch.setattr(service, "_watchdog_health", watchdog)
+    run_id = await service.run_optimise()
+    with service.store.session() as session:
+        run = session.get(Run, run_id)
+        assert run.status == "ok", run.safety
+        assert '"status": "unavailable"' in run.safety
+    intent, source, start, age = service.build_battery_control_intent(now)
+    assert intent.export if export else intent.grid_charge
+    report, _ = await service._evaluate_battery_authorization(
+        intent, now=now, interval_start=start, plan_age=age,
+        lease_held=True, shadow=False, source_run_id=source,
+    )
+    assert report.control_authorized, report.control_blockers
+
+
+@pytest.mark.parametrize("covered", [False, True])
+def test_load_baseline_subtracts_measured_ev_and_rejects_missing_coverage(covered):
+    from energy_optimizer.store import EvTelemetry, PstrykMeterInterval, Telemetry
+    from test_battery_control_loop import _service, _settings
+
+    service = _service(_settings(ev_control_enabled=True))
+    now = dt.datetime(2026, 9, 12, 14, tzinfo=dt.UTC)
+    start = now - dt.timedelta(hours=1)
+    with service.store.session() as session:
+        session.add(PstrykMeterInterval(
+            interval_start=start, interval_end=now, import_kwh=2, export_kwh=0,
+        ))
+        for i in range(4):
+            ts = start + dt.timedelta(minutes=15*i)
+            session.add(Telemetry(
+                ts=ts, pv_kw=0, batt_charge_kw=0, batt_discharge_kw=0, stale=False,
+            ))
+            if covered:
+                session.add(EvTelemetry(ts=ts, power_kw=1.8, stale=False))
+    samples, diagnostics = service._load_history(now)
+    if covered:
+        assert len(samples) == 1
+        assert samples[0].load_kw == pytest.approx(0.2)
+    else:
+        assert samples == []
+        assert diagnostics["rejected_hours"]["missing_ev_coverage"] == 1
+
+
+@pytest.mark.parametrize("final_optimal", [False, True])
+def test_timeout_restriction_requires_a_new_optimal_battery_solution(final_optimal):
+    class InterruptedSolver(pulp.HiGHS):
+        calls = 0
+
+        def actualSolve(self, problem, **kwargs):
+            result = super().actualSolve(problem, **kwargs)
+            self.calls += 1
+            if self.calls == 2 or (self.calls == 3 and not final_optimal):
+                problem.sol_status = pulp.LpSolutionIntegerFeasible
+            return result
+
+    solver = InterruptedSolver(msg=False, timeLimit=10)
+    slots = [interval(i, ev_available=True, ev_readiness_active=True) for i in range(3)]
+    result = optimise_modes(slots, 2, joint(ev_minimum_ac_kwh=1.8), solver=solver)
+    assert solver.calls == 3
+    assert result.ev_schedule_fixed_after_timeout
+    if final_optimal:
+        assert result.status == "optimal"
+        assert result.steps[0].ev_charge_kwh >= 1.8 - 1e-6
+    else:
+        assert result.status == "feasible_timeout"
+        assert result.steps == []
+
+
+def test_recovery_after_window_end_is_reported_as_at_risk():
+    s = Settings()
+    now = dt.datetime(2026, 9, 12, 15, tzinfo=dt.UTC)  # 17:00 Warsaw
+    req = build_ev_requirements(40, now, [], s)
+    from types import SimpleNamespace
+
+    step = SimpleNamespace(interval_start="2026-09-12T18:00:00+00:00",
+                           dt_hours=1, ev_charge_kwh=req.minimum_ac_kwh)
+    commitment = ev_commitment(req, [step], s, now, available=True)
+    assert commitment["status"] == "at_risk"
+    assert commitment["shortfall_ac_kwh"] == pytest.approx(req.minimum_ac_kwh)
+
+
+async def test_ev_start_reserves_the_active_battery_command_not_just_measured_import(monkeypatch):
+    from sqlalchemy import select
+
+    from energy_optimizer.action_domain import ActionKind
+    from energy_optimizer.store import EvControlStatus, EvTelemetry, PlanStep, Telemetry
+    from test_battery_control_loop import _seed_active_action, _seed_plan, _service, _settings
+
+    service = _service(_settings(
+        mode="control", battery_control_enabled=True, ev_control_enabled=True, ha_token="dummy",
+    ))
+    now = dt.datetime(2026, 9, 12, 14, tzinfo=dt.UTC)
+    _seed_plan(service, now)
+    _seed_active_action(service, now, kind=ActionKind.GRID_CHARGE, requested_power_kw=8)
+    service.ev_grid_connection_status = "On Grid"
+    service.ev_grid_connection_sampled_at = now
+    with service.store.session() as session:
+        session.execute(select(PlanStep)).scalar_one().ev_planned_on = True
+        session.add(Telemetry(ts=now, load_kw=4, pv_kw=0, grid_import_kw=4,
+                              grid_export_kw=0, stale=False))
+        session.add(EvTelemetry(ts=now, soc_pct=40, charging_status="2", switch_on=False,
+                                switch_changed=now - dt.timedelta(minutes=30), power_kw=0,
+                                fault=False, stale=False))
+
+    def unexpected_io(*args, **kwargs):
+        pytest.fail("exhausted headroom must prevent relay I/O")
+
+    monkeypatch.setattr("energy_optimizer.service.HaClient", unexpected_io)
+    await service.control_ev_charging(now)
+    with service.store.session() as session:
+        decision = session.get(EvControlStatus, "current")
+        assert not decision.desired_on
+        assert "headroom exhausted" in decision.reason
+
+
+async def test_ev_changes_replan_once_and_unchanged_samples_do_not(monkeypatch):
+    from energy_optimizer.scheduler import build_scheduler
+    from test_battery_control_loop import _service, _settings
+
+    service = _service(_settings(ev_control_enabled=True))
+    signature = ["unplugged"]
+    plans = []
+
+    async def no_op(*args, **kwargs):
+        pass
+
+    async def plan(*, prepare):
+        await prepare()
+        plans.append(tuple(signature))
+
+    monkeypatch.setattr(service, "collect_ev_telemetry", no_op)
+    monkeypatch.setattr(service, "control_ev_charging", no_op)
+    monkeypatch.setattr(service, "control_battery", no_op)
+    monkeypatch.setattr(service, "run_optimise", plan)
+    monkeypatch.setattr(service, "ev_planning_signature", lambda: tuple(signature))
+    scheduler = build_scheduler(service)
+    tick = scheduler.get_job("ev_control").func
+    await tick()
+    await tick()
+    signature[0] = "connected"
+    await tick()
+    await tick()
+    assert plans == [("unplugged",), ("connected",)]

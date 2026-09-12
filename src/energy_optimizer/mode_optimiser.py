@@ -19,6 +19,7 @@ from pathlib import Path
 import pulp
 
 from .ev import choose_ev_slot_indices
+from .ev_optimisation import candidate_indices, native_case
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +46,8 @@ class ModeIntervalInput:
     ev_opportunistic_allowed: bool = True
     ev_minimum: bool = False
     ev_opportunistic: bool = False
+    ev_readiness_active: bool = False
+    ev_must_charge: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +84,15 @@ class ModeOptimiserParams:
     ev_minimum_slots: int = 0
     ev_early_start_value_pln_per_hour: float = 10.0
     ev_opportunistic_terminal_soc_kwh: float = 0.0
+    ev_joint: bool = False
+    ev_minimum_ac_kwh: float = 0.0
+    ev_target_ac_kwh: float = 0.0
+    ev_lower_band_ac_kwh: float = 0.0
+    ev_efficiency: float = 0.9
+    ev_optional_value_pln_kwh: float = 1.0
+    ev_full_value_pln_kwh: float = 0.7
+    ev_early_value_pln_kwh_hour: float = 0.002
+    ev_force_charge: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +140,7 @@ class ModeOptimiseResult:
     incumbent_objective_pln: float | None = None
     best_bound_pln: float | None = None
     gap: float | None = None
+    ev_schedule_fixed_after_timeout: bool = False
 
 
 def predict_transition(
@@ -248,7 +261,8 @@ def optimise_modes(
     if not intervals or any(interval.dt_hours <= 0 for interval in intervals):
         return ModeOptimiseResult(status="error", objective_pln=None, solver="none")
 
-    intervals = _with_fixed_ev_slots(intervals, params)
+    if not params.ev_joint:
+        intervals = _with_fixed_ev_slots(intervals, params)
     started = time.perf_counter()
     problem = pulp.LpProblem("mode_energy_optimizer", pulp.LpMinimize)
     soc: list[pulp.LpVariable] = []
@@ -265,6 +279,17 @@ def optimise_modes(
     ev_minimum: list[pulp.LpVariable] = []
     ev_opportunistic: list[pulp.LpVariable] = []
     reserve_available: list[pulp.LpVariable | pulp.LpAffineExpression | float] = []
+    ev_energies: list[pulp.LpAffineExpression] = []
+    ev_cases: list[list[tuple[float, pulp.LpAffineExpression | pulp.LpVariable | float]]] = []
+    full_energy = params.ev_charge_power_kw * intervals[0].dt_hours
+    full_count = int((params.ev_target_ac_kwh + 1e-8) / full_energy) if full_energy > 0 else 0
+    remainder = max(0.0, params.ev_target_ac_kwh - full_count * full_energy)
+    ev_candidates = (
+        candidate_indices(intervals, params, full_count + int(remainder > 1e-8))
+        if params.ev_joint else set()
+    )
+    if params.ev_joint and any(abs(i.dt_hours - intervals[0].dt_hours) > 1e-9 for i in intervals):
+        return ModeOptimiseResult(status="error", objective_pln=None, solver="invalid_ev_grid")
 
     def variable(name: str, index: int, upper: float | None = None) -> pulp.LpVariable:
         return pulp.LpVariable(f"{name}_{index}", lowBound=0, upBound=upper)
@@ -272,7 +297,10 @@ def optimise_modes(
     for i, interval in enumerate(intervals):
         dt_h = interval.dt_hours
         ev_energy = params.ev_charge_power_kw * dt_h
-        ev_load = ev_energy if (interval.ev_minimum or interval.ev_opportunistic) else 0.0
+        ev_load = (
+            ev_energy if (params.ev_joint and interval.ev_available)
+            or interval.ev_minimum or interval.ev_opportunistic else 0.0
+        )
         has_real_future = any(item.price_is_real for item in intervals[i + 1 :])
         can_grid_charge = (
             params.grid_charge_enabled
@@ -308,14 +336,41 @@ def optimise_modes(
         # continuous, avoiding two additional integer variables per interval.
         grid_charge_start.append(variable("grid_charge_start", i, 1.0))
         export_start.append(variable("export_start", i, 1.0))
-        ev_minimum.append(
-            _fixed("ev_minimum", i, 1.0) if interval.ev_minimum else _zero("ev_minimum", i)
-        )
-        ev_opportunistic.append(
-            _fixed("ev_opportunistic", i, 1.0)
-            if interval.ev_opportunistic
-            else _zero("ev_opportunistic", i)
-        )
+        if params.ev_joint:
+            full = (
+                pulp.LpVariable(f"ev_full_{i}", cat="Binary")
+                if i in ev_candidates and full_count else _zero("ev_full", i)
+            )
+            partial = (
+                pulp.LpVariable(f"ev_final_{i}", cat="Binary")
+                if i in ev_candidates and remainder > 1e-8 else _zero("ev_final", i)
+            )
+            ev_minimum.append(full)
+            ev_opportunistic.append(partial)
+            problem += full + partial <= 1
+            if interval.ev_must_charge and params.ev_target_ac_kwh > 1e-8:
+                problem += full + partial == 1
+            # A short slot is possible only when completing the full target.
+            problem += pulp.lpSum(ev_minimum[:i]) >= full_count * partial
+            ev_energies.append(ev_energy * full + remainder * partial)
+            cases: list[tuple[float, pulp.LpAffineExpression | pulp.LpVariable | float]] = [
+                (0.0, 1 - full - partial)
+            ]
+            if i in ev_candidates and full_count:
+                cases.append((ev_energy, full))
+            if i in ev_candidates and remainder > 1e-8:
+                cases.append((remainder, partial))
+            ev_cases.append(cases)
+        else:
+            ev_minimum.append(
+                _fixed("ev_minimum", i, 1.0) if interval.ev_minimum else _zero("ev_minimum", i)
+            )
+            ev_opportunistic.append(
+                _fixed("ev_opportunistic", i, 1.0)
+                if interval.ev_opportunistic else _zero("ev_opportunistic", i)
+            )
+            ev_energies.append(ev_energy * (ev_minimum[i] + ev_opportunistic[i]))
+            ev_cases.append([(ev_load, 1.0)])
         if i == 0:
             reserve_available.append(max(0.0, soc_start_kwh - params.soc_min_kwh))
         elif soc_start_kwh >= params.soc_min_kwh:
@@ -342,13 +397,7 @@ def optimise_modes(
             1.0,
         )
         big_m = 4.0 * max_energy + params.battery_capacity_kwh
-        load = interval.load_energy_kwh + ev_energy * ev_on
-        fixed_load = interval.load_energy_kwh + (
-            ev_energy if interval.ev_minimum or interval.ev_opportunistic else 0.0
-        )
-        output_cap = fixed_load + params.site_export_limit_kw * dt_h
-        if params.inverter_limit_kw is not None:
-            output_cap = min(output_cap, params.inverter_limit_kw * dt_h)
+        load = interval.load_energy_kwh + ev_energies[i]
 
         problem += grid_charge_mode[i] + export_mode[i] <= 1, f"one_mode_{i}"
         previous_grid_charge_mode = 0 if i == 0 else grid_charge_mode[i - 1]
@@ -416,68 +465,25 @@ def optimise_modes(
         )
         clipped = variable("pv_clipped", i, interval.pv_energy_kwh)
         output = raw_output - clipped
-        problem += output <= output_cap
-        problem += (
-            local_discharge[i] + export_discharge[i]
-            <= max(0.0, output_cap - interval.pv_energy_kwh) / params.eta_discharge
-        )
-        # Clipping is physical saturation only, never a free economic curtailment.
-        if interval.pv_energy_kwh > output_cap:
-            clipping = pulp.LpVariable(f"pv_clipping_{i}", cat="Binary")
-            problem += clipped <= interval.pv_energy_kwh * clipping
-            problem += output >= output_cap - big_m * (1 - clipping)
-        else:
-            problem += clipped == 0
         problem += (
             grid_import[i]
             - grid_export[i]
             == load - output
         ), f"meter_balance_{i}"
 
-        # Native dispatch is the minimum of demand/surplus, power and available
-        # energy/headroom. Physical saturation must not become an economic penalty
-        # that rewards switching out of LOCAL_MSC.
-        upper_soc = min(params.battery_capacity_kwh, params.soc_max_kwh)
-        inactive = 1 - local_mode
-        fixed_net = min(fixed_load, output_cap) - interval.pv_energy_kwh
         limiter = pulp.LpVariable(f"native_limiter_{i}", cat="Binary")
+        clipping = pulp.LpVariable(f"pv_clipping_{i}", cat="Binary")
         problem += limiter <= local_mode
-        if fixed_net >= 0:
-            fixed_discharge = min(
-                fixed_net / params.eta_discharge,
-                params.max_discharge_kw * dt_h,
-                max(0.0, output_cap - interval.pv_energy_kwh) / params.eta_discharge,
-            )
-            problem += local_charge[i] == 0
-            problem += grid_export[i] <= params.site_export_limit_kw * dt_h * inactive
-            problem += local_discharge[i] <= fixed_discharge
-            problem += (
-                local_discharge[i]
-                >= fixed_discharge * (local_mode + limiter - 1)
-            )
-            problem += (
-                local_discharge[i]
-                >= available
-                - max(0.0, max(upper_soc, soc_start_kwh) - params.soc_min_kwh)
-                * (limiter + inactive)
-            )
-        else:
-            fixed_charge = min(
-                -fixed_net * params.eta_charge,
-                params.max_charge_kw * dt_h,
-            )
-            problem += local_discharge[i] == 0
-            if fixed_load <= output_cap:
-                problem += grid_import[i] <= params.site_import_limit_kw * dt_h * inactive
-            else:
-                problem += grid_export[i] <= params.site_export_limit_kw * dt_h * inactive
-            problem += local_charge[i] <= fixed_charge
-            problem += (
-                local_charge[i] >= fixed_charge * (local_mode + limiter - 1)
-            )
-            problem += (
-                local_charge[i]
-                >= upper_soc - previous - (upper_soc - reserve_floor) * (limiter + inactive)
+        for case_index, (case_energy, selected) in enumerate(ev_cases[i]):
+            native_case(
+                problem, name=f"{i}_{case_index}", selected=selected,
+                load=interval.load_energy_kwh + case_energy, pv=interval.pv_energy_kwh,
+                output=output, clipped=clipped, local_mode=local_mode,
+                grid_charge_mode=grid_charge_mode[i], local_charge=local_charge[i],
+                local_discharge=local_discharge[i], export_discharge=export_discharge[i],
+                grid_import=grid_import[i], grid_export=grid_export[i], available=available,
+                previous=previous, params=params, dt_h=dt_h, soc_start=soc_start_kwh, big_m=big_m,
+                limiter=limiter, clipping=clipping,
             )
 
         # Grid charging is permitted only when current PV does not create a site surplus.
@@ -500,10 +506,11 @@ def optimise_modes(
         )
 
         problem += ev_minimum[i] + ev_opportunistic[i] <= 1
-        problem += (
-            grid_import[i]
-            <= params.site_import_limit_kw * dt_h * (1 - ev_opportunistic[i])
-        ), f"opportunistic_ev_no_import_{i}"
+        if not params.ev_joint:
+            problem += (
+                grid_import[i]
+                <= params.site_import_limit_kw * dt_h * (1 - ev_opportunistic[i])
+            ), f"opportunistic_ev_no_import_{i}"
         if params.inverter_limit_kw is not None:
             problem += (
                 output >= -params.inverter_limit_kw * dt_h
@@ -523,7 +530,7 @@ def optimise_modes(
                 (grid_charge_start[i] + export_start[i]) * params.fixed_activation_cost_pln,
                 grid_charge[i] * params.grid_charge_margin_pln_kwh,
                 export_discharge[i] * params.minimum_export_spread_pln_kwh,
-                ev_opportunistic[i]
+                (0 if params.ev_joint else ev_opportunistic[i])
                 * i
                 * dt_h
                 * params.ev_early_start_value_pln_per_hour,
@@ -531,11 +538,56 @@ def optimise_modes(
         )
     assigned_minimum = sum(1 for interval in intervals if interval.ev_minimum)
     assigned_opportunistic = sum(1 for interval in intervals if interval.ev_opportunistic)
-    problem += pulp.lpSum(ev_minimum) == assigned_minimum, "ev_minimum_slots"
-    problem += pulp.lpSum(ev_opportunistic) == assigned_opportunistic, "ev_opportunistic_slots"
+    readiness_terms: list[pulp.LpAffineExpression] = []
+    if params.ev_joint:
+        problem += pulp.lpSum(ev_minimum) <= full_count
+        problem += pulp.lpSum(ev_opportunistic) <= 1
+        total_ev = pulp.lpSum(ev_energies)
+        problem += total_ev <= params.ev_target_ac_kwh
+        required = params.ev_target_ac_kwh if params.ev_force_charge else params.ev_minimum_ac_kwh
+        active = [
+            i for i, slot in enumerate(intervals)
+            if slot.ev_readiness_active or params.ev_force_charge
+        ]
+        for i in active:
+            shortfall = variable("ev_readiness_shortfall", i, required)
+            problem += shortfall >= required - pulp.lpSum(ev_energies[:i + 1])
+            readiness_terms.append(shortfall * intervals[i].dt_hours)
+        if not active:
+            shortfall = variable("ev_deadline_shortfall", 0, required)
+            problem += shortfall >= required - total_ev
+            readiness_terms.append(shortfall * intervals[0].dt_hours)
+        # Charge before the window opens rather than during its first interval.
+        first_ready = active[0] if active else 0
+        if first_ready > 0 and not params.ev_force_charge:
+            shortfall = variable("ev_opening_shortfall", 0, required)
+            problem += shortfall >= required - pulp.lpSum(ev_energies[:first_ready])
+            readiness_terms.append(shortfall * intervals[0].dt_hours)
+        lower = variable(
+            "ev_optional_lower_band", 0, params.ev_minimum_ac_kwh + params.ev_lower_band_ac_kwh
+        )
+        optional = variable("ev_optional_energy", 0, params.ev_target_ac_kwh)
+        problem += optional <= total_ev
+        problem += lower <= optional
+        objective_terms.extend([
+            -params.ev_efficiency * (
+                optional * params.ev_full_value_pln_kwh
+                + lower * (params.ev_optional_value_pln_kwh - params.ev_full_value_pln_kwh)
+            ),
+            pulp.lpSum(
+                energy * i * intervals[i].dt_hours * params.ev_early_value_pln_kwh_hour
+                for i, energy in enumerate(ev_energies)
+            ),
+        ])
+    else:
+        problem += pulp.lpSum(ev_minimum) == assigned_minimum, "ev_minimum_slots"
+        problem += pulp.lpSum(ev_opportunistic) == assigned_opportunistic, "ev_opportunistic_slots"
     if params.preserve_terminal_soc:
         problem += soc[-1] >= soc_start_kwh, "terminal_preserve"
-    if params.ev_opportunistic_terminal_soc_kwh > 0 and assigned_opportunistic > 0:
+    if (
+        not params.ev_joint and params.ev_opportunistic_terminal_soc_kwh > 0
+        and assigned_opportunistic > 0
+    ):
         problem += soc[-1] >= params.ev_opportunistic_terminal_soc_kwh
         for charge in grid_charge:
             problem += charge == 0
@@ -545,8 +597,43 @@ def optimise_modes(
     problem += economic_objective
 
     chosen_solver = solver or _default_solver(msg)
+    total_time_limit = _solver_time_limit(chosen_solver)
+    ev_schedule_fixed_after_timeout = False
     try:
+        if readiness_terms and (params.ev_minimum_ac_kwh > 0 or params.ev_force_charge):
+            readiness_objective = pulp.lpSum(readiness_terms)
+            problem.setObjective(readiness_objective)
+            problem.solve(chosen_solver)
+            if (
+                problem.status != pulp.LpStatusOptimal
+                or problem.sol_status != pulp.LpSolutionOptimal
+            ):
+                return ModeOptimiseResult(
+                    status="error", objective_pln=None, solver=type(chosen_solver).__name__,
+                    solve_ms=_milliseconds(started), termination_status="ev_readiness_not_optimal",
+                )
+            problem += readiness_objective <= float(pulp.value(readiness_objective)) + 1e-7
+            problem.setObjective(economic_objective)
+        if total_time_limit is not None:
+            # Reserve time for an optimal battery solve with a feasible EV schedule
+            # fixed if the combined combinatorial search cannot finish in budget.
+            chosen_solver.timeLimit = max(
+                0.01, (total_time_limit - _milliseconds(started) / 1000)
+                * (0.65 if params.ev_joint and ev_candidates else 1.0)
+            )
         problem.solve(chosen_solver)
+        if (
+            params.ev_joint and ev_candidates and total_time_limit is not None
+            and problem.sol_status == pulp.LpSolutionIntegerFeasible
+            and _milliseconds(started) / 1000 < total_time_limit
+        ):
+            for choice in ev_minimum + ev_opportunistic:
+                choice.lowBound = choice.upBound = float(round(_value(choice)))
+            ev_schedule_fixed_after_timeout = True
+            chosen_solver.timeLimit = max(
+                0.01, total_time_limit - _milliseconds(started) / 1000
+            )
+            problem.solve(chosen_solver)
     except pulp.PulpSolverError as exc:  # pragma: no cover - environment-specific
         logger.error("Mode optimiser solver error: %s", exc)
         return ModeOptimiseResult(
@@ -561,7 +648,7 @@ def optimise_modes(
     problem_status = pulp.LpStatus[problem.status]
     solution_status = pulp.LpSolution[problem.sol_status]
     solver_version, log_termination, best_bound, gap = _solver_log_provenance(chosen_solver)
-    configured_time_limit = _solver_time_limit(chosen_solver)
+    configured_time_limit = total_time_limit
     incumbent_objective = (
         _optional_expression_value(problem.objective)
         if problem.sol_status
@@ -600,6 +687,7 @@ def optimise_modes(
             incumbent_objective_pln=incumbent_objective,
             best_bound_pln=best_bound,
             gap=gap,
+            ev_schedule_fixed_after_timeout=ev_schedule_fixed_after_timeout,
         )
 
     steps: list[ModeStepResult] = []
@@ -618,6 +706,12 @@ def optimise_modes(
         ev_opportunistic_kwh = (
             params.ev_charge_power_kw * interval.dt_hours if interval.ev_opportunistic else 0.0
         )
+        if params.ev_joint:
+            delivered_before = sum(step.ev_charge_kwh for step in steps)
+            ev_minimum_kwh = min(
+                _value(ev_energies[i]), max(0.0, params.ev_minimum_ac_kwh - delivered_before)
+            )
+            ev_opportunistic_kwh = max(0.0, _value(ev_energies[i]) - ev_minimum_kwh)
         import_kwh = _value(grid_import[i])
         export_kwh = _value(grid_export[i])
         expected_cost = (
@@ -684,6 +778,7 @@ def optimise_modes(
         incumbent_objective_pln=incumbent_objective,
         best_bound_pln=best_bound,
         gap=gap,
+        ev_schedule_fixed_after_timeout=ev_schedule_fixed_after_timeout,
     )
 
 

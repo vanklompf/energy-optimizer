@@ -6,11 +6,11 @@ import datetime as dt
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
 from .config import Settings
-from .safety import SafetyReport, Status
+from .safety import SafetyReport
 
 EV_FULL_TARGET_SOC_PCT = 100.0
 
@@ -22,6 +22,11 @@ class EvRequirements:
     target_slots: int
     minimum_shortfall_slots: int = 0
     target_shortfall_slots: int = 0
+    minimum_ac_kwh: float = 0.0
+    target_ac_kwh: float = 0.0
+    optional_lower_band_ac_kwh: float = 0.0
+    readiness_active: bool = False
+    soc_pct: float | None = None
 
 
 class EvSlotInterval(Protocol):
@@ -140,9 +145,12 @@ def build_ev_requirements(
         now = now.replace(tzinfo=dt.UTC)
     local_now = now.astimezone(ZoneInfo(settings.tz))
     departure_local = local_now.replace(
-        hour=settings.ev_departure_hour, minute=0, second=0, microsecond=0
+        hour=settings.ev_readiness_start_hour, minute=0, second=0, microsecond=0
     )
-    if departure_local <= local_now:
+    readiness_active = (
+        settings.ev_readiness_start_hour <= local_now.hour < settings.ev_readiness_end_hour
+    )
+    if local_now.hour >= settings.ev_readiness_end_hour:
         departure_local += dt.timedelta(days=1)
     departure_at = departure_local.astimezone(dt.UTC)
 
@@ -176,6 +184,20 @@ def build_ev_requirements(
         target_slots,
         minimum_shortfall_slots=max(0, minimum_required - available_soon),
         target_shortfall_slots=max(0, target_required - target_slots),
+        minimum_ac_kwh=(
+            settings.ev_capacity_kwh * max(settings.ev_minimum_target_soc_pct - bounded_soc, 0)
+            / 100 / settings.ev_charge_efficiency
+        ),
+        target_ac_kwh=(
+            settings.ev_capacity_kwh * (100 - bounded_soc) / 100 / settings.ev_charge_efficiency
+        ),
+        optional_lower_band_ac_kwh=(
+            settings.ev_capacity_kwh
+            * max(80 - max(bounded_soc, settings.ev_minimum_target_soc_pct), 0)
+            / 100 / settings.ev_charge_efficiency
+        ),
+        readiness_active=readiness_active,
+        soc_pct=bounded_soc,
     )
 
 
@@ -187,8 +209,95 @@ def apply_ev_shortfall_warning(
     if shortfall <= 0:
         return
     report.warnings.append(
-        f"EV departure target infeasible by {shortfall} slots "
-        f"({shortfall * step_minutes} minutes); charging every available pre-departure slot"
+        f"EV readiness shortfall: {shortfall} slots "
+        f"({shortfall * step_minutes} charging minutes); availability and physical limits apply"
     )
-    if report.status == Status.OK:
-        report.status = Status.LOW_CONFIDENCE
+
+
+class EvPlannedStep(Protocol):
+    @property
+    def interval_start(self) -> str: ...
+    @property
+    def dt_hours(self) -> float: ...
+    @property
+    def ev_charge_kwh(self) -> float: ...
+
+
+def ev_commitment(
+    requirements: EvRequirements, steps: Sequence[EvPlannedStep], settings: Settings,
+    now: dt.datetime, *, available: bool,
+) -> dict[str, Any]:
+    """Persist final-schedule commitment independently of core plan confidence."""
+    delivered = 0.0
+    before_deadline = 0.0
+    during_window = 0.0
+    local_start = requirements.departure_at.astimezone(ZoneInfo(settings.tz))
+    window_end = (
+        local_start.replace(hour=0) + dt.timedelta(hours=settings.ev_readiness_end_hour)
+    ).astimezone(dt.UTC)
+    ready_at = (
+        now if requirements.minimum_ac_kwh <= 1e-6 and requirements.soc_pct is not None else None
+    )
+    trajectory = []
+    for step in steps:
+        start = dt.datetime.fromisoformat(step.interval_start)
+        end = start + dt.timedelta(hours=step.dt_hours)
+        previous = delivered
+        delivered += step.ev_charge_kwh
+        if end <= requirements.departure_at:
+            before_deadline += step.ev_charge_kwh
+        if end <= window_end:
+            during_window += step.ev_charge_kwh
+        if (
+            ready_at is None and delivered + 1e-6 >= requirements.minimum_ac_kwh
+            and step.ev_charge_kwh > 0
+        ):
+            ready_at = start + dt.timedelta(
+                hours=max(0.0, requirements.minimum_ac_kwh - previous) / settings.ev_charge_power_kw
+            )
+        trajectory.append({
+            "interval_end": end.isoformat(),
+            "soc_pct": min(
+                100.0, (requirements.soc_pct or 0)
+                + delivered * settings.ev_charge_efficiency / settings.ev_capacity_kwh * 100,
+            ),
+        })
+    fulfilled = during_window if requirements.readiness_active else before_deadline
+    shortfall = max(0.0, requirements.minimum_ac_kwh - fulfilled)
+    if requirements.soc_pct is None:
+        state = "unknown"
+    elif requirements.minimum_ac_kwh <= 1e-6:
+        state = "ready"
+    elif not available:
+        state = "unavailable"
+    elif requirements.readiness_active:
+        state = "recovering" if ready_at is not None and ready_at <= window_end else "at_risk"
+    else:
+        state = "feasible" if shortfall <= 1e-6 else "at_risk"
+    return {
+        "status": state,
+        "available": available,
+        "readiness_active": requirements.readiness_active,
+        "ready_now": requirements.soc_pct is not None and requirements.minimum_ac_kwh <= 1e-6,
+        "window_start_hour": settings.ev_readiness_start_hour,
+        "window_end_hour": settings.ev_readiness_end_hour,
+        "timezone": settings.tz,
+        "minimum_target_soc_pct": settings.ev_minimum_target_soc_pct,
+        "deadline": requirements.departure_at.isoformat(),
+        "window_end": window_end.isoformat(),
+        "ready_at": ready_at.isoformat() if ready_at else None,
+        "shortfall_ac_kwh": shortfall,
+        "current_deficit_stored_kwh": (
+            requirements.minimum_ac_kwh * settings.ev_charge_efficiency
+            if requirements.soc_pct is not None else None
+        ),
+        "shortfall_minutes": shortfall / settings.ev_charge_power_kw * 60,
+        "planned_ac_kwh": delivered,
+        "soc_trajectory": trajectory if requirements.soc_pct is not None else [],
+        "availability_assumption": "continued connection; replan on measured changes",
+        "optimization_scope": "joint decisions over early, low-cost and solar candidate intervals",
+        "policy": {
+            "optional_value_pln_kwh": settings.ev_optional_value_pln_kwh,
+            "full_value_pln_kwh": settings.ev_full_value_pln_kwh,
+        },
+    }

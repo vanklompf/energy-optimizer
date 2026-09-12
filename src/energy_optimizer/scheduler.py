@@ -33,6 +33,7 @@ def build_scheduler(service: Service) -> AsyncIOScheduler:
     scheduler = AsyncIOScheduler(timezone=service.settings.tz)
     ev_pipeline_lock = asyncio.Lock()
     plan_pipeline_lock = asyncio.Lock()
+    last_ev_signature: tuple[object, ...] | None = None
     cadence = max(1, int(service.settings.battery_control_cadence_seconds))
     heartbeat = max(1, int(service.settings.battery_control_heartbeat_interval_seconds))
 
@@ -81,6 +82,11 @@ def build_scheduler(service: Service) -> AsyncIOScheduler:
                     await service.control_ev_charging()
             except Exception:  # pragma: no cover
                 logger.exception("EV control job failed")
+        if (
+            service.settings.ev_control_enabled and not plan_pipeline_lock.locked()
+            and service.ev_planning_signature() != last_ev_signature
+        ):
+            await _plan(bootstrap=False)
 
     async def _run_battery_control(context: str) -> None:
         try:
@@ -109,11 +115,14 @@ def build_scheduler(service: Service) -> AsyncIOScheduler:
 
     async def _plan(*, bootstrap: bool) -> None:
         async def prepare() -> None:
+            nonlocal last_ev_signature
             if bootstrap:
                 await service.bootstrap()
                 await service.collect_telemetry()
             async with ev_pipeline_lock:
                 await service.collect_ev_telemetry()
+                if service.settings.ev_control_enabled:
+                    last_ev_signature = service.ev_planning_signature()
 
         failed = False
         async with plan_pipeline_lock:

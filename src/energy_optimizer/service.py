@@ -12,9 +12,11 @@ import datetime as dt
 import hashlib
 import json
 import logging
+import math
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import delete, select
 
@@ -35,7 +37,7 @@ from .ev import (
     EvRequirements,
     apply_ev_shortfall_warning,
     build_ev_requirements,
-    same_day_forecast_surplus_kwh,
+    ev_commitment,
 )
 from .ev_control import (
     EvControlDecision,
@@ -71,6 +73,7 @@ from .pstryk_client import PstrykClient
 from .safety import SafetyInputs, Status, evaluate
 from .sigen_adapter import SigenHaAdapter
 from .store import (
+    BatteryActionRow,
     CapabilitySnapshotRow,
     EvControlStatus,
     EvTelemetry,
@@ -416,6 +419,24 @@ class Service(BatteryMixin, PlanningMixin):
         async with self._ev_control_lock:
             await self._control_ev_charging(now, force_off=force_off)
 
+    def ev_planning_signature(self) -> tuple[object, ...]:
+        """Material changes only: avoids replanning for every watt or relay readback."""
+        now = utcnow()
+        ev = ev_live_state(self._latest_ev_telemetry(), now)
+        local = now.astimezone(ZoneInfo(self.settings.tz))
+        available = ev.charging_status in (
+            self.settings.ev_active_charging_statuses if ev.switch_on
+            else self.settings.ev_start_charging_statuses
+        ) and not ev.fault and ev.soc_pct is not None
+        return (
+            available, ev.fault, self.ev_charge_to_100_active,
+            int(ev.soc_pct // 5) if ev.soc_pct is not None else None,
+            ev.soc_pct is not None and ev.soc_pct >= self.settings.ev_minimum_target_soc_pct,
+            local.date(),
+            self.settings.ev_readiness_start_hour <= local.hour
+            < self.settings.ev_readiness_end_hour,
+        )
+
     async def _control_ev_charging(
         self, now: dt.datetime | None = None, *, force_off: bool = False
     ) -> None:
@@ -467,7 +488,7 @@ class Service(BatteryMixin, PlanningMixin):
                 planned_on=planned_on,
                 now=now,
                 grid_connection_status=grid_connection_status,
-                force_charge=self.ev_charge_to_100_active,
+                force_charge=self.ev_charge_to_100_active and planned_on is True,
             )
         )
         decision = relay_failure_backoff_decision(
@@ -476,6 +497,48 @@ class Service(BatteryMixin, PlanningMixin):
             now,
             s.ev_relay_failure_backoff_minutes,
         )
+        if decision.action == "turn_on" and s.battery_actuation_live:
+            with self.store.session() as session:
+                site = session.execute(
+                    select(Telemetry).order_by(Telemetry.ts.desc()).limit(1)
+                ).scalar_one_or_none()
+                active_charge_kw = session.execute(
+                    select(BatteryActionRow.requested_power_kw)
+                    .where(BatteryActionRow.kind == "GRID_CHARGE")
+                    .where(BatteryActionRow.status.in_([
+                        "STARTING", "ACTIVE", "RESTORING_LOCAL", "RECOVERY_REQUIRED",
+                    ]))
+                    .order_by(BatteryActionRow.requested_power_kw.desc()).limit(1)
+                ).scalar_one_or_none() or 0.0
+            # OFF/recovery remains independent of battery monitoring. Both entry
+            # paths defer while the other controller has an in-flight transaction.
+            if self._battery_control_lock.locked():
+                decision = EvControlDecision(
+                    False, "none", "waiting for battery transaction before EV start"
+                )
+            elif (
+                site is None or site.stale
+                or site.grid_import_kw is None or site.grid_export_kw is None
+                or site.load_kw is None or site.pv_kw is None
+                or any(not math.isfinite(value) for value in (
+                    site.grid_import_kw, site.grid_export_kw, site.load_kw, site.pv_kw,
+                ))
+                or (now - _aware(site.ts)).total_seconds()
+                > s.battery_control_max_telemetry_age_seconds
+            ):
+                decision = EvControlDecision(
+                    False, "none", "waiting for fresh site headroom before EV start"
+                )
+            elif (
+                max(
+                    site.grid_import_kw - site.grid_export_kw,
+                    site.load_kw + active_charge_kw / s.eta_charge - site.pv_kw,
+                ) + s.ev_charge_power_kw
+                > self.effective_capabilities.site_import_limit_kw
+            ):
+                decision = EvControlDecision(
+                    False, "none", "EV start deferred: site import headroom exhausted"
+                )
         if decision.action != "none":
             if not s.ha_token:
                 decision = EvControlDecision(
@@ -745,35 +808,14 @@ class Service(BatteryMixin, PlanningMixin):
             load_point_confidence,
             load_diagnostics,
         ) = await self._forecast_maps_live(now, prices)
-        forecast_surplus_kwh = same_day_forecast_surplus_kwh(
-            now,
-            pv_map,
-            load_map,
-            tz=s.tz,
-            factor=s.ev_forecast_surplus_factor,
-        )
         capabilities = self.effective_capabilities
-        battery_target_kwh = (
-            capabilities.battery_capacity_kwh * s.ev_battery_full_soc_pct / 100.0
-        )
-        battery_fill_input_kwh = max(
-            0.0,
-            battery_target_kwh
-            - (
-                soc_pct_or_reserve(soc_start_pct, s.battery_soc_min_pct)
-                / 100.0
-                * capabilities.battery_capacity_kwh
-            ),
-        ) / max(s.eta_charge, 1e-6)
-        # Optional EV energy is backed only by surplus left after the
-        # stationary battery's projected path to its full target.
-        ev_forecast_surplus_kwh = max(0.0, forecast_surplus_kwh - battery_fill_input_kwh)
         ev_live = self._latest_ev_telemetry()
         ev_row_fresh = bool(
             ev_live is not None and (now - _aware(ev_live.ts)).total_seconds() <= 10 * 60
         )
         ev_soc_trustworthy = bool(
-            ev_row_fresh and ev_live is not None and ev_live.soc_pct is not None
+            ev_row_fresh and ev_live is not None
+            and not ev_live.stale and ev_live.soc_pct is not None
         )
         ev_available = bool(
             ev_row_fresh
@@ -795,15 +837,12 @@ class Service(BatteryMixin, PlanningMixin):
             ev_available=ev_available,
         )
         interval_starts = [dt.datetime.fromisoformat(i.interval_start) for i in candidate_intervals]
-        max_opportunistic_slots = sum(i.ev_opportunistic_allowed for i in candidate_intervals)
         ev_requirements = (
             build_ev_requirements(
                 ev_live.soc_pct,
                 now,
                 interval_starts if ev_available else [],
                 s,
-                forecast_surplus_kwh=ev_forecast_surplus_kwh,
-                max_opportunistic_slots=max_opportunistic_slots,
             )
             if ev_soc_trustworthy and ev_live is not None and ev_live.soc_pct is not None
             else EvRequirements(now, 0, 0)
@@ -816,6 +855,21 @@ class Service(BatteryMixin, PlanningMixin):
             ev_available=ev_available,
             ev_departure_at=ev_requirements.departure_at,
         )
+        if ev_available and ev_live is not None and ev_live.switch_changed is not None:
+            dwell_end = _aware(ev_live.switch_changed) + dt.timedelta(
+                minutes=s.ev_min_on_minutes if ev_live.switch_on else s.ev_min_off_minutes
+            )
+            intervals = [
+                replace(slot, ev_available=False)
+                if (
+                    not ev_live.switch_on
+                    and dt.datetime.fromisoformat(slot.interval_start) < dwell_end
+                )
+                else replace(slot, ev_must_charge=True)
+                if ev_live.switch_on and dt.datetime.fromisoformat(slot.interval_start) < dwell_end
+                else slot
+                for slot in intervals
+            ]
         have_pv = bool(pv_map) and pv_conf == "ok"
         have_load = bool(load_map) and load_conf == "ok"
         # Intervals exist only where Pstryk has published, so this is the horizon the
@@ -839,7 +893,6 @@ class Service(BatteryMixin, PlanningMixin):
                 economic_action=False,  # planning path; live control authorization is separate
             )
         )
-        apply_ev_shortfall_warning(safety, ev_requirements, s.step_minutes)
 
         params = self.optimiser_params(ev_requirements)
         soc_start_kwh = (
@@ -862,20 +915,16 @@ class Service(BatteryMixin, PlanningMixin):
             "gap": None,
         }
         status = safety.status
+        ev_schedule_fixed_after_timeout = False
         if intervals and safety.status != Status.BLOCKED:
             result = await optimise_modes_bounded(intervals, soc_start_kwh, params)
-            if result.status == "infeasible" and params.ev_target_slots > params.ev_minimum_slots:
-                first_solve_ms = result.solve_ms
+            ev_schedule_fixed_after_timeout = result.ev_schedule_fixed_after_timeout
+            if ev_schedule_fixed_after_timeout:
                 safety.warnings.append(
-                    "Optional EV charging removed after infeasible planning; "
-                    "departure minimum and physical limits retained"
+                    "EV schedule fixed after joint-search timeout; battery/grid plan re-solved "
+                    "within that schedule and the readiness commitment. Only an optimal "
+                    "final solve is actionable"
                 )
-                # Fixed optional slots must not make the entire house plan unavailable.
-                result = await optimise_modes_bounded(
-                    intervals, soc_start_kwh,
-                    replace(params, ev_target_slots=params.ev_minimum_slots),
-                )
-                result = replace(result, solve_ms=first_solve_ms + result.solve_ms)
             objective = result.objective_pln
             solve_ms = result.solve_ms
             steps = result.steps
@@ -887,6 +936,16 @@ class Service(BatteryMixin, PlanningMixin):
                 status = Status.BLOCKED
                 safety.blockers.append(f"solver status: {result.status}")
 
+        commitment = ev_commitment(ev_requirements, steps, s, now, available=ev_available)
+        commitment["schedule_fixed_after_timeout"] = ev_schedule_fixed_after_timeout
+        if commitment["shortfall_ac_kwh"]:
+            shortfall_slots = math.ceil(
+                float(commitment["shortfall_ac_kwh"]) / (s.ev_charge_power_kw * s.step_hours)
+            )
+            apply_ev_shortfall_warning(
+                safety, replace(ev_requirements, minimum_shortfall_slots=shortfall_slots),
+                s.step_minutes,
+            )
         decision = classify_next_action(
             steps,
             buy_price=intervals[0].buy_price if intervals else None,
@@ -953,6 +1012,7 @@ class Service(BatteryMixin, PlanningMixin):
                             "planning_outcome": "completed",
                             "forecast_diagnostics": {"load": load_diagnostics},
                             "capabilities": self.capability_status(),
+                            "ev_commitment": commitment,
                         }
                     ),
                     solve_ms=solve_ms,
@@ -1038,9 +1098,15 @@ class Service(BatteryMixin, PlanningMixin):
             ev_charge_power_kw=s.ev_charge_power_kw if ev else 0.0,
             ev_target_slots=ev.target_slots if ev else 0,
             ev_minimum_slots=ev.minimum_slots if ev else 0,
-            ev_opportunistic_terminal_soc_kwh=(
-                capabilities.battery_capacity_kwh * s.ev_battery_full_soc_pct / 100.0
-            ),
+            ev_joint=True,
+            ev_minimum_ac_kwh=ev.minimum_ac_kwh if ev else 0.0,
+            ev_target_ac_kwh=ev.target_ac_kwh if ev else 0.0,
+            ev_lower_band_ac_kwh=ev.optional_lower_band_ac_kwh if ev else 0.0,
+            ev_efficiency=s.ev_charge_efficiency,
+            ev_optional_value_pln_kwh=s.ev_optional_value_pln_kwh,
+            ev_full_value_pln_kwh=s.ev_full_value_pln_kwh,
+            ev_early_value_pln_kwh_hour=s.ev_early_value_pln_kwh_hour,
+            ev_force_charge=self.ev_charge_to_100_active,
         )
 
     # --- helpers -----------------------------------------------------------

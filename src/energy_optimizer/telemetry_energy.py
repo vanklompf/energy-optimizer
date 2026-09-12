@@ -6,7 +6,7 @@ import datetime as dt
 import math
 from collections.abc import Sequence
 
-from .store import Telemetry
+from .store import EvTelemetry, Telemetry
 
 MAX_SAMPLE_GAP = dt.timedelta(minutes=15)
 _FIELDS = {
@@ -43,7 +43,24 @@ def complete_hourly_energy(rows: Sequence[Telemetry]) -> dict[dt.datetime, dict[
     return result
 
 
-def _integrate_hour(rows: Sequence[Telemetry], field: str, hour: dt.datetime) -> float | None:
+def complete_ev_hourly_energy(rows: Sequence[EvTelemetry]) -> dict[dt.datetime, float]:
+    """Measured EV energy only; missing charger coverage is never interpreted as zero."""
+    buckets: dict[dt.datetime, list[EvTelemetry]] = {}
+    for row in rows:
+        if not row.stale:
+            hour = _aware(row.ts).replace(minute=0, second=0, microsecond=0)
+            buckets.setdefault(hour, []).append(row)
+    result = {}
+    for hour, samples in buckets.items():
+        value = _integrate_hour(samples, "power_kw", hour)
+        if value is not None:
+            result[hour] = value
+    return result
+
+
+def _integrate_hour(
+    rows: Sequence[Telemetry] | Sequence[EvTelemetry], field: str, hour: dt.datetime
+) -> float | None:
     end = hour + dt.timedelta(hours=1)
     points: list[tuple[dt.datetime, float]] = []
     for row in rows:

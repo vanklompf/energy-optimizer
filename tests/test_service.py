@@ -450,7 +450,7 @@ def test_optimiser_params_follow_direction_flags() -> None:
     )
 
 
-def test_departure_shortfall_is_exposed_as_low_confidence_warning() -> None:
+def test_readiness_shortfall_is_exposed_without_downgrading_core_plan() -> None:
     report = SafetyReport(status=Status.OK)
     requirements = EvRequirements(
         departure_at=dt.datetime(2026, 8, 3, 7, 0, tzinfo=dt.UTC),
@@ -462,10 +462,10 @@ def test_departure_shortfall_is_exposed_as_low_confidence_warning() -> None:
 
     apply_ev_shortfall_warning(report, requirements, step_minutes=15)
 
-    assert report.status == Status.LOW_CONFIDENCE
+    assert report.status == Status.OK
     assert report.warnings == [
-        "EV departure target infeasible by 7 slots (105 minutes); "
-        "charging every available pre-departure slot"
+        "EV readiness shortfall: 7 slots (105 charging minutes); "
+        "availability and physical limits apply"
     ]
 
 
@@ -1095,7 +1095,9 @@ async def test_run_optimise_adds_shadow_vehicle_slots_while_relay_control_is_dis
         ev_steps = (
             session.execute(select(PlanStep).where(PlanStep.run_id == run_id)).scalars().all()
         )
-    assert sum(step.ev_charge_kwh for step in ev_steps) >= 10.9 * 0.10 / 0.9
+    assert sum(step.ev_charge_kwh for step in ev_steps) == pytest.approx(
+        10.9 * 0.10 / 0.9, abs=1e-6
+    )
     assert any(step.ev_planned_on for step in ev_steps)
 
 
@@ -1266,7 +1268,7 @@ async def test_control_ev_charging_verifies_shelly_actuation_and_fails_safe(
     assert reason_fragment in control.reason
 
 
-async def test_control_ev_charging_immediate_override_ignores_deferred_plan(monkeypatch) -> None:
+async def test_full_charge_override_waits_for_an_integrated_plan(monkeypatch) -> None:
     settings = _settings().model_copy(update={"ha_token": "token", "ev_control_enabled": True})
     store = Store(":memory:")
     store.create_all()
@@ -1336,6 +1338,13 @@ async def test_control_ev_charging_immediate_override_ignores_deferred_plan(monk
     monkeypatch.setattr("energy_optimizer.service.HaClient", FakeHaClient)
     monkeypatch.setattr("energy_optimizer.service.asyncio.sleep", _no_sleep)
 
+    await service.control_ev_charging(now=now)
+
+    assert calls == []
+    with store.session() as session:
+        step = session.execute(select(PlanStep)).scalar_one()
+        step.ev_planned_on = True
+        step.ev_charge_kwh = settings.ev_charge_power_kw * settings.step_hours
     await service.control_ev_charging(now=now)
 
     assert calls == [

@@ -195,6 +195,12 @@ class Settings(BaseSettings):
     ev_charge_efficiency: float = 0.90
     ev_minimum_target_soc_pct: float = 50.0
     ev_departure_hour: int = 9
+    ev_readiness_start_hour: int = Field(default=9, ge=0, le=23)
+    ev_readiness_end_hour: int = Field(default=18, ge=1, le=24)
+    # Value per kWh stored in the car; the upper band tapers the willingness to pay.
+    ev_optional_value_pln_kwh: float = Field(default=1.0, ge=0, le=10)
+    ev_full_value_pln_kwh: float = Field(default=0.7, ge=0, le=10)
+    ev_early_value_pln_kwh_hour: float = Field(default=0.002, ge=0, le=0.1)
     ev_min_on_minutes: int = 5
     ev_min_off_minutes: int = 5
     ev_power_start_grace_minutes: int = 5
@@ -467,6 +473,25 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "battery control SoC must be ordered: 0 <= control maximum <= battery maximum"
                 )
+
+    @model_validator(mode="after")
+    def _validate_ev_readiness(self) -> Settings:
+        if (
+            "ev_departure_hour" in self.model_fields_set
+            and "ev_readiness_start_hour" not in self.model_fields_set
+        ):
+            self.ev_readiness_start_hour = self.ev_departure_hour
+        if not 0 <= self.ev_readiness_start_hour < self.ev_readiness_end_hour <= 24:
+            raise ValueError("EV readiness must be a same-day start/end window")
+        if self.ev_full_value_pln_kwh > self.ev_optional_value_pln_kwh:
+            raise ValueError("EV full-band value must not exceed optional-band value")
+        if self.ev_capacity_kwh <= 0 or self.ev_charge_power_kw <= 0:
+            raise ValueError("EV capacity and charging power must be positive")
+        if not 0 < self.ev_charge_efficiency <= 1:
+            raise ValueError("EV charging efficiency must be in (0, 1]")
+        if not 0 <= self.ev_minimum_target_soc_pct <= 100:
+            raise ValueError("EV minimum target must be in [0, 100]")
+        return self
 
     @field_validator("pv_planes", mode="before")
     @classmethod

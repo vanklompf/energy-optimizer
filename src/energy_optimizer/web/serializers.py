@@ -41,7 +41,8 @@ def _ev_dict(ev: EvTelemetry | None, settings: Settings, now: dt.datetime) -> di
 
 
 def _ev_control_dict(
-    control: EvControlStatus | None, settings: Settings, *, override_active: bool = False
+    control: EvControlStatus | None, settings: Settings, *, override_active: bool = False,
+    commitment: dict | None = None,
 ) -> dict:
     return {
         "enabled": settings.ev_control_enabled,
@@ -50,23 +51,27 @@ def _ev_control_dict(
         "effective_target_soc_pct": EV_FULL_TARGET_SOC_PCT,
         "minimum_target_soc_pct": settings.ev_minimum_target_soc_pct,
         "departure_hour": settings.ev_departure_hour,
+        "readiness_start_hour": settings.ev_readiness_start_hour,
+        "readiness_end_hour": settings.ev_readiness_end_hour,
+        "timezone": settings.tz,
+        "commitment": commitment,
+        "optional_value_pln_kwh": settings.ev_optional_value_pln_kwh,
+        "full_value_pln_kwh": settings.ev_full_value_pln_kwh,
         "relay_settle_seconds": settings.ev_relay_settle_seconds,
         "relay_verify_interval_seconds": settings.ev_relay_verify_interval_seconds,
         "relay_verify_timeout_seconds": settings.ev_relay_verify_timeout_seconds,
         "relay_failure_backoff_minutes": settings.ev_relay_failure_backoff_minutes,
-        "opportunistic_grid_allowed": False,
+        "opportunistic_grid_allowed": True,
         "forecast_surplus_factor": settings.ev_forecast_surplus_factor,
         "battery_reserve_pct": settings.battery_soc_min_pct,
         "battery_hard_floor_pct": 0.0,
         "battery_full_target_pct": settings.ev_battery_full_soc_pct,
         "policy_explanation": (
-            "After the guaranteed departure minimum, the EV is prioritised over "
-            "charging the stationary battery. Forecast-backed charging may start before "
-            "live PV surplus arrives only when the same forecast still fills the house "
-            f"battery to {settings.ev_battery_full_soc_pct:.0f}% later. Stationary-battery "
-            "energy is kept above its operating reserve for all EV charging. Ordinary "
-            "household use and economic export also preserve the reserve. Normal "
-            "opportunistic charging never uses grid energy."
+            "Readiness takes priority during the daily window, including urgent recovery "
+            "after returning below the minimum. Charging toward 100% uses PV, reasonably "
+            "priced grid energy, or stored house-battery energy above reserve when its "
+            "readiness value exceeds the whole-site cost. The house battery need not "
+            "reach 95% first. Value tapers above 80%; expensive top-ups may be deferred."
         ),
         "ts": _iso(control.ts) if control else None,
         "desired_on": control.desired_on if control else False,
