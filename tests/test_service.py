@@ -166,6 +166,63 @@ async def test_planning_cancellation_releases_state_and_serializes_attempts(monk
         assert "CancelledError" in runs[0].reason
 
 
+async def test_active_planning_keeps_previous_current_ev_instruction(monkeypatch):
+    settings = _settings().model_copy(update={"ev_control_enabled": True})
+    store = Store(":memory:")
+    store.create_all()
+    service = Service(settings, store)
+    now = dt.datetime(2026, 9, 5, 12, 5, tzinfo=dt.UTC)
+    step_start = now.replace(minute=0, second=0, microsecond=0)
+    service.ev_grid_connection_status = "On Grid"
+    service.ev_grid_connection_sampled_at = now
+    monkeypatch.setattr("energy_optimizer.service.utcnow", lambda: now)
+    with store.session() as session:
+        session.add(_run("previous", now - dt.timedelta(minutes=1)))
+        session.add(PlanStep(
+            run_id="previous",
+            interval_start=step_start,
+            dt_hours=0.25,
+            ev_planned_on=True,
+        ))
+        session.add(EvTelemetry(
+            ts=now,
+            soc_pct=40.0,
+            charging_status="0",
+            charging_active=True,
+            switch_on=True,
+            switch_changed=now - dt.timedelta(minutes=5),
+            power_kw=1.8,
+            fault=False,
+            stale=False,
+        ))
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def prepare():
+        entered.set()
+        await release.wait()
+
+    planning = asyncio.create_task(service.run_optimise(prepare=prepare))
+    await asyncio.wait_for(entered.wait(), 1)
+    await service.control_ev_charging(now)
+    with store.session() as session:
+        control = session.get(EvControlStatus, "current")
+        assert control is not None
+        assert control.planned_on is True
+        assert control.desired_on is True
+        assert control.action == "none"
+
+    planning.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await planning
+    await service.control_ev_charging(now)
+    with store.session() as session:
+        control = session.get(EvControlStatus, "current")
+        assert control is not None
+        assert control.planned_on is None
+
+
 def test_zero_soc_is_not_replaced_by_the_operating_reserve() -> None:
     assert soc_pct_or_reserve(0.0, 15.0) == 0.0
     assert soc_pct_or_reserve(None, 15.0) == 15.0

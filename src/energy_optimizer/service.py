@@ -91,6 +91,7 @@ from .watchdog import watchdog_health_from_ha as watchdog_health_from_ha
 
 logger = logging.getLogger(__name__)
 OPERATIONAL_HISTORY_DAYS = 30
+PLANNING_INCOMPLETE_REASON = "planning attempt incomplete or interrupted"
 
 
 class Service(BatteryMixin, PlanningMixin):
@@ -452,8 +453,18 @@ class Service(BatteryMixin, PlanningMixin):
             previous_control = session.get(EvControlStatus, "current")
             run = session.execute(select(Run).order_by(Run.ts.desc()).limit(1)).scalar_one_or_none()
             if (
-                not self._planning_in_progress
+                self._planning_in_progress
                 and run is not None
+                and run.status == "blocked"
+                and run.reason == PLANNING_INCOMPLETE_REASON
+            ):
+                # Keep the last EV instruction only while its replacement is actively
+                # being computed. A completed or failed newer attempt remains authoritative.
+                run = session.execute(
+                    select(Run).order_by(Run.ts.desc()).offset(1).limit(1)
+                ).scalar_one_or_none()
+            if (
+                run is not None
                 and run.status in {"ok", "low_confidence"}
                 and (now - _aware(run.ts)).total_seconds() <= 30 * 60
             ):
@@ -768,7 +779,7 @@ class Service(BatteryMixin, PlanningMixin):
                     session.add(Run(
                         run_id=run_id, ts=now, mode=self.settings.mode,
                         horizon_hours=0, known_price_hours=0, status="blocked",
-                        reason="planning attempt incomplete or interrupted",
+                        reason=PLANNING_INCOMPLETE_REASON,
                         safety=json.dumps({"planning_outcome": "incomplete"}),
                     ))
                 if prepare is not None:
