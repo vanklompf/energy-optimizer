@@ -1,55 +1,69 @@
 import { useEffect, useRef, useState } from "react";
 
-export function usePolling<T>(
-  fetcher: (signal: AbortSignal) => Promise<T>,
-  intervalMs = 15000,
-  timeoutMs = 10000
-): { data: T | null; error: string | null; loading: boolean; elapsedSeconds: number } {
+// A snapshot is refreshed explicitly, or when returning to a tab after five minutes.
+// Its measurements describe the captured instant, not a simulated live clock.
+export function useSnapshot<T>(fetcher: (signal: AbortSignal) => Promise<T>, revision = 0) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [receivedAt, setReceivedAt] = useState<number | null>(null);
-  const [clock, setClock] = useState(Date.now);
   const latestFetcher = useRef(fetcher);
-  useEffect(() => { latestFetcher.current = fetcher; }, [fetcher]);
+  latestFetcher.current = fetcher;
 
   useEffect(() => {
     let active = true;
-    let next: ReturnType<typeof setTimeout>;
-    let timeout: ReturnType<typeof setTimeout>;
-    let controller: AbortController;
+    let busy = false;
+    let attemptedAt = 0;
+    let controller: AbortController | undefined;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
     const run = async () => {
-      const startedAt = Date.now();
-      controller = new AbortController();
-      timeout = setTimeout(() => controller.abort(), timeoutMs);
+      if (busy) return;
+      busy = true;
+      attemptedAt = Date.now();
+      setLoading(true);
+      const request = new AbortController();
+      controller = request;
+      timeout = setTimeout(() => request.abort(), 10000);
       try {
-        const result = await latestFetcher.current(controller.signal);
-        if (active && !controller.signal.aborted) {
+        const result = await latestFetcher.current(request.signal);
+        if (active && !request.signal.aborted) {
           setData(result);
+          setReceivedAt(Date.now());
           setError(null);
-          // Include request latency rather than making delayed samples look younger.
-          setReceivedAt(startedAt);
         }
       } catch (e) {
-        if (active) setError(controller.signal.aborted ? "Request timed out" : e instanceof Error ? e.message : String(e));
+        if (active) setError(request.signal.aborted ? "Request timed out" : e instanceof Error ? e.message : String(e));
       } finally {
         clearTimeout(timeout);
-        if (active) {
-          setLoading(false);
-          next = setTimeout(run, intervalMs);
-        }
+        busy = false;
+        if (active) setLoading(false);
       }
     };
-    run();
-    const id = setInterval(() => setClock(Date.now()), 1000);
+    const onReturn = () => {
+      if (document.visibilityState === "visible" && Date.now() - attemptedAt >= 300000) void run();
+    };
+    void run();
+    document.addEventListener("visibilitychange", onReturn);
+    window.addEventListener("focus", onReturn);
     return () => {
       active = false;
-      clearInterval(id);
-      clearTimeout(next);
       clearTimeout(timeout);
-      controller.abort();
+      controller?.abort();
+      document.removeEventListener("visibilitychange", onReturn);
+      window.removeEventListener("focus", onReturn);
     };
-  }, [intervalMs, timeoutMs]);
+  }, [revision]);
 
-  return { data, error, loading, elapsedSeconds: receivedAt === null ? 0 : Math.max(0, (clock - receivedAt) / 1000) };
+  return { data, error, loading, receivedAt };
+}
+
+export function useDarkMode() {
+  const [dark, setDark] = useState(() => window.matchMedia("(prefers-color-scheme: dark)").matches);
+  useEffect(() => {
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const update = () => setDark(media.matches);
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
+  return dark;
 }

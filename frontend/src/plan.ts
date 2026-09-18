@@ -1,0 +1,37 @@
+import type { PlanStep } from "./api";
+
+export const modeLabel = (mode: string) => ({ LOCAL_MSC: "Self-consumption", GRID_CHARGE: "Grid charge", EXPORT: "Export" }[mode] ?? mode);
+export const endTime = (step: PlanStep) => Date.parse(step.interval_start) + step.dt_hours * 3600000;
+
+export function planSessions(steps: PlanStep[], now: number) {
+  const sessions: { mode: string; start: number; end: number; soc: number }[] = [];
+  for (const step of steps) {
+    const start = Date.parse(step.interval_start);
+    const end = endTime(step);
+    if (end <= now) continue;
+    const previous = sessions.at(-1);
+    if (previous && previous.mode === step.mode && Math.abs(previous.end - start) < 1000) {
+      previous.end = end;
+      previous.soc = step.soc_pct_end;
+    } else sessions.push({ mode: step.mode, start, end, soc: step.soc_pct_end });
+  }
+  return sessions;
+}
+
+export function socPoints(steps: PlanStep[]): [number, number][] {
+  return steps.map((step) => [endTime(step), step.soc_pct_end]);
+}
+
+// Hold each value for its full interval, but never connect across missing data.
+export function intervalPoints(intervals: { start: number; end: number; value: number | null }[]): [number, number | null][] {
+  return intervals.flatMap((interval, index) => {
+    const points: [number, number | null][] = [[interval.start, interval.value]];
+    if (interval.value !== null && intervals[index + 1]?.value === null) {
+      points.push([interval.end - 1, interval.value]);
+    }
+    if (intervals[index + 1]?.start !== interval.end) {
+      points.push([interval.end, interval.value], [interval.end, null]);
+    }
+    return points;
+  });
+}

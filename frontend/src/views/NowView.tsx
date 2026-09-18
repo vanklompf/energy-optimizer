@@ -1,484 +1,246 @@
-import ReactECharts from "echarts-for-react";
-import { api, PlanStep } from "../api";
-import { usePolling } from "../hooks";
+import { useState } from "react";
+import type { ReactNode } from "react";
+import { api } from "../api";
+import { useSnapshot } from "../hooks";
+import { modeLabel, planSessions } from "../plan";
+import PlanCharts from "./PlanCharts";
 
-const TEXT_COLOR = "#dcdfe4";
-const AXIS_COLOR = "#8a909c";
-const INACTIVE_COLOR = "#6b7280";
-const SPLIT_COLOR = "#ffffff10";
+export function fmt(value: number | null | undefined, digits = 1) {
+  return value == null ? "—" : value.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+export const time = (value: string | number) => new Date(value).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+export const dateTime = (value: string | number) => new Date(value).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+const readable = (value: string | null | undefined) => {
+  if (!value) return "Unknown";
+  if (/maximum.?self.?consumption|local_msc/i.test(value)) return "Self-consumption";
+  return modeLabel(value).replace(/_/g, " ").toLowerCase().replace(/^./, c => c.toUpperCase());
+};
 
-function priceChartOption(prices: { interval_start: string; buy_gross: number | null; sell_gross: number | null }[], nowIso: string) {
-  const buy = prices.map((p) => [p.interval_start, p.buy_gross] as [string, number | null]);
-  const sell = prices.map((p) => [p.interval_start, p.sell_gross] as [string, number | null]);
-  return {
-    tooltip: { trigger: "axis" },
-    legend: { data: ["Buy", "Sell"], textStyle: { color: TEXT_COLOR }, inactiveColor: INACTIVE_COLOR, top: 0 },
-    grid: { left: 52, right: 16, top: 34, bottom: 28 },
-    xAxis: {
-      type: "time",
-      axisLabel: { color: AXIS_COLOR },
-      axisLine: { lineStyle: { color: "#ffffff22" } },
-    },
-    yAxis: {
-      type: "value",
-      name: "PLN/kWh",
-      nameTextStyle: { color: AXIS_COLOR },
-      axisLabel: { color: AXIS_COLOR },
-      splitLine: { lineStyle: { color: SPLIT_COLOR } },
-    },
-    series: [
-      {
-        name: "Buy",
-        type: "line",
-        step: "end",
-        showSymbol: false,
-        data: buy,
-        itemStyle: { color: "#61afef" },
-        markLine: {
-          symbol: "none",
-          data: [{ xAxis: nowIso }],
-          lineStyle: { color: "#e5c07b", type: "dashed" },
-          label: { formatter: "now", color: "#e5c07b" },
-        },
-      },
-      {
-        name: "Sell",
-        type: "line",
-        step: "end",
-        showSymbol: false,
-        data: sell,
-        itemStyle: { color: "#98c379" },
-      },
-    ],
+export function Icon({ name }: { name: "solar" | "home" | "grid" | "battery" | "car" | "refresh" }) {
+  const paths = {
+    solar: <><circle cx="12" cy="12" r="4" /><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5" /></>,
+    home: <><path d="m3 11 9-8 9 8M5 10v11h14V10M10 21v-7h4v7" /></>,
+    grid: <><path d="m9 3-4 18m10-18 4 18M9 3h6M7 10h10M5 17h14M3 7h18M9 3l8 7-10 7m8-14-8 7 10 7" /></>,
+    battery: <><rect x="3" y="6" width="17" height="12" rx="2" /><path d="M22 10v4M7 10v4m4-4v4m4-4v4" /></>,
+    car: <><path d="m5 7 2-4h10l2 4 2 3v8H3v-8l2-3Zm0 0h14M3 18v3m18-3v3M6 13h2m8 0h2" /></>,
+    refresh: <><path d="M20 7a9 9 0 1 0 1 8M20 2v6h-6" /></>,
   };
+  return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{paths[name]}</svg>;
 }
 
-function PriceChart() {
-  const { data, error } = usePolling((signal) => api.prices(12, 24, signal), 60000);
+function PowerNode({ kind, label, value, detail, children }: { kind: "solar" | "home" | "grid" | "battery"; label: string; value: number | null | undefined; detail: string; children?: ReactNode }) {
   return (
-    <div className="grid-single" style={{ marginBottom: 16 }}>
-      <section className="panel">
-        <h2>Prices — past &amp; forecast</h2>
-        {error && <div className="badge badge-block">{error}</div>}
-        {data && data.prices.length > 0 ? (
-          <ReactECharts option={priceChartOption(data.prices, data.now)} style={{ height: 260 }} notMerge />
-        ) : (
-          <p className="muted">No price history yet.</p>
-        )}
-      </section>
+    <div className={`power-node ${kind}`}>
+      <div className="node-label"><Icon name={kind} />{label}</div>
+      <div className="power-value">{fmt(value)} <small>kW</small></div>
+      <span className="node-detail">{detail}</span>
+      {children}
     </div>
   );
 }
-
-type ChartTooltipPoint = {
-  axisValueLabel: string;
-  seriesName: string;
-  value: number | [string, number];
-};
-
-type PowerField = keyof Pick<
-  PlanStep,
-  "grid_import_kw" | "grid_export_kw" | "battery_charge_kw" | "battery_discharge_kw" | "ev_charge_kw"
->;
-type EnergyField = keyof Pick<
-  PlanStep,
-  "grid_import_kwh" | "grid_export_kwh" | "battery_charge_kwh" | "battery_discharge_kwh" | "ev_charge_kwh"
->;
-
-const POWER_SERIES: {
-  name: string;
-  field: PowerField;
-  energy: EnergyField;
-  sign: 1 | -1;
-  color: string;
-  rateLabel: string;
-}[] = [
-  { name: "Grid import", field: "grid_import_kw", energy: "grid_import_kwh", sign: 1, color: "#e06c75", rateLabel: "Importing at" },
-  { name: "Grid export", field: "grid_export_kw", energy: "grid_export_kwh", sign: -1, color: "#98c379", rateLabel: "Exporting at" },
-  { name: "Battery charge", field: "battery_charge_kw", energy: "battery_charge_kwh", sign: 1, color: "#61afef", rateLabel: "Charging at" },
-  { name: "Battery discharge", field: "battery_discharge_kw", energy: "battery_discharge_kwh", sign: -1, color: "#c678dd", rateLabel: "Discharging at" },
-  { name: "EV charge", field: "ev_charge_kw", energy: "ev_charge_kwh", sign: 1, color: "#56b6c2", rateLabel: "EV charging at" },
-];
-
-function intervalEndIso(step: PlanStep): string {
-  return new Date(Date.parse(step.interval_start) + step.dt_hours * 3_600_000).toISOString();
-}
-
-function powerStepData(steps: PlanStep[], field: PowerField, sign: 1 | -1): [string, number][] {
-  if (steps.length === 0) return [];
-  const data = steps.map((step) => [step.interval_start, sign * step[field]] as [string, number]);
-  const last = steps[steps.length - 1];
-  data.push([intervalEndIso(last), sign * last[field]]);
-  return data;
-}
-
-function findPlanStep(steps: PlanStep[], timestamp: string | undefined): PlanStep | undefined {
-  if (!timestamp || steps.length === 0) return undefined;
-  const t = Date.parse(timestamp);
-  if (Number.isNaN(t)) return undefined;
-  for (const step of steps) {
-    const start = Date.parse(step.interval_start);
-    const end = start + step.dt_hours * 3_600_000;
-    if (t >= start && t < end) return step;
-  }
-  const last = steps[steps.length - 1];
-  const lastEnd = Date.parse(last.interval_start) + last.dt_hours * 3_600_000;
-  if (Math.abs(t - lastEnd) < 1000) return last;
-  return undefined;
-}
-
-function planChartOption(steps: PlanStep[], nowIso: string) {
-  const soc = steps.map((s) => +s.soc_pct_end.toFixed(1));
-  const socData = steps.map((s, index) => [s.interval_start, soc[index]] as [string, number]);
-  if (steps.length > 0) {
-    socData.push([intervalEndIso(steps[steps.length - 1]), soc[soc.length - 1]]);
-  }
-
-  return {
-    tooltip: {
-      trigger: "axis",
-      formatter: (points: ChartTooltipPoint[]) => {
-        const time = points[0]?.axisValueLabel ?? "";
-        const timestamp = Array.isArray(points[0]?.value) ? points[0].value[0] : undefined;
-        const step = findPlanStep(steps, timestamp);
-        const values = points.flatMap((point) => {
-          const value = Array.isArray(point.value) ? point.value[1] : point.value;
-          if (value === 0) return [];
-          if (point.seriesName === "SoC %") {
-            return [`SoC ${Math.abs(value).toFixed(1)}%`];
-          }
-          const series = POWER_SERIES.find((item) => item.name === point.seriesName);
-          if (!series) return [`${point.seriesName}: ${Math.abs(value).toFixed(2)} kW`];
-          const energyText = step ? ` (${Number(step[series.energy]).toFixed(2)} kWh in slot)` : "";
-          return [`${series.rateLabel} ${Math.abs(value).toFixed(2)} kW${energyText}`];
-        });
-        const mode = step ? `Mode: ${step.mode.replace("_", " ")}` : "";
-        const cost = step ? `Expected cost: ${step.expected_cost_pln.toFixed(2)} PLN` : "";
-        return [time, mode, cost, ...values].filter(Boolean).join("<br/>");
-      },
-    },
-    legend: {
-      data: ["SoC %", ...POWER_SERIES.map((series) => series.name)],
-      textStyle: { color: TEXT_COLOR },
-      inactiveColor: INACTIVE_COLOR,
-    },
-    grid: { left: 48, right: 48, top: 40, bottom: 60 },
-    xAxis: {
-      type: "time",
-      axisLabel: {
-        fontSize: 9,
-        color: AXIS_COLOR,
-        formatter: (value: string | number) => new Date(value).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }),
-      },
-      axisLine: { lineStyle: { color: "#ffffff22" } },
-    },
-    yAxis: [
-      {
-        type: "value",
-        name: "kW",
-        nameTextStyle: { color: AXIS_COLOR },
-        axisLabel: { color: AXIS_COLOR },
-        splitLine: { lineStyle: { color: SPLIT_COLOR } },
-      },
-      {
-        type: "value",
-        name: "SoC %",
-        min: 0,
-        max: 100,
-        position: "right",
-        nameTextStyle: { color: AXIS_COLOR },
-        axisLabel: { color: AXIS_COLOR },
-        splitLine: { show: false },
-      },
-    ],
-    dataZoom: [{ type: "inside" }, { type: "slider", height: 16, bottom: 8 }],
-    series: [
-      ...POWER_SERIES.map((series, index) => ({
-        name: series.name,
-        type: "line",
-        step: "end" as const,
-        showSymbol: false,
-        data: powerStepData(steps, series.field, series.sign),
-        itemStyle: { color: series.color },
-        lineStyle: { width: 1.5, color: series.color },
-        areaStyle: { color: series.color, opacity: 0.28 },
-        ...(index === 0
-          ? {
-              markLine: {
-                symbol: "none",
-                data: [{ xAxis: nowIso }],
-                lineStyle: { color: "#e5c07b", type: "dashed" },
-                label: { formatter: "now", color: "#e5c07b" },
-              },
-            }
-          : {}),
-      })),
-      { name: "SoC %", type: "line", yAxisIndex: 1, data: socData, smooth: true, symbol: "none", lineStyle: { width: 2, color: "#e5c07b" } },
-    ],
-  };
-}
-
-function PlanChart() {
-  const { data, error } = usePolling(api.plan, 30000);
-  return (
-    <div className="grid-single" style={{ marginBottom: 16 }}>
-      <section className="panel">
-        <h2>
-          Power plan{" "}
-          {data?.run && (
-            <span className="muted">
-              ({data.run.horizon_hours.toFixed(1)}h, {data.steps.length} steps, {Math.round((data.steps[0]?.dt_hours ?? 0) * 60)} min intervals, run {data.run.run_id.slice(0, 8)})
-            </span>
-          )}
-        </h2>
-        {error && <div className="badge badge-block">{error}</div>}
-        {data && data.run && data.steps.length > 0 ? (
-          <>
-            <ReactECharts option={planChartOption(data.steps, new Date().toISOString())} style={{ height: 460 }} notMerge />
-            <p className="muted">Planned power as a kW rate held across each interval, not kWh in the slot. Hover for mode and expected cost; measured live flows may differ after replanning.</p>
-          </>
-        ) : (
-          <p className="muted">No plan yet. Waiting for an optimiser run.</p>
-        )}
-      </section>
-    </div>
-  );
-}
-
-function fmt(v: number | null | undefined, unit = "", digits = 2): string {
-  if (v === null || v === undefined) return "—";
-  return `${v.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits })}${unit}`;
-}
-
-function readableState(value: string | null | undefined): string {
-  if (!value) return "—";
-  if (value.toUpperCase() === "LOCAL_MSC") return "Local self-consumption";
-  return value
-    .toLowerCase()
-    .replace(/_/g, " ")
-    .replace(/^./, (letter) => letter.toUpperCase());
-}
-
-function projectedCost(value: number | null | undefined): string {
-  if (value === null || value === undefined) return "—";
-  const amount = fmt(Math.abs(value), " PLN");
-  return value < 0 ? `${amount} net income` : amount;
-}
-
-const STATUS_CLASS: Record<string, string> = {
-  ok: "badge-ok",
-  low_confidence: "badge-warn",
-  blocked: "badge-block",
-};
-
-const CONTROL_BADGE: Record<string, { label: string; className: string }> = {
-  DRY_RUN: { label: "DRY RUN", className: "badge-dryrun" },
-  DISARMED: { label: "DISARMED", className: "badge-dryrun" },
-  PREFLIGHT: { label: "PREFLIGHT", className: "badge-warn" },
-  ARMED_IDLE: { label: "ARMED", className: "badge-ok" },
-  ACTIVE_CHARGE: { label: "CHARGING", className: "badge-ok" },
-  ACTIVE_DISCHARGE: { label: "DISCHARGING", className: "badge-ok" },
-  LOCAL_MSC: { label: "LOCAL MSC", className: "badge-ok" },
-  ENTERING_REMOTE: { label: "ENTERING REMOTE", className: "badge-warn" },
-  REMOTE_GRID_CHARGE: { label: "GRID CHARGING", className: "badge-ok" },
-  REMOTE_EXPORT: { label: "EXPORTING", className: "badge-ok" },
-  RESTORING_LOCAL: { label: "RESTORING LOCAL", className: "badge-warn" },
-  RECOVERY_REQUIRED: { label: "RECOVERY REQUIRED", className: "badge-block" },
-  FALLBACK: { label: "FALLBACK", className: "badge-warn" },
-  LOCKOUT: { label: "LOCKOUT", className: "badge-block" },
-};
 
 export default function NowView() {
-  const { data, error, loading, elapsedSeconds } = usePolling(api.status, 15000);
-
-  if (loading && !data) return <div className="panel">Loading…</div>;
-  if (error && !data) return <div className="panel error">Error: {error}</div>;
-  if (!data) return null;
-
-  const t = data.telemetry;
-  const price = data.current_price;
-  const meter = data.billing_meter;
-  const run = data.last_run;
-  const loadDiagnostics = run?.safety?.forecast_diagnostics?.load;
-  const ev = data.ev;
-  const evControl = data.ev_control;
-  const bc = data.battery_control;
-  const telemetryAge = t ? t.age_seconds + elapsedSeconds : null;
-  const evAge = ev ? ev.age_seconds + elapsedSeconds : null;
-  const watchdogAge = bc.watchdog_age_seconds === null ? null : bc.watchdog_age_seconds + elapsedSeconds;
-  const watchdogStale = bc.watchdog_stale || watchdogAge === null || watchdogAge > bc.heartbeat_expiry_seconds;
-  const capabilities = data.capabilities;
-  const controlBadge = CONTROL_BADGE[bc.effective_state] ?? {
-    label: readableState(bc.effective_state),
-    className: "badge-warn",
-  };
-  const intent = bc.current_intent;
-  const requestedPower =
-    intent && typeof intent.requested_power_kw === "number"
-      ? intent.requested_power_kw
-      : null;
-  const measuredCharge = t?.batt_charge_kw ?? null;
-  const measuredDischarge = t?.batt_discharge_kw ?? null;
-  const measuredPower =
-    measuredCharge != null || measuredDischarge != null
-      ? (measuredCharge ?? 0) - (measuredDischarge ?? 0)
-      : null;
+  const [revision, setRevision] = useState(0);
+  const status = useSnapshot(api.status, revision);
+  const plan = useSnapshot(api.plan, revision);
+  const prices = useSnapshot(signal => api.prices(12, 72, signal), revision);
+  const { data } = status;
+  const busy = status.loading || plan.loading || prices.loading;
+  const t = data?.telemetry;
+  const bc = data?.battery_control;
+  const ev = data?.ev;
+  const ec = data?.ev_control;
+  const run = data?.last_run;
+  const now = data ? Date.parse(data.now) : Date.now();
+  const steps = plan.data?.steps ?? [];
+  const sessions = planSessions(steps, now);
+  const next = sessions.find(session => session.mode !== "LOCAL_MSC");
+  const gridKnown = t?.grid_import_kw != null && t?.grid_export_kw != null;
+  const batteryKnown = t?.batt_charge_kw != null && t?.batt_discharge_kw != null;
+  const grid = gridKnown ? t.grid_import_kw! - t.grid_export_kw! : null;
+  const battery = batteryKnown ? t.batt_charge_kw! - t.batt_discharge_kw! : null;
+  const alerts: string[] = [];
+  if (status.error) alerts.push(`Refresh failed: ${status.error}.${data ? " Showing the last snapshot." : " Use Refresh to try again."}`);
+  if (data && !t) alerts.push("Power readings unavailable. Refresh after the next collection.");
+  if (t && (t.stale || t.age_seconds > t.max_age_seconds)) alerts.push("Telemetry stale at capture. Power readings may be out of date.");
+  if (ev && (ev.stale || ev.age_seconds > ev.max_age_seconds)) alerts.push("Vehicle telemetry stale at capture.");
+  if (ev?.fault) alerts.push("EV charger protection fault.");
+  if (ec?.enabled && /CRITICAL:|relay retry backoff|unavailable|not confirmed|not safe|no charging power/i.test(ec.reason)) alerts.push(`EV charging: ${ec.reason}`);
+  if (bc?.lockout.active) alerts.push(`Battery control locked: ${readable(bc.lockout.reason)}.`);
+  if (bc && ["RECOVERY_REQUIRED", "FALLBACK", "LOCKOUT"].includes(bc.effective_state)) alerts.push(`Battery control: ${readable(bc.effective_state)}.`);
+  if (data?.control_enabled && bc && (!bc.watchdog_healthy || bc.watchdog_stale || bc.watchdog_age_seconds == null || bc.watchdog_age_seconds > bc.heartbeat_expiry_seconds)) alerts.push(`Watchdog unavailable: ${readable(bc.watchdog_reason)}.`);
+  if (run && run.status !== "ok") alerts.push(`Plan ${readable(run.status).toLowerCase()}: ${run.reason ?? "See plan details."}`);
+  alerts.push(...(run?.safety?.warnings ?? []), ...(run?.safety?.blockers ?? []));
+  if (data?.control_enabled) alerts.push(...(data.capabilities.control_blockers ?? []));
+  if (ec?.commitment && ec.commitment.shortfall_minutes > 0) alerts.push(`EV readiness target has a planned shortfall of ${Math.round(ec.commitment.shortfall_minutes)} minutes.`);
+  const planMatches = Boolean(plan.data?.run && run && plan.data.run.run_id === run.run_id);
+  const optimizerPaused = data?.control_enabled && (
+    (run != null && run.status !== "ok") || bc?.lockout.active ||
+    ["RECOVERY_REQUIRED", "FALLBACK", "LOCKOUT"].includes(bc?.effective_state ?? "")
+  );
+  const nextEv = steps.find(step => step.ev_planned_on &&
+    Date.parse(step.interval_start) + step.dt_hours * 3600000 > now);
+  const optimizerLabel = optimizerPaused ? "Optimizer paused"
+    : data?.control_enabled ? "Optimizer active"
+    : data?.mode === "dry_run" ? "Plan preview" : "Automation off";
 
   return (
     <>
-      {error && <div className="panel error">Refresh failed: {error}. Showing last received data.</div>}
-      <div className="panel" style={{ marginBottom: 16 }}>
-        <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
-          <div className={`badge ${controlBadge.className}`} style={{ fontSize: 14, padding: "6px 14px" }}>
-            {controlBadge.label}
-          </div>
-          <span className="muted">
-            {readableState(bc.mode)} mode · battery automation {bc.battery_control_enabled ? "enabled" : "disabled"} · watchdog {watchdogStale ? "unknown / stale" : bc.watchdog_healthy ? "healthy" : "unproven"}
-          </span>
+      <div className="page-heading">
+        <div>
+          <h1>Your energy</h1>
+          <p className="muted">
+            {data ? `Snapshot ${dateTime(data.now)}` : status.loading ? "Loading snapshot…" : "Snapshot unavailable"}
+          </p>
         </div>
-        <ul className="metrics" style={{ marginTop: 12 }}>
-          <li><span>Controller state</span><b>{readableState(bc.controller_state)}</b></li>
-          <li><span>Default operating mode</span><b>{readableState(bc.steady_state)}</b></li>
-          <li><span>Active action</span><b>{bc.active_action ? `${readableState(bc.active_action.kind)} · ${readableState(bc.active_action.status)}` : "None"}</b></li>
-          <li><span>Control lease</span><b>{bc.lease.held ? "Held" : "Free"}</b></li>
-          <li><span>Requested power</span><b>{fmt(requestedPower, " kW")}</b></li>
-          <li><span>Measured battery power</span><b>{fmt(measuredPower, " kW")}</b></li>
-          <li><span>Last action result</span><b>{readableState(bc.last_action?.result)}</b></li>
-          <li><span>Last latency</span><b>{fmt(bc.last_action?.latency_ms, " ms", 0)}</b></li>
-          <li><span>Last fallback</span><b>{bc.last_fallback_at ? new Date(bc.last_fallback_at).toLocaleString() : "—"}</b></li>
-          <li><span>Lockout</span><b>{bc.lockout.active ? readableState(bc.lockout.reason ?? "active") : "None"}</b></li>
-        </ul>
-        {bc.last_action?.blockers && bc.last_action.blockers.length > 0 && (
-          <p className="reason">Blockers: {bc.last_action.blockers.join(", ")}</p>
-        )}
-        {bc.last_action?.error_code && (
-          <p className="muted">Last error: {readableState(bc.last_action.error_code)}</p>
-        )}
-        <p className={capabilities.control_blockers.length ? "reason" : "muted"}>
-          System limits: {readableState(capabilities.state)}
-          {capabilities.effective
-            ? ` · battery ${capabilities.effective.battery_max_charge_kw.toFixed(1)}/${capabilities.effective.battery_max_discharge_kw.toFixed(1)} kW · site import/export ${capabilities.effective.grid_import_limit_kw.toFixed(1)}/${capabilities.effective.grid_export_limit_kw.toFixed(1)} kW · shared PV+battery inverter AC ${capabilities.effective.inverter_ac_limit_kw.toFixed(1)} kW`
-            : " · unresolved"}
-          {capabilities.control_blockers.length
-            ? ` · blockers: ${capabilities.control_blockers.join(", ")}`
-            : ""}
-        </p>
-        <p className="muted">
-          Physical verification is required for success; an HTTP 200 alone is never treated as actuated.
-          Last watchdog heartbeat {bc.heartbeat_age_seconds == null ? "unknown" : `${Math.round(bc.heartbeat_age_seconds + elapsedSeconds)}s ago`}; expires after {bc.heartbeat_expiry_seconds}s.
-          {" "}Watchdog observation {watchdogAge === null ? "not yet available" : `${Math.floor(watchdogAge)}s ago`} ({readableState(bc.watchdog_reason)}).
-        </p>
+        <button className="refresh-button" onClick={() => setRevision(v => v + 1)} disabled={busy}>
+          <Icon name="refresh" />{busy ? "Refreshing" : "Refresh"}
+        </button>
       </div>
-      <PriceChart />
-      <PlanChart />
-      <div className="grid">
-        <section className="panel">
-          <h2>Live power</h2>
-          {(t?.stale || (t && telemetryAge! > t.max_age_seconds)) && <div className="badge badge-warn" style={{ marginBottom: 10 }}>Telemetry stale</div>}
-          <p className="muted" title={t?.ts}>Sample age: {telemetryAge === null ? "unknown" : `${Math.floor(telemetryAge)}s`}</p>
-          <ul className="metrics">
-            <li><span>Battery SoC</span><b>{fmt(t?.soc_pct, " %", 1)}</b></li>
-            <li><span>Battery charge</span><b>{fmt(t?.batt_charge_kw, " kW")}</b></li>
-            <li><span>Battery discharge</span><b>{fmt(t?.batt_discharge_kw, " kW")}</b></li>
-            <li><span>Solar generation</span><b>{fmt(t?.pv_kw, " kW")}</b></li>
-            <li><span>Home consumption</span><b>{fmt(t?.load_kw, " kW")}</b></li>
-            <li><span>Grid import</span><b>{fmt(t?.grid_import_kw, " kW")}</b></li>
-            <li><span>Grid export</span><b>{fmt(t?.grid_export_kw, " kW")}</b></li>
-            <li><span>Inverter mode</span><b>{readableState(t?.ems_mode)}</b></li>
-          </ul>
-        </section>
 
-        <section className="panel">
-          <h2>EV charging</h2>
-          {ev?.fault && <div className="badge badge-block" style={{ marginBottom: 10 }}>Shelly protection fault</div>}
-          {(ev?.stale || (ev && evAge! > ev.max_age_seconds)) && <div className="badge badge-warn" style={{ marginBottom: 10 }}>Vehicle telemetry stale</div>}
-          <p className="muted" title={ev?.ts}>Sample age: {evAge === null ? "unknown" : `${Math.floor(evAge)}s`}</p>
-          <ul className="metrics">
-            <li><span>Car SoC</span><b>{fmt(ev?.soc_pct, " %", 0)}</b></li>
-            <li><span>Connected</span><b>{ev ? (ev.plugged_in ? "Yes" : "No") : "—"}</b></li>
-            <li><span>Charging</span><b>{ev?.charging_active ? "Active" : "Idle"}</b></li>
-            <li><span>Garage relay</span><b>{ev?.switch_on == null ? "Unknown" : ev.switch_on ? "On" : "Off"}</b></li>
-            <li><span>Charge power</span><b>{fmt(ev?.power_kw, " kW")}</b></li>
-            <li><span>Charging control</span><b>{evControl.enabled ? "Automatic" : "Disabled"}</b></li>
-            <li><span>Daily readiness</span><b>{evControl.minimum_target_soc_pct.toFixed(0)}% during {String(evControl.readiness_start_hour).padStart(2, "0")}:00–{String(evControl.readiness_end_hour).padStart(2, "0")}:00 ({evControl.timezone})</b></li>
-            <li><span>Commitment at last plan</span><b>{evControl.commitment?.status ?? "Unknown"}</b></li>
-            <li><span>Expected ready</span><b>{evControl.commitment?.ready_at ? new Date(evControl.commitment.ready_at).toLocaleString() : "—"}</b></li>
-            <li><span>Current readiness deficit</span><b>{fmt(evControl.commitment?.current_deficit_stored_kwh, " kWh", 2)}</b></li>
-            <li><span>Planned end SoC</span><b>{fmt(evControl.commitment?.soc_trajectory.at(-1)?.soc_pct, " %", 0)}</b></li>
-            <li><span>Full charge target</span><b>{evControl.target_soc_pct.toFixed(0)}%</b></li>
-          </ul>
-          <p className="reason">{evControl.reason}</p>
-          <p className="muted">
-            <b>Relay confirmation:</b> after each command PvOpti waits {evControl.relay_settle_seconds}s,
-            then checks every {evControl.relay_verify_interval_seconds}s for up to {evControl.relay_verify_timeout_seconds}s.
-            This grace period is intentional because the garage Shelly has weak coverage. An unconfirmed activation
-            is forced off and retried no sooner than {evControl.relay_failure_backoff_minutes} minutes later.
-          </p>
-          <p className="muted">
-            <b>Opportunistic policy:</b> {evControl.policy_explanation} Value is {evControl.optional_value_pln_kwh.toFixed(2)} PLN/kWh stored below 80%, then {evControl.full_value_pln_kwh.toFixed(2)} PLN/kWh. Stationary-battery reserve: {evControl.battery_reserve_pct.toFixed(0)}%.
-          </p>
+      {alerts.length > 0 && (
+        <section className="alerts" aria-label="System alerts" role="status">
+          <strong>Needs attention</strong>
+          <ul>{[...new Set(alerts)].map(alert => <li key={alert}>{alert}</li>)}</ul>
         </section>
+      )}
 
-        <section className="panel">
-          <h2>Pstryk billing meter</h2>
-          <ul className="metrics">
-            <li><span>Latest settled hour</span><b>{meter ? new Date(meter.interval_start).toLocaleString() : "—"}</b></li>
-            <li><span>Imported</span><b>{fmt(meter?.import_kwh, " kWh", 3)}</b></li>
-            <li><span>Exported</span><b>{fmt(meter?.export_kwh, " kWh", 3)}</b></li>
-            <li><span>Net balance</span><b>{fmt(meter?.balance_kwh, " kWh", 3)}</b></li>
-            <li><span>Data source</span><b>{meter ? "Pstryk" : "Waiting for settled data"}</b></li>
-          </ul>
-          <p className="muted">Settled hourly energy, not live power. Billing and load calibration use only Pstryk meter data; inverter grid readings are retained solely for live control.</p>
-        </section>
-
-        <section className="panel">
-          <h2>Current price</h2>
-          <ul className="metrics">
-            <li><span>Buy</span><b>{fmt(price?.buy_gross, " PLN/kWh", 3)}</b></li>
-            <li><span>Sell</span><b>{fmt(price?.sell_gross, " PLN/kWh", 3)}</b></li>
-            <li>
-              <span>Price level</span>
-              <b>
-                {price?.is_expensive ? "Expensive" : price?.is_cheap ? "Cheap" : "Normal"}
-              </b>
-            </li>
-            <li><span>Data source</span><b>{readableState(price?.source)}</b></li>
-          </ul>
-        </section>
-
-        <section className="panel">
-          <h2>Latest plan decision</h2>
-          {data.planning_in_progress && <p className="muted">Planning in progress; active battery monitoring continues.</p>}
-          {run ? (
-            <>
-              <div className={`badge ${STATUS_CLASS[run.status] ?? ""}`}>{readableState(run.status)}</div>
-              <p className="reason">{run.reason ?? "No reason recorded"}</p>
-              {run.safety?.warnings?.map((warning) => (
-                <p className="reason" key={warning}>{warning}</p>
-              ))}
-              <ul className="metrics">
-                <li><span>Projected net cost (next {fmt(run.horizon_hours, " h", 0)})</span><b>{projectedCost(run.objective_pln)}</b></li>
-                <li><span>Price forecast coverage</span><b>{fmt(run.known_price_hours, " h", 0)} of {fmt(run.horizon_hours, " h", 0)}</b></li>
-                {loadDiagnostics && (
-                  <>
-                    <li><span>Usable load history</span><b>{loadDiagnostics.matched_hours} of {loadDiagnostics.expected_completed_hours} h</b></li>
-                    <li><span>Load history gaps</span><b>{loadDiagnostics.deficient_buckets.length}</b></li>
-                  </>
-                )}
-              </ul>
-              {loadDiagnostics && loadDiagnostics.deficient_buckets.length > 0 && (
-                <p className="muted">
-                  Load history gaps: {loadDiagnostics.deficient_buckets.map((bucket) =>
-                    `${bucket.weekend ? "weekend" : "weekday"} ${String(bucket.local_hour).padStart(2, "0")}:00 (${bucket.distinct_dates}/${bucket.required_distinct_dates} dates)`
-                  ).join(", ")}
-                </p>
+      <div className="dashboard">
+        <aside className="overview">
+          <section className="power-panel" aria-labelledby="power-title">
+            <div className="section-heading">
+              <h2 id="power-title">Power now</h2>
+              {t && <span className="muted">{time(t.ts)}</span>}
+            </div>
+            <div className="mode-badges">
+              <span className="badge">{readable(t?.ems_mode)}</span>
+              {data && (
+                <span className={`badge ${optimizerPaused ? "badge-warn" : data.control_enabled ? "badge-ok" : "badge-neutral"}`}>
+                  {optimizerLabel}
+                </span>
               )}
-            </>
-          ) : (
-            <p>No optimiser run yet.</p>
-          )}
-        </section>
+            </div>
+            <div className="power-grid">
+              <PowerNode kind="solar" label="Solar" value={t?.pv_kw}
+                detail={t?.pv_kw == null ? "No reading" : t.pv_kw > 0.01 ? "Generating" : "Idle"} />
+              <PowerNode kind="home" label="Home" value={t?.load_kw} detail="Consumption" />
+              <PowerNode kind="grid" label="Grid" value={grid == null ? null : Math.abs(grid)}
+                detail={grid == null ? "No reading" : grid > 0.01 ? "↓ Importing" : grid < -0.01 ? "↑ Exporting" : "Idle"} />
+              <PowerNode kind="battery" label="Battery" value={battery == null ? null : Math.abs(battery)}
+                detail={battery == null ? "No reading" : battery > 0.01 ? "↓ Charging" : battery < -0.01 ? "↑ Discharging" : "Idle"}>
+                <div className="battery-level">
+                  {t?.soc_pct != null && <meter min={0} max={100} value={t.soc_pct} aria-label="Battery state of charge" />}
+                  <b>{fmt(t?.soc_pct, 0)}%</b>
+                </div>
+              </PowerNode>
+            </div>
+          </section>
+
+          <section className="ev-panel" aria-labelledby="ev-title">
+            <div className="section-heading">
+              <h2 id="ev-title"><Icon name="car" /> EV charging</h2>
+              <strong>{fmt(ev?.soc_pct, 0)}<small>%</small></strong>
+            </div>
+            <div className="ev-state">
+              <span className="badge">
+                {!ev ? "No reading" : ev.charging_active ? "Charging" : ev.plugged_in ? "Connected" : "Unplugged"}
+              </span>
+              {ev?.charging_active && <b>{fmt(ev.power_kw)} kW</b>}
+            </div>
+            {ec && (
+              <>
+                <p className="muted">
+                  {ev?.soc_pct != null && !ev.stale && ev.age_seconds <= ev.max_age_seconds && ev.soc_pct >= ec.minimum_target_soc_pct
+                    ? "Readiness target met"
+                    : ec.commitment?.ready_at ? `Expected ready ${dateTime(ec.commitment.ready_at)}`
+                    : `Readiness target ${fmt(ec.minimum_target_soc_pct, 0)}%`}
+                </p>
+                <details>
+                  <summary>Charging details</summary>
+                  <dl>
+                    <div><dt>Minimum target</dt><dd>{fmt(ec.minimum_target_soc_pct, 0)}%</dd></div>
+                    <div>
+                      <dt>Readiness window</dt>
+                      <dd>
+                        {String(ec.readiness_start_hour).padStart(2, "0")}:00–{String(ec.readiness_end_hour).padStart(2, "0")}:00
+                        <br />{ec.timezone}
+                      </dd>
+                    </div>
+                    <div><dt>Planned end level</dt><dd>{fmt(ec.commitment?.soc_trajectory.at(-1)?.soc_pct, 0)}%</dd></div>
+                    <div><dt>Charging control</dt><dd>{ec.enabled ? "Automatic" : "Disabled"}</dd></div>
+                  </dl>
+                  <p className="muted">{ec.reason}</p>
+                </details>
+              </>
+            )}
+          </section>
+        </aside>
+
+        <div className="planning">
+          <PlanCharts plan={plan.data} prices={prices.data} currentPrice={data?.current_price ?? null}
+            now={now} planError={plan.error} priceError={prices.error} loading={busy} />
+          <section className="next-panel">
+            <div className="section-heading">
+              <h2>Next in the plan</h2>
+              {data?.planning_in_progress && <span className="badge">Replanning</span>}
+            </div>
+            {planMatches && sessions.length > 0 ? next ? (
+              <>
+                <h3>{modeLabel(next.mode)} <span>{dateTime(Math.max(now, next.start))}–{time(next.end)}</span></h3>
+                <p className="muted">Battery expected at {fmt(next.soc, 0)}% after this window.</p>
+              </>
+            ) : <p>Self-consumption throughout this plan.</p> : (
+              <p className="muted">
+                {!planMatches && plan.data?.run ? "Plan is updating. Refresh to see the latest decision."
+                  : "No upcoming schedule. Refresh after the next optimizer run."}
+              </p>
+            )}
+            {planMatches && nextEv && (
+              <p className="ev-next">
+                <Icon name="car" />
+                {Date.parse(nextEv.interval_start) <= now ? "EV charging scheduled now"
+                  : `EV charging from ${dateTime(nextEv.interval_start)}`}
+              </p>
+            )}
+            {run && (
+              <details>
+                <summary>Plan details</summary>
+                <dl>
+                  <div><dt>Calculated</dt><dd>{dateTime(run.ts)}</dd></div>
+                  <div><dt>Horizon</dt><dd>{fmt(run.horizon_hours, 0)} hours</dd></div>
+                  <div><dt>Published price coverage</dt><dd>{fmt(run.known_price_hours, 0)} / {fmt(run.horizon_hours, 0)} hours</dd></div>
+                  <div><dt>Optimization objective</dt><dd>{fmt(run.objective_pln, 2)} PLN</dd></div>
+                </dl>
+                <p className="muted">The objective includes model costs and stored-energy value; it is not a bill estimate.</p>
+                {run.reason && <p className="muted">{run.reason}</p>}
+              </details>
+            )}
+          </section>
+        </div>
       </div>
+
+      {bc && (
+        <details className="system-details">
+          <summary>System details</summary>
+          <dl>
+            <div><dt>Controller</dt><dd>{readable(bc.effective_state)}</dd></div>
+            <div><dt>Battery automation</dt><dd>{bc.battery_control_enabled ? "Enabled" : "Disabled"}</dd></div>
+            <div>
+              <dt>Power sample</dt>
+              <dd>{t ? `${dateTime(t.ts)} (${Math.floor(t.age_seconds)}s old at capture)` : "Unavailable"}</dd>
+            </div>
+            {bc.active_action && (
+              <div><dt>Active action</dt><dd>{readable(bc.active_action.kind)} · {fmt(bc.active_action.requested_power_kw)} kW</dd></div>
+            )}
+            {bc.last_action && (
+              <div>
+                <dt>Last action result</dt>
+                <dd>{readable(bc.last_action.result)}{bc.last_action.error_code && `: ${readable(bc.last_action.error_code)}`}</dd>
+              </div>
+            )}
+          </dl>
+        </details>
+      )}
     </>
   );
 }

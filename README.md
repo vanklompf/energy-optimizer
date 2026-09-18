@@ -57,6 +57,12 @@ docker compose up -d --build
 Local development leaves OIDC off. Production on the NAS uses Authentik
 (`OIDC_ENABLED`, `APP_URL`, `SESSION_SECRET`, … — see `.env.example`).
 
+The mobile-first dashboard follows the device's light/dark theme. It shows a
+captured power overview and aligned price/power-plan charts, with secondary
+information in expandable details. Use **Refresh** for a new snapshot; returning
+to a tab also refreshes once its last request is at least five minutes old. There
+is no background polling. Telemetry warnings describe source freshness at capture.
+
 SQLite state lives in `./data` → `/data`.
 
 ```bash

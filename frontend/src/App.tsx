@@ -1,13 +1,10 @@
 import { useEffect, useState } from "react";
 import { api, type AuthMeResponse } from "./api";
-import { usePolling } from "./hooks";
 import NowView from "./views/NowView";
+import "@fontsource-variable/public-sans";
 
 export default function App() {
   const [auth, setAuth] = useState<AuthMeResponse | null>(null);
-  const { data: status } = usePolling(api.status, 15000);
-  const mode = status?.mode ?? "dry_run";
-  const live = Boolean(status?.control_enabled);
 
   useEffect(() => {
     let active = true;
@@ -33,8 +30,7 @@ export default function App() {
       <header className="topbar">
         <div className="brand">
           <img src="/favicon.svg" alt="" className="logo" width={24} height={24} />
-          <span>Energy Optimizer</span>
-          <span className={`badge ${live ? "badge-ok" : "badge-dryrun"}`}>{mode}</span>
+          <span>PvOpti</span>
         </div>
         {showLogout && (
           <div className="auth-slot">
@@ -45,7 +41,7 @@ export default function App() {
           </div>
         )}
       </header>
-      <main className="content">
+      <main className="content" id="main">
         <NowView />
       </main>
     </div>
