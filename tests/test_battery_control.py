@@ -85,17 +85,28 @@ def test_export_uses_total_commanded_discharge() -> None:
     assert result.direction is ControlDirection.DISCHARGE
     assert result.export is True
     assert result.requested_power_kw == pytest.approx(3.0)
-    assert result.cutoff_soc_pct == 0.0
+    assert result.cutoff_soc_pct == 15.0
 
 
 @pytest.mark.parametrize("cutoff", [0.0, 5.0, 30.0])
-def test_export_preserves_action_cutoff_independently_of_planner_reserve(cutoff: float) -> None:
+def test_export_cutoff_never_undercuts_planner_reserve(cutoff: float) -> None:
     result = intent(
         step(mode=Mode.EXPORT, commanded_battery_kwh=0.75, grid_export_kwh=0.45),
         settings=settings(battery_soc_min_pct=20.0),
         cutoff_soc_pct=cutoff,
     )
-    assert result.cutoff_soc_pct == cutoff
+    assert result.cutoff_soc_pct == max(20.0, cutoff)
+
+
+def test_export_cutoff_never_undercuts_local_restore_cutoff() -> None:
+    result = intent(
+        step(mode=Mode.EXPORT, commanded_battery_kwh=0.75, grid_export_kwh=0.45),
+        settings=settings(
+            battery_soc_min_pct=10.0,
+            battery_control_local_discharge_cutoff_pct=15.0,
+        ),
+    )
+    assert result.cutoff_soc_pct == 15.0
 
 
 def test_export_physical_gate_is_enforced() -> None:

@@ -161,12 +161,17 @@ def intent_from_plan_mode(
 
     if step.mode is not Mode.EXPORT:
         raise ValueError(f"unsupported planner mode: {step.mode}")
+    export_cutoff = max(
+        settings.battery_soc_min_pct,
+        settings.battery_control_local_discharge_cutoff_pct or 0.0,
+        cutoff_soc_pct or 0.0,
+    )
     return BatteryControlIntent(
         source_run_id=source_run_id,
         interval_start=step.interval_start,
         direction=ControlDirection.DISCHARGE,
         requested_power_kw=command_kw,
-        cutoff_soc_pct=0.0 if cutoff_soc_pct is None else cutoff_soc_pct,
+        cutoff_soc_pct=export_cutoff,
         expiry=expiry,
         grid_charge=False,
         export=True,
