@@ -81,6 +81,28 @@ def create_app(settings: Settings | None = None, *, run_scheduler: bool = True) 
             return await call_next(request)
         return auth_mod.unauthorized_response(request)
 
+    @app.middleware("http")
+    async def log_unsuccessful_http_response(request: Request, call_next):
+        """Replace noisy access logs with sanitized records for unsuccessful responses."""
+        try:
+            response = await call_next(request)
+        except Exception:
+            logger.error(
+                "HTTP response: method=%s path=%s status=500",
+                request.method,
+                request.url.path,
+            )
+            raise
+        if response.status_code >= 400:
+            log = logger.error if response.status_code >= 500 else logger.warning
+            log(
+                "HTTP response: method=%s path=%s status=%d",
+                request.method,
+                request.url.path,
+                response.status_code,
+            )
+        return response
+
     # SessionMiddleware is added last so it is outermost and populates
     # request.session before the auth gate runs. SameSite=lax works with the
     # Authentik redirect; OIDC sessions always use Secure cookies.

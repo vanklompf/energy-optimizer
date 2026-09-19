@@ -70,6 +70,22 @@ docker compose logs -f
 docker compose down
 ```
 
+### Operational logging
+
+The default `INFO` stream is event-focused rather than poll-focused:
+
+- successful Home Assistant HTTP requests, APScheduler executor start/success records,
+  and successful Uvicorn access lines are suppressed; sanitized application records retain
+  HTTP 4xx responses at `WARNING` and 5xx responses at `ERROR`;
+- healthy site/EV telemetry, repeated unchanged no-op EV decisions, and normal scheduler
+  timings remain available at `DEBUG`; first/changed no-op safety decisions remain at `INFO`;
+- stale/faulted telemetry, scheduler failures/misses, retries, control actions, fallback
+  failures, and other warnings/errors remain visible;
+- scheduler duration is promoted to `INFO` when a job takes at least five seconds.
+
+Polling and control cadence are unchanged. Quieter logs must never be achieved by reducing
+safety telemetry or heartbeat frequency.
+
 ## Develop
 
 ```bash

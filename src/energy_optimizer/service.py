@@ -94,6 +94,38 @@ OPERATIONAL_HISTORY_DAYS = 30
 PLANNING_INCOMPLETE_REASON = "planning attempt incomplete or interrupted"
 
 
+def log_site_telemetry(*, stale: bool) -> None:
+    """Keep healthy samples quiet while making stale telemetry operationally visible."""
+    log = logger.warning if stale else logger.debug
+    log("Collected telemetry (stale=%s)", stale)
+
+
+def log_ev_telemetry(
+    *,
+    soc_pct: float | None,
+    status: str | None,
+    switch_on: bool | None,
+    fault: bool,
+    stale: bool,
+) -> None:
+    """Keep normal EV samples quiet while surfacing unsafe or incomplete inputs."""
+    log = logger.warning if fault or stale else logger.debug
+    log(
+        "Collected EV telemetry (soc=%s, status=%s, switch=%s, fault=%s, stale=%s)",
+        soc_pct,
+        status,
+        switch_on,
+        fault,
+        stale,
+    )
+
+
+def log_ev_control_decision(action: str, reason: str, *, changed: bool = False) -> None:
+    """Log relay actions and changed no-op decisions; demote repeated no-ops."""
+    log = logger.info if action != "none" or changed else logger.debug
+    log("EV control action=%s reason=%s", action, reason)
+
+
 class Service(BatteryMixin, PlanningMixin):
     def __init__(self, settings: Settings, store: Store) -> None:
         self.settings = settings
@@ -350,7 +382,7 @@ class Service(BatteryMixin, PlanningMixin):
                     stale=snap.stale,
                 )
             )
-        logger.info("Collected telemetry (stale=%s)", snap.stale)
+        log_site_telemetry(stale=snap.stale)
         await self._watchdog_health(utcnow())
 
     async def collect_ev_telemetry(self) -> None:
@@ -406,12 +438,12 @@ class Service(BatteryMixin, PlanningMixin):
         )
         with self.store.session() as session:
             session.add(row)
-        logger.info(
-            "Collected EV telemetry (soc=%s, status=%s, switch=%s, fault=%s)",
-            row.soc_pct,
-            row.charging_status,
-            row.switch_on,
-            row.fault,
+        log_ev_telemetry(
+            soc_pct=row.soc_pct,
+            status=row.charging_status,
+            switch_on=row.switch_on,
+            fault=row.fault,
+            stale=row.stale,
         )
 
     async def control_ev_charging(
@@ -577,6 +609,12 @@ class Service(BatteryMixin, PlanningMixin):
                         "CRITICAL: Home Assistant control channel unavailable "
                         f"({type(exc).__name__}); OFF could not be confirmed",
                     )
+        decision_changed = previous_control is None or (
+            previous_control.desired_on != decision.desired_on
+            or previous_control.planned_on != planned_on
+            or previous_control.action != decision.action
+            or previous_control.reason != decision.reason
+        )
         with self.store.session() as session:
             status_ts = (
                 previous_control.ts
@@ -595,7 +633,11 @@ class Service(BatteryMixin, PlanningMixin):
                     reason=decision.reason,
                 )
             )
-        logger.info("EV control action=%s reason=%s", decision.action, decision.reason)
+        log_ev_control_decision(
+            decision.action,
+            decision.reason,
+            changed=decision_changed,
+        )
 
     async def refresh_prices(self, days_ahead: int = 2, history_days: int | None = None) -> int:
         s = self.settings

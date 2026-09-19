@@ -28,6 +28,14 @@ from .service import Service
 
 logger = logging.getLogger(__name__)
 
+SLOW_JOB_DURATION_MS = 5_000.0
+
+
+def log_job_duration(job_id: str, duration_ms: float) -> None:
+    """Keep normal scheduler timing at DEBUG while surfacing unusually slow jobs."""
+    log = logger.info if duration_ms >= SLOW_JOB_DURATION_MS else logger.debug
+    log("APScheduler job duration: job_id=%s duration_ms=%.1f", job_id, duration_ms)
+
 
 def build_scheduler(service: Service) -> AsyncIOScheduler:
     scheduler = AsyncIOScheduler(timezone=service.settings.tz)
@@ -43,11 +51,7 @@ def build_scheduler(service: Service) -> AsyncIOScheduler:
             try:
                 return await func()
             finally:
-                logger.info(
-                    "APScheduler job duration: job_id=%s duration_ms=%.1f",
-                    job_id,
-                    (time.perf_counter() - started) * 1000.0,
-                )
+                log_job_duration(job_id, (time.perf_counter() - started) * 1000.0)
 
         return _run
 
