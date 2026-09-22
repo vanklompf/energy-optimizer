@@ -32,7 +32,7 @@ from sqlalchemy import (
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 def utcnow() -> dt.datetime:
@@ -260,6 +260,18 @@ class BatteryActionRow(Base):
     latency_ms: Mapped[float | None] = mapped_column(Float)
 
 
+class BatteryNotificationPeriod(Base):
+    """The currently announced continuous operation, independent of slot actions."""
+
+    __tablename__ = "battery_notification_period"
+
+    key: Mapped[str] = mapped_column(String(16), primary_key=True, default="current")
+    kind: Mapped[str] = mapped_column(String(24))
+    action_id: Mapped[str] = mapped_column(String(64))
+    planned_end: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True))
+    interval_end: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True))
+
+
 class BatteryCommandEvent(Base):
     """Append-only evidence for every Remote EMS command transaction."""
 
@@ -332,6 +344,9 @@ class Store:
             if metadata.version == 3:
                 _migrate_v3_to_v4(session)
                 metadata.version = 4
+            if metadata.version == 4:
+                # create_all adds the notification singleton without changing history.
+                metadata.version = 5
             if metadata.version != SCHEMA_VERSION:
                 raise RuntimeError(
                     f"unsupported database schema {metadata.version}; expected {SCHEMA_VERSION}"
