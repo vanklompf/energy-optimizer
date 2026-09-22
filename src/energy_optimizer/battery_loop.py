@@ -42,10 +42,15 @@ from .ha_client import (
 )
 from .mode_optimiser import Mode
 from .mqtt_publish import MqttPublisher
-from .notifications import format_notification_until, send_battery_notification
+from .notifications import (
+    finish_notification_period,
+    send_battery_notification,
+    start_notification_period,
+)
 from .safety import SafetyReport, Status
 from .store import (
     BatteryActionRow,
+    BatteryNotificationPeriod,
     EvTelemetry,
     PlanStep,
     Price,
@@ -172,6 +177,10 @@ class BatteryMixin:
                     result = await self._restore_unowned_local("force_fallback", lost)
                 else:
                     result = await self._drive_battery_action(now, lost)
+                if result.get("result") in {"local_steady", "cancelled"}:
+                    await self._finish_battery_notification(
+                        now, str(result.get("reason", "plan changed"))
+                    )
                 if not lost.is_set():
                     self._last_battery_cycle_at = utcnow()
                 return result
@@ -458,7 +467,6 @@ class BatteryMixin:
             return await self._restore_action(
                 action_id, ActionStatus.COMPLETED, "interval_expired", lease_lost
             )
-        repeated_action = False
         with self.store.session() as session:
             action = session.get(BatteryActionRow, action_id)
             commanded_power = outcome.control.commanded_power_kw
@@ -468,20 +476,6 @@ class BatteryMixin:
                     action.target_energy_kwh,
                     action.requested_power_kw
                     * (intent.expiry - checked_at).total_seconds() / 3600.0,
-                )
-            if action is not None:
-                previous = session.execute(
-                    select(BatteryActionRow)
-                    .where(BatteryActionRow.interval_start < action.interval_start)
-                    .order_by(BatteryActionRow.interval_start.desc())
-                    .limit(1)
-                ).scalar_one_or_none()
-                repeated_action = bool(
-                    previous is not None
-                    and previous.kind == action.kind
-                    and previous.status == ActionStatus.COMPLETED.value
-                    and previous.reason == "interval_expired"
-                    and _aware(previous.interval_end) == _aware(action.interval_start)
                 )
             transition(
                 session,
@@ -496,20 +490,25 @@ class BatteryMixin:
             )
             state.updated_at = utcnow()
         kind = "Grid import" if intent.grid_charge else "Battery export"
-        until = format_notification_until(
-            intent.expiry, now=now, tz=self.settings.tz
+        with self.store.session() as session:
+            period = session.get(BatteryNotificationPeriod, "current")
+        if period is not None and (
+            period.kind != ("GRID_CHARGE" if intent.grid_charge else "EXPORT")
+            or (
+                period.action_id != action_id
+                and _aware(period.interval_end) != intent.interval_start
+            )
+        ):
+            await self._finish_battery_notification(now, "plan changed")
+        message = start_notification_period(
+            self.store, self.settings, action_id=action_id,
+            power_kw=outcome.control.commanded_power_kw, now=now,
         )
-        commanded_power_kw = outcome.control.commanded_power_kw
-        command_summary = (
-            f" issued at {commanded_power_kw:.1f} kW"
-            if commanded_power_kw is not None
-            else " active"
-        )
-        if not repeated_action:
+        if message is not None:
             await send_battery_notification(
                 self.settings,
-                title=f"PvOpti: {kind} command active",
-                message=f"{kind} command{command_summary} until {until}.",
+                title=f"PvOpti: {kind} planned",
+                message=message,
                 tags="battery,arrow_up" if intent.grid_charge else "battery,arrow_down",
             )
         return {"result": "active", "action_id": action_id}
@@ -947,6 +946,34 @@ class BatteryMixin:
                 state.lockout_reason = None
                 state.lockout_until = None
             state.updated_at = utcnow()
+        early_finish = None
+        with self.store.session() as session:
+            period = session.get(BatteryNotificationPeriod, "current")
+            has_next_slot = False
+            if period is not None and reason == "target_energy_reached":
+                latest_run = session.scalar(select(Run).order_by(Run.ts.desc()).limit(1))
+                if latest_run is None:
+                    has_next_slot = _aware(period.planned_end) > _aware(period.interval_end)
+                elif latest_run.status == "ok":
+                    next_step = session.get(
+                        PlanStep, (latest_run.run_id, period.interval_end)
+                    )
+                    has_next_slot = bool(
+                        next_step is not None
+                        and next_step.planner_mode == period.kind
+                        and next_step.dt_hours > 0
+                        and next_step.commanded_battery_kwh / next_step.dt_hours
+                        > self.settings.battery_control_deadband_kw
+                    )
+        # A slot energy target is a normal handoff if the current plan continues,
+        # including when replanning has extended the originally announced period.
+        slot_handoff = reason == "interval_expired" or (
+            reason == "target_energy_reached" and has_next_slot
+        )
+        if verified and not slot_handoff:
+            early_finish = finish_notification_period(
+                self.store, self.settings, now=utcnow(), reason=reason
+            )
         if verified and terminal_status is ActionStatus.FAILED:
             await send_battery_notification(
                 self.settings,
@@ -954,8 +981,14 @@ class BatteryMixin:
                 message=(
                     f"Battery control locked out after {reason}. "
                     "Local Maximum Self Consumption was restored."
+                    + (f" {early_finish}" if early_finish else "")
                 ),
                 tags="battery,rotating_light",
+            )
+        elif early_finish:
+            await send_battery_notification(
+                self.settings, title="PvOpti: Battery export ended early",
+                message=early_finish, tags="battery,arrow_down",
             )
         return {
             "result": target.value.lower(),
@@ -963,6 +996,16 @@ class BatteryMixin:
             "verified_local": verified,
             "reason": reason,
         }
+
+    async def _finish_battery_notification(self, now: dt.datetime, reason: str) -> None:
+        message = finish_notification_period(
+            self.store, self.settings, now=now, reason=reason
+        )
+        if message:
+            await send_battery_notification(
+                self.settings, title="PvOpti: Battery export ended early",
+                message=message, tags="battery,arrow_down",
+            )
 
     def _intent_from_action(self, action: BatteryActionRow) -> BatteryControlIntent:
         kind = ActionKind(action.kind)
@@ -1042,6 +1085,8 @@ class BatteryMixin:
             state.last_fallback_verified = verified
             state.lockout_reason = failure_reason
             state.updated_at = utcnow()
+        if verified:
+            await self._finish_battery_notification(utcnow(), reason)
         return {
             "result": "local" if verified else "recovery_required",
             "verified": verified,

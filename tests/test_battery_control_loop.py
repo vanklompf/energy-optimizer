@@ -24,10 +24,12 @@ from energy_optimizer.ha_client import (
     HaState,
 )
 from energy_optimizer.mode_optimiser import Mode
+from energy_optimizer.notifications import start_notification_period
 from energy_optimizer.service import Service
 from energy_optimizer.store import (
     BatteryActionRow,
     BatteryCommandEvent,
+    BatteryNotificationPeriod,
     ControllerStateRow,
     PlanStep,
     Price,
@@ -645,6 +647,12 @@ async def test_verified_command_notifies_after_becoming_active(
             previous.reason = "interval_expired"
             previous.active_at = intent.interval_start - dt.timedelta(minutes=15)
 
+    if repeated_action:
+        start_notification_period(
+            service.store, service.settings, action_id=previous.action_id,
+            power_kw=2.0, now=intent.interval_start - dt.timedelta(minutes=15),
+        )
+
     async def authorized(*args, **kwargs):
         return SimpleNamespace(control_authorized=True, control_blockers=[]), {}
 
@@ -695,8 +703,8 @@ async def test_verified_command_notifies_after_becoming_active(
         if repeated_action
         else [
             {
-                "title": "PvOpti: Grid import command active",
-                "message": "Grid import command issued at 2.0 kW until 14:15.",
+                "title": "PvOpti: Grid import planned",
+                "message": "Grid import planned: 14:05–14:15\n- 14:05–14:15: 2.0 kW",
                 "tags": "battery,arrow_up",
             }
         ]
@@ -767,8 +775,8 @@ async def test_export_notification_reports_clamped_command_power(monkeypatch) ->
     assert result["result"] == "active"
     assert notifications == [
         {
-            "title": "PvOpti: Battery export command active",
-            "message": "Battery export command issued at 6.6 kW until 14:15.",
+            "title": "PvOpti: Battery export planned",
+            "message": "Battery export planned: 14:05–14:15\n- 14:05–14:15: 6.6 kW",
             "tags": "battery,arrow_down",
         }
     ]
@@ -809,12 +817,18 @@ async def test_export_authorizes_clamped_live_headroom(monkeypatch, pv_kw, autho
     assert ("live_export_headroom_exceeded" in report.control_blockers) is not authorized
 
 
-async def test_verified_failed_action_notifies_lockout(monkeypatch) -> None:
+@pytest.mark.parametrize("announced", [False, True])
+async def test_verified_failed_action_notifies_lockout(monkeypatch, announced) -> None:
     base = _settings().model_dump()
     base.update(mode="control", battery_control_enabled=True, ha_token="token")
     service = _service(Settings.model_construct(**base))
     now = dt.datetime(2026, 8, 27, 12, 5, tzinfo=dt.UTC)
     action_id = _seed_active_action(service, now, kind=ActionKind.EXPORT)
+    if announced:
+        start_notification_period(
+            service.store, service.settings, action_id=action_id, power_kw=2, now=now,
+        )
+    monkeypatch.setattr("energy_optimizer.battery_loop.utcnow", lambda: now)
 
     class FakeHa:
         def __init__(self, *args, **kwargs) -> None:
@@ -857,10 +871,110 @@ async def test_verified_failed_action_notifies_lockout(monkeypatch) -> None:
         {
             "title": "PvOpti: battery control lockout",
             "message": "Battery control locked out after monitor_grid_flow_invalid. "
-            "Local Maximum Self Consumption was restored.",
+            "Local Maximum Self Consumption was restored." + (
+                " Battery export ended early at 14:05; planned until 14:15. "
+                "Reason: monitor grid flow invalid." if announced else ""
+            ),
             "tags": "battery,rotating_light",
         }
     ]
+
+
+@pytest.mark.parametrize(
+    "reason,remaining_minutes,elapsed_minutes,replan_mode,early",
+    [
+        ("interval_expired", 60, 15, None, False),
+        ("interval_expired", 15, 15, None, False),
+        ("target_energy_reached", 60, 14, None, False),
+        ("target_energy_reached", 15, 12, None, True),
+        ("target_energy_reached", 15, 12, "EXPORT", False),
+        ("target_energy_reached", 60, 12, "LOCAL_MSC", True),
+        ("export_soc_cutoff", 60, 10, None, True),
+        ("site_export_headroom_exhausted", 60, 10, None, True),
+    ],
+)
+async def test_export_period_restore_notifications(
+    monkeypatch, reason, remaining_minutes, elapsed_minutes, replan_mode, early,
+) -> None:
+    service = _service()
+    now = dt.datetime(2026, 8, 27, 12, tzinfo=dt.UTC)
+    action_id = _seed_active_action(service, now, kind=ActionKind.EXPORT)
+    if replan_mode is not None:
+        _seed_plan(service, now, battery_to_grid=0.5)
+        with service.store.session() as session:
+            session.add(PlanStep(
+                run_id="run-1", interval_start=now + dt.timedelta(minutes=15),
+                dt_hours=0.25, planner_mode=replan_mode, commanded_battery_kwh=0.5,
+            ))
+    with service.store.session() as session:
+        session.add(BatteryNotificationPeriod(
+            key="current", action_id=action_id, kind="EXPORT",
+            planned_end=now + dt.timedelta(minutes=remaining_minutes),
+            interval_end=now + dt.timedelta(minutes=15),
+        ))
+
+    class FakeHa:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+    class Controller:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def fallback(self, *args, **kwargs):
+            return SimpleNamespace(control=SimpleNamespace(
+                physical_verified=True, entity_readback={}, failure_reason=None,
+            ))
+
+    notifications = []
+
+    async def notify(*args, **kwargs):
+        notifications.append(kwargs)
+
+    monkeypatch.setattr("energy_optimizer.battery_loop.HaClient", FakeHa)
+    monkeypatch.setattr("energy_optimizer.sigenergy_control.SigenergyController", Controller)
+    monkeypatch.setattr("energy_optimizer.battery_loop.send_battery_notification", notify)
+    monkeypatch.setattr(
+        "energy_optimizer.battery_loop.utcnow",
+        lambda: now + dt.timedelta(minutes=elapsed_minutes),
+    )
+    await service._restore_action(
+        action_id, ActionStatus.COMPLETED, reason, asyncio.Event(),
+    )
+    assert len(notifications) == int(early)
+    if early:
+        assert notifications[0]["title"] == "PvOpti: Battery export ended early"
+    else:
+        # Normal slot cleanup must leave the announcement available for handoff.
+        with service.store.session() as session:
+            assert session.get(BatteryNotificationPeriod, "current") is not None
+
+
+async def test_replanned_local_period_notifies_early_once(monkeypatch) -> None:
+    service = _service()
+    now = dt.datetime(2026, 8, 27, 12, 15, tzinfo=dt.UTC)
+    _seed_plan(service, now)  # Replanning now selects local self-consumption.
+    with service.store.session() as session:
+        session.add(BatteryNotificationPeriod(
+            key="current", action_id="previous-slot", kind="EXPORT",
+            planned_end=now + dt.timedelta(minutes=45), interval_end=now,
+        ))
+    notifications = []
+
+    async def notify(*args, **kwargs):
+        notifications.append(kwargs)
+
+    monkeypatch.setattr("energy_optimizer.battery_loop.send_battery_notification", notify)
+    assert (await service.control_battery(now))["result"] == "local_steady"
+    assert (await service.control_battery(now))["result"] == "local_steady"
+    assert len(notifications) == 1
+    assert "ended early at 14:15; planned until 15:00" in notifications[0]["message"]
 
 
 async def test_export_below_actionable_meter_effect_is_cancelled_before_entry(
