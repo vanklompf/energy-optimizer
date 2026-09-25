@@ -3,18 +3,21 @@ const { test } = require("node:test");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const ts = require("typescript");
+const { transformSync } = require("esbuild");
 const React = require("react");
 const { renderToStaticMarkup } = require("react-dom/server");
 
 function load(file, mocks = {}, globals = {}) {
   const source = fs.readFileSync(path.join(__dirname, "../src", file), "utf8");
-  const code = ts.transpileModule(source, {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
-  }).outputText;
+  const code = transformSync(source, {
+    loader: file.endsWith(".tsx") ? "tsx" : "ts",
+    target: "es2022", format: "cjs", jsx: "automatic",
+  }).code;
   const exports = {};
-  vm.runInNewContext(code, { exports, require: name => mocks[name] ?? require(name), AbortController, Error, ...globals });
-  return exports;
+  const module = { exports };
+  const requireModule = name => mocks[name] ? { __esModule: true, ...mocks[name] } : require(name);
+  vm.runInNewContext(code, { exports, module, require: requireModule, AbortController, Error, ...globals });
+  return module.exports;
 }
 
 function snapshotHarness(fetcher) {
