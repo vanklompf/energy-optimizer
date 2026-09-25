@@ -16,11 +16,14 @@ from ..control_store import (
     expire_lockout_if_due,
     is_locked_out,
 )
+from ..diagnostics import provider_health, read_state
 from ..store import (
     BatteryActionRow,
+    BatteryCommandEvent,
     ControllerLease,
     EvControlStatus,
     EvTelemetry,
+    OperationalEvent,
     PlanStep,
     Price,
     PstrykMeterInterval,
@@ -333,6 +336,58 @@ def get_control_actions(request: Request, limit: int = 20) -> dict:
             .all()
         )
     return {"actions": [_action_dict(row) for row in rows]}
+
+
+@router.get("/control/events")
+def get_control_events(
+    request: Request, action_id: str | None = None, before: str | None = None,
+    limit: int = 100,
+) -> dict:
+    """Stable newest-first cursor pagination, including unowned recovery attempts."""
+    limit = max(1, min(limit, 200))
+    with _store(request).session() as session:
+        stmt = select(BatteryCommandEvent)
+        if action_id is not None:
+            stmt = stmt.where(BatteryCommandEvent.action_id == action_id)
+        if before is not None:
+            cursor = session.get(BatteryCommandEvent, before)
+            if cursor is None:
+                raise HTTPException(400, "unknown event cursor")
+            stmt = stmt.where(
+                (BatteryCommandEvent.created_at < cursor.created_at)
+                | ((BatteryCommandEvent.created_at == cursor.created_at)
+                   & (BatteryCommandEvent.event_id < cursor.event_id))
+            )
+        rows = list(session.scalars(stmt.order_by(
+            BatteryCommandEvent.created_at.desc(), BatteryCommandEvent.event_id.desc()
+        ).limit(limit + 1)))
+    return {
+        "events": [{"event_id": row.event_id, "action_id": row.action_id,
+                    "created_at": _iso(row.created_at), "phase": row.phase,
+                    "reason": row.reason, "error_code": row.error_code,
+                    "latency_ms": row.latency_ms,
+                    "evidence": json.loads(row.physical_json) if row.physical_json else None}
+                   for row in rows[:limit]],
+        "next_cursor": rows[limit - 1].event_id if len(rows) > limit else None,
+    }
+
+
+@router.get("/diagnostics")
+def get_diagnostics(request: Request, before: int | None = None, limit: int = 100) -> dict:
+    limit = max(1, min(limit, 200))
+    store = _store(request)
+    with store.session() as session:
+        stmt = select(OperationalEvent)
+        if before is not None:
+            stmt = stmt.where(OperationalEvent.id < before)
+        rows = list(session.scalars(stmt.order_by(OperationalEvent.id.desc()).limit(limit + 1)))
+    return {
+        "providers": provider_health(store),
+        "solver_episode": read_state(store, "solver_episode"),
+        "events": [{"id": row.id, "at": _iso(row.ts), "kind": row.kind,
+                    "evidence": json.loads(row.payload)} for row in rows[:limit]],
+        "next_cursor": rows[limit - 1].id if len(rows) > limit else None,
+    }
 
 
 @router.get("/prices")

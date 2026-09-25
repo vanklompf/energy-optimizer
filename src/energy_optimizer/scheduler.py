@@ -16,6 +16,7 @@ kills the scheduler.
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import logging
 import time
 
@@ -24,6 +25,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
+from .diagnostics import record_event
 from .service import Service
 
 logger = logging.getLogger(__name__)
@@ -44,14 +46,26 @@ def build_scheduler(service: Service) -> AsyncIOScheduler:
     last_ev_signature: tuple[object, ...] | None = None
     cadence = max(1, int(service.settings.battery_control_cadence_seconds))
     heartbeat = max(1, int(service.settings.battery_control_heartbeat_interval_seconds))
+    running: dict[str, dict] = {}
+    skipped: set[str] = set()
 
     def _instrument(job_id, func):
         async def _run():
             started = time.perf_counter()
+            running[job_id] = {"started_at": dt.datetime.now(dt.UTC).isoformat(),
+                               "monotonic": started}
             try:
                 return await func()
             finally:
                 log_job_duration(job_id, (time.perf_counter() - started) * 1000.0)
+                if job_id in skipped:
+                    value = {"job_id": job_id, "started_at": running[job_id]["started_at"],
+                             "ended_at": dt.datetime.now(dt.UTC).isoformat(),
+                             "duration_ms": (time.perf_counter() - started) * 1000}
+                    logger.info("APScheduler skipped-run recovery: %s", value)
+                    record_event(service.store, "scheduler_recovery", value)
+                    skipped.discard(job_id)
+                running.pop(job_id, None)
 
         return _run
 
@@ -210,11 +224,26 @@ def build_scheduler(service: Service) -> AsyncIOScheduler:
         else:
             event_name = "error"
         logger.warning(
-            "APScheduler job event: job_id=%s event=%s scheduled_run_time=%s",
+            "APScheduler job event: job_id=%s event=%s scheduled_run_times=%s",
             event.job_id,
             event_name,
-            getattr(event, "scheduled_run_time", None),
+            getattr(event, "scheduled_run_times", [getattr(event, "scheduled_run_time", None)]),
         )
+        active = running.get(event.job_id, {})
+        elapsed = (time.perf_counter() - active["monotonic"]) if active else None
+        value = {
+            "job_id": event.job_id, "event": event_name,
+            "scheduled_run_times": [value.isoformat() for value in getattr(
+                event, "scheduled_run_times", [getattr(event, "scheduled_run_time", None)]
+            ) if value is not None],
+            "run_started_at": active.get("started_at"), "elapsed_seconds": elapsed,
+            "cadence_exceeded": elapsed is not None and elapsed > cadence,
+            "control": dict(getattr(service, "_battery_activity", {})),
+        }
+        if event_name == "max_instances":
+            skipped.add(event.job_id)
+        logger.warning("scheduler overlap evidence: %s", value)
+        record_event(service.store, "scheduler_event", value)
 
     scheduler.add_listener(
         _scheduler_event, EVENT_JOB_ERROR | EVENT_JOB_MISSED | EVENT_JOB_MAX_INSTANCES

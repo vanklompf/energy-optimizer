@@ -1,0 +1,138 @@
+"""Small durable operational summaries. Never store credentials or provider payloads."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import logging
+from typing import Any
+
+import httpx
+
+from .store import OperationalEvent, OperationalState, Store, utcnow
+
+logger = logging.getLogger(__name__)
+
+
+def error_code(exc: Exception) -> str:
+    cause = exc.__cause__ or exc
+    return (f"http_{cause.response.status_code}" if isinstance(cause, httpx.HTTPStatusError)
+            else type(cause).__name__)
+
+
+def read_state(store: Store, key: str) -> dict[str, Any]:
+    with store.session() as session:
+        row = session.get(OperationalState, key)
+        return json.loads(row.payload) if row else {}
+
+
+def write_state(store: Store, key: str, value: dict[str, Any]) -> None:
+    with store.diagnostic_session() as session:
+        session.merge(OperationalState(key=key, payload=json.dumps(value, allow_nan=False)))
+
+
+def record_event(store: Store, kind: str, value: dict[str, Any]) -> None:
+    try:
+        with store.diagnostic_session() as session:
+            session.add(OperationalEvent(kind=kind, payload=json.dumps(value, allow_nan=False)))
+    except Exception:
+        logger.exception("operational event persistence failed: kind=%s", kind)
+
+
+def provider_result(
+    store: Store, provider: str, *, error: str | None = None,
+    coverage: list[str] | None = None, now: dt.datetime | None = None,
+) -> None:
+    """One result per refresh, rather than per transport retry."""
+    try:
+        now = now or utcnow()
+        key = f"provider:{provider}"
+        state = read_state(store, key)
+        failures = int(state.get("consecutive_failures", 0))
+        state.update(last_attempt=now.isoformat(), last_error=error)
+        if error is not None:
+            state["consecutive_failures"] = failures + 1
+            if not failures:
+                state["failure_started_at"] = now.isoformat()
+                record_event(store, "provider_failure", {"provider": provider, "error": error})
+        else:
+            state.update(last_success=now.isoformat(), consecutive_failures=0,
+                         coverage=sorted(coverage or []))
+            if failures:
+                state["recovered_at"] = now.isoformat()
+                record_event(store, "provider_recovered", {
+                    "provider": provider, "failed_refreshes": failures,
+                    "started_at": state.get("failure_started_at"), "ended_at": now.isoformat(),
+                })
+        write_state(store, key, state)
+    except Exception:
+        logger.exception("provider health persistence failed: provider=%s", provider)
+
+
+def provider_health(store: Store, now: dt.datetime | None = None) -> dict[str, Any]:
+    now = now or utcnow()
+    with store.session() as session:
+        from sqlalchemy import select
+
+        rows = list(session.scalars(select(OperationalState).where(
+            OperationalState.key.startswith("provider:")
+        )))
+    result = {}
+    for row in rows:
+        state = json.loads(row.payload)
+        success = state.get("last_success")
+        state["age_seconds"] = ((now - dt.datetime.fromisoformat(success)).total_seconds()
+                                if success else None)
+        coverage = state.pop("coverage", [])
+        hour = now.replace(minute=0, second=0, microsecond=0).isoformat()
+        state.update(coverage_start=min(coverage) if coverage else None,
+                     coverage_end=max(coverage) if coverage else None,
+                     interval_count=len(coverage), current_interval_covered=hour in coverage)
+        state["data_state"] = (
+            "unknown" if not success else "cached" if state["consecutive_failures"] else "fresh"
+        )
+        is_pv = row.key.startswith("provider:forecast_solar:")
+        expired = is_pv and (
+            state["age_seconds"] is None or not 0 <= state["age_seconds"] <= 3600
+        )
+        if expired:
+            state["data_state"] = "stale" if success else "unknown"
+        state["current_data_usable"] = bool(hour in coverage and not expired)
+        result[row.key.removeprefix("provider:")] = state
+    return result
+
+
+def solver_result(
+    store: Store, run_id: str, *, status: str, actionable: bool,
+    diagnostics: dict[str, object], replay: dict[str, Any],
+) -> None:
+    """Keep an episode open until an optimal actionable plan returns."""
+    try:
+        state = read_state(store, "solver_episode")
+        stages = diagnostics.get("stages", [])
+        timed_out = status == "feasible_timeout"
+        if isinstance(stages, list):
+            timed_out = timed_out or any(
+                stage.get("termination") == "time_limit" for stage in stages
+            )
+        now = utcnow().isoformat()
+        if timed_out:
+            if not state.get("active"):
+                state = {"active": True, "started_at": now, "first_run_id": run_id,
+                         "count": 0}
+            state["count"] += 1
+            state.update(last_run_id=run_id, last_timeout_at=now)
+            # One bounded, normalized replay snapshot, never returned by the API.
+            write_state(store, "solver_replay", {"run_id": run_id, **replay})
+            record_event(store, "solver_timeout", {
+                "run_id": run_id, "episode_start": state["started_at"],
+                "count": state["count"], "status": status, "diagnostics": diagnostics,
+            })
+        if state.get("active") and actionable:
+            state.update(active=False, ended_at=now, recovery_run_id=run_id,
+                         recovery_scope=diagnostics.get("optimality_scope"))
+            record_event(store, "solver_recovered", state)
+        if state:
+            write_state(store, "solver_episode", state)
+    except Exception:
+        logger.exception("solver episode persistence failed")

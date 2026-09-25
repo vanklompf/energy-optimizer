@@ -143,6 +143,7 @@ class PlanningMixin:
                 s.pv_lon,
                 s.pv_planes,
                 provider=s.pv_forecast_provider,
+                timezone=str(s.tz), store=self.store,
             ) as pvf:
                 points = await pvf.forecast(correction_ratio=correction_ratio)
         except Exception:  # pragma: no cover - network dependent

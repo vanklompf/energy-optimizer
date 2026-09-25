@@ -15,7 +15,7 @@ import logging
 import math
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import replace
+from dataclasses import asdict, replace
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import delete, select
@@ -59,7 +59,7 @@ from .ha_client import (
     HaClient,
     _split_battery_power,
 )
-from .mode_optimiser import ModeOptimiserParams, optimise_modes_bounded
+from .mode_optimiser import ModeOptimiseResult, ModeOptimiserParams, optimise_modes_bounded
 from .mqtt_publish import MqttConfig, MqttPublisher
 from .planning import (
     FORECAST_HISTORY_RETENTION_DAYS,
@@ -640,6 +640,15 @@ class Service(BatteryMixin, PlanningMixin):
         )
 
     async def refresh_prices(self, days_ahead: int = 2, history_days: int | None = None) -> int:
+        from .diagnostics import error_code, provider_result
+
+        try:
+            return await self._refresh_prices(days_ahead, history_days)
+        except Exception as exc:
+            provider_result(self.store, "pstryk_prices", error=error_code(exc))
+            raise
+
+    async def _refresh_prices(self, days_ahead: int = 2, history_days: int | None = None) -> int:
         s = self.settings
         if not s.pstryk_api_key:
             logger.debug("No Pstryk key configured; skipping price refresh")
@@ -674,9 +683,23 @@ class Service(BatteryMixin, PlanningMixin):
                 )
                 count += 1
         logger.info("Refreshed %d price frames", count)
+        from .diagnostics import provider_result
+
+        provider_result(self.store, "pstryk_prices", error=None if frames else "empty_response",
+                        coverage=[fr.interval_start.isoformat() for fr in frames
+                                  if fr.buy_gross is not None and fr.sell_gross is not None])
         return count
 
     async def refresh_meter_values(self, days_back: int = 7) -> int:
+        from .diagnostics import error_code, provider_result
+
+        try:
+            return await self._refresh_meter_values(days_back)
+        except Exception as exc:
+            provider_result(self.store, "pstryk_meter", error=error_code(exc))
+            raise
+
+    async def _refresh_meter_values(self, days_back: int = 7) -> int:
         """Reconcile complete Pstryk billing intervals in the refreshed window."""
         s = self.settings
         if not s.pstryk_api_key:
@@ -703,6 +726,10 @@ class Service(BatteryMixin, PlanningMixin):
                     )
                 )
         logger.info("Refreshed %d authoritative Pstryk meter intervals", len(frames))
+        from .diagnostics import provider_result
+
+        provider_result(self.store, "pstryk_meter", error=None if frames else "empty_response",
+                        coverage=[fr.interval_start.isoformat() for fr in frames])
         return len(frames)
 
     async def bootstrap(self) -> None:
@@ -969,9 +996,12 @@ class Service(BatteryMixin, PlanningMixin):
         }
         status = safety.status
         ev_schedule_fixed_after_timeout = False
+        solver_diagnostics: dict[str, object] = {}
+        result: ModeOptimiseResult | None = None
         if intervals and safety.status != Status.BLOCKED:
             result = await optimise_modes_bounded(intervals, soc_start_kwh, params)
             ev_schedule_fixed_after_timeout = result.ev_schedule_fixed_after_timeout
+            solver_diagnostics = result.diagnostics
             if ev_schedule_fixed_after_timeout:
                 safety.warnings.append(
                     "EV schedule fixed after joint-search timeout; battery/grid plan re-solved "
@@ -1064,6 +1094,7 @@ class Service(BatteryMixin, PlanningMixin):
                             **safety.as_dict(),
                             "planning_outcome": "completed",
                             "forecast_diagnostics": {"load": load_diagnostics},
+                            "solver_diagnostics": solver_diagnostics,
                             "capabilities": self.capability_status(),
                             "ev_commitment": commitment,
                         }
@@ -1098,6 +1129,15 @@ class Service(BatteryMixin, PlanningMixin):
                     )
                 )
 
+        if result is not None:
+            from .diagnostics import solver_result
+
+            solver_result(
+                self.store, run_id, status=result.status, actionable=status == Status.OK,
+                diagnostics=solver_diagnostics,
+                replay={"intervals": [asdict(i) for i in intervals], "params": asdict(params),
+                        "soc_start_kwh": soc_start_kwh},
+            )
         logger.info("Optimise run %s status=%s objective=%s", run_id, status.value, objective)
         return run_id
 

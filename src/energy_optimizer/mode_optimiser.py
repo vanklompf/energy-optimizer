@@ -8,11 +8,15 @@ Consumption and is corrected from measured SoC on every planning cycle.
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
+import hashlib
+import json
 import logging
+import math
 import re
 import tempfile
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 
@@ -141,6 +145,7 @@ class ModeOptimiseResult:
     best_bound_pln: float | None = None
     gap: float | None = None
     ev_schedule_fixed_after_timeout: bool = False
+    diagnostics: dict[str, object] = field(default_factory=dict)
 
 
 def predict_transition(
@@ -599,11 +604,51 @@ def optimise_modes(
     chosen_solver = solver or _default_solver(msg)
     total_time_limit = _solver_time_limit(chosen_solver)
     ev_schedule_fixed_after_timeout = False
+    stages: list[dict[str, object]] = []
+    diagnostics: dict[str, object] = {
+        "solver": type(chosen_solver).__name__,
+        "stages": stages, "horizon_intervals": len(intervals),
+        "horizon_hours": sum(i.dt_hours for i in intervals),
+        "ev_candidates": len(ev_candidates), "joint_ev": params.ev_joint,
+        "total_budget_seconds": total_time_limit,
+        "input_fingerprint": hashlib.sha256(json.dumps(
+            {"intervals": [asdict(i) for i in intervals], "params": asdict(params),
+             "soc_start_kwh": soc_start_kwh}, sort_keys=True
+        ).encode()).hexdigest(),
+        "optimality_scope": "joint" if params.ev_joint else "battery_with_fixed_ev",
+    }
+
+    def solve_stage(name: str) -> None:
+        stage_started = time.perf_counter()
+        stage: dict[str, object] = {
+            "name": name, "started_at": dt.datetime.now(dt.UTC).isoformat(),
+            "time_limit_seconds": _solver_time_limit(chosen_solver),
+            "variables": len(problem.variables()), "constraints": len(problem.constraints),
+            "integer_variables": sum(v.cat == pulp.LpInteger for v in problem.variables()),
+        }
+        stages.append(stage)
+        try:
+            problem.solve(chosen_solver)
+        finally:
+            version, termination, bound, stage_gap = _solver_provenance(chosen_solver, problem)
+            stage.update(
+                ended_at=dt.datetime.now(dt.UTC).isoformat(),
+                elapsed_ms=_milliseconds(stage_started),
+                problem_status=pulp.LpStatus[problem.status],
+                solution_status=pulp.LpSolution[problem.sol_status],
+                solver_version=version, termination=termination,
+                best_bound=bound, gap=stage_gap,
+                incumbent=(_optional_expression_value(problem.objective)
+                           if problem.sol_status in {
+                               pulp.LpSolutionOptimal, pulp.LpSolutionIntegerFeasible
+                           } else None),
+            )
+
     try:
         if readiness_terms and (params.ev_minimum_ac_kwh > 0 or params.ev_force_charge):
             readiness_objective = pulp.lpSum(readiness_terms)
             problem.setObjective(readiness_objective)
-            problem.solve(chosen_solver)
+            solve_stage("readiness")
             if (
                 problem.status != pulp.LpStatusOptimal
                 or problem.sol_status != pulp.LpSolutionOptimal
@@ -611,6 +656,7 @@ def optimise_modes(
                 return ModeOptimiseResult(
                     status="error", objective_pln=None, solver=type(chosen_solver).__name__,
                     solve_ms=_milliseconds(started), termination_status="ev_readiness_not_optimal",
+                    diagnostics=diagnostics,
                 )
             problem += readiness_objective <= float(pulp.value(readiness_objective)) + 1e-7
             problem.setObjective(economic_objective)
@@ -621,7 +667,7 @@ def optimise_modes(
                 0.01, (total_time_limit - _milliseconds(started) / 1000)
                 * (0.65 if params.ev_joint and ev_candidates else 1.0)
             )
-        problem.solve(chosen_solver)
+        solve_stage("economic")
         if (
             params.ev_joint and ev_candidates and total_time_limit is not None
             and problem.sol_status == pulp.LpSolutionIntegerFeasible
@@ -630,10 +676,11 @@ def optimise_modes(
             for choice in ev_minimum + ev_opportunistic:
                 choice.lowBound = choice.upBound = float(round(_value(choice)))
             ev_schedule_fixed_after_timeout = True
+            diagnostics["optimality_scope"] = "battery_with_feasible_ev_fixed"
             chosen_solver.timeLimit = max(
                 0.01, total_time_limit - _milliseconds(started) / 1000
             )
-            problem.solve(chosen_solver)
+            solve_stage("fixed_ev_recovery")
     except pulp.PulpSolverError as exc:  # pragma: no cover - environment-specific
         logger.error("Mode optimiser solver error: %s", exc)
         return ModeOptimiseResult(
@@ -644,10 +691,11 @@ def optimise_modes(
             termination_status="solver_error",
             solver_version=_solver_log_provenance(chosen_solver)[0],
             configured_time_limit_seconds=_solver_time_limit(chosen_solver),
+            diagnostics=diagnostics,
         )
     problem_status = pulp.LpStatus[problem.status]
     solution_status = pulp.LpSolution[problem.sol_status]
-    solver_version, log_termination, best_bound, gap = _solver_log_provenance(chosen_solver)
+    solver_version, log_termination, best_bound, gap = _solver_provenance(chosen_solver, problem)
     configured_time_limit = total_time_limit
     incumbent_objective = (
         _optional_expression_value(problem.objective)
@@ -688,6 +736,7 @@ def optimise_modes(
             best_bound_pln=best_bound,
             gap=gap,
             ev_schedule_fixed_after_timeout=ev_schedule_fixed_after_timeout,
+            diagnostics=diagnostics,
         )
 
     steps: list[ModeStepResult] = []
@@ -779,6 +828,7 @@ def optimise_modes(
         best_bound_pln=best_bound,
         gap=gap,
         ev_schedule_fixed_after_timeout=ev_schedule_fixed_after_timeout,
+        diagnostics=diagnostics,
     )
 
 
@@ -866,7 +916,7 @@ def _solver_time_limit(solver: pulp.LpSolver) -> float | None:
 
 def _optional_expression_value(expression: pulp.LpAffineExpression) -> float | None:
     value = pulp.value(expression)
-    return float(value) if value is not None else None
+    return float(value) if value is not None and math.isfinite(value) else None
 
 
 def _termination_status(
@@ -881,6 +931,29 @@ def _termination_status(
     if solution_status == pulp.LpSolutionOptimal:
         return "optimal"
     return "stopped"
+
+
+def _solver_provenance(
+    solver: pulp.LpSolver, problem: pulp.LpProblem,
+) -> tuple[str | None, str | None, float | None, float | None]:
+    model = getattr(problem, "solverModel", None)
+    if model is not None and hasattr(model, "getInfo"):
+        try:
+            info = model.getInfo()
+            native = model.modelStatusToString(model.getModelStatus()).lower()
+            termination = {
+                "optimal": "optimal", "time limit reached": "time_limit",
+                "infeasible": "infeasible", "unbounded": "unbounded",
+            }.get(native, native.replace(" ", "_"))
+
+            def finite(value: object) -> float | None:
+                return (float(value) if isinstance(value, (float, int)) and math.isfinite(value)
+                        else None)
+
+            return (model.version(), termination, finite(info.mip_dual_bound), finite(info.mip_gap))
+        except Exception:  # diagnostics must not change solver admission
+            logger.warning("native solver diagnostics unavailable")
+    return _solver_log_provenance(solver)
 
 
 def _solver_log_provenance(

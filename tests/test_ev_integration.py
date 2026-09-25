@@ -248,6 +248,12 @@ def test_timeout_restriction_requires_a_new_optimal_battery_solution(final_optim
     result = optimise_modes(slots, 2, joint(ev_minimum_ac_kwh=1.8), solver=solver)
     assert solver.calls == 3
     assert result.ev_schedule_fixed_after_timeout
+    assert result.diagnostics["optimality_scope"] == "battery_with_feasible_ev_fixed"
+    stages = result.diagnostics["stages"]
+    assert [stage["name"] for stage in stages] == ["readiness", "economic", "fixed_ev_recovery"]
+    assert stages[1]["solution_status"] == "Solution Found"
+    assert all(stage["solver_version"] for stage in stages)
+    assert all(stage["variables"] > 0 and stage["elapsed_ms"] >= 0 for stage in stages)
     if final_optimal:
         assert result.status == "optimal"
         assert result.steps[0].ev_charge_kwh >= 1.8 - 1e-6
