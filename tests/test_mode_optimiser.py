@@ -118,7 +118,7 @@ def test_full_battery_does_not_export_to_avoid_native_saturation(sell_price: flo
         [interval(0, pv_energy_kwh=1.0, sell_price=sell_price)],
         9.8,
         params(eta_charge=1.0, eta_discharge=1.0),
-        solver=pulp.PULP_CBC_CMD(msg=False, timeLimit=10),
+        solver=pulp.COIN_CMD(msg=False, timeLimit=10, gapRel=0, gapAbs=0),
     )
 
     assert result.status == "optimal"
@@ -134,7 +134,7 @@ def test_empty_battery_does_not_charge_to_avoid_native_shortfall() -> None:
         [interval(0, load_energy_kwh=1.0, sell_price=0.0), interval(1, sell_price=0.0)],
         2.0,
         params(eta_charge=1.0, eta_discharge=1.0),
-        solver=pulp.PULP_CBC_CMD(msg=False, timeLimit=10),
+        solver=pulp.COIN_CMD(msg=False, timeLimit=10, gapRel=0, gapAbs=0),
     )
 
     assert result.status == "optimal"
@@ -250,9 +250,11 @@ async def test_bounded_solver_falls_back_to_cbc_when_highs_is_unavailable(monkey
         return False
 
     def solve(intervals, soc_start_kwh, optimiser_params, *, solver):
-        assert isinstance(solver, pulp.PULP_CBC_CMD)
+        assert isinstance(solver, pulp.COIN_CMD)
         assert solver.timeLimit == SOLVER_TIME_LIMIT_SECONDS
         assert solver.optionsDict["threads"] == 1
+        assert solver.optionsDict["gapRel"] == 0
+        assert solver.optionsDict["gapAbs"] == 0
         return "result"
 
     monkeypatch.setattr(pulp.HiGHS, "available", unavailable)
@@ -262,10 +264,8 @@ async def test_bounded_solver_falls_back_to_cbc_when_highs_is_unavailable(monkey
 
 
 def test_integer_feasible_solution_is_rejected_for_control(monkeypatch) -> None:
-    def report_timed_out_incumbent(problem, solver) -> int:
-        problem.status = pulp.LpStatusOptimal
-        problem.sol_status = pulp.LpSolutionIntegerFeasible
-        return problem.status
+    def report_timed_out_incumbent(problem, solver) -> pulp.LpSolveStats:
+        return pulp.LpSolveStats(status=pulp.LpSolveStatus.TimeLimit, has_solution=True)
 
     monkeypatch.setattr(pulp.LpProblem, "solve", report_timed_out_incumbent)
 
@@ -273,13 +273,13 @@ def test_integer_feasible_solution_is_rejected_for_control(monkeypatch) -> None:
         [interval(0)],
         2.0,
         params(),
-        solver=pulp.PULP_CBC_CMD(msg=False, timeLimit=60),
+        solver=pulp.COIN_CMD(msg=False, timeLimit=60),
     )
 
     assert result.status == "feasible_timeout"
     assert result.objective_pln is None
     assert result.steps == []
-    assert result.termination_status == "stopped"
+    assert result.termination_status == "time_limit"
     assert result.solution_status == "Solution Found"
     assert result.configured_time_limit_seconds == 60.0
 

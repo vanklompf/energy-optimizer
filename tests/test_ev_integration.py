@@ -240,7 +240,8 @@ def test_timeout_restriction_requires_a_new_optimal_battery_solution(final_optim
             result = super().actualSolve(problem, **kwargs)
             self.calls += 1
             if self.calls == 2 or (self.calls == 3 and not final_optimal):
-                problem.sol_status = pulp.LpSolutionIntegerFeasible
+                result.status = pulp.LpSolveStatus.TimeLimit
+                result.has_solution = True
             return result
 
     solver = InterruptedSolver(msg=False, timeLimit=10)

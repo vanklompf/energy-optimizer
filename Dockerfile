@@ -10,7 +10,8 @@
 # Build dev/test:     docker build --target dev     -t energy-optimizer:dev .
 
 # --- Stage 1: frontend build ---
-FROM node:20-slim AS frontend
+FROM node:26.10.0-slim AS frontend
+RUN npm install --global npm@12.1.0
 WORKDIR /app/frontend
 COPY frontend/package.json frontend/package-lock.json* ./
 RUN npm install
@@ -19,7 +20,7 @@ COPY frontend/ ./
 RUN npm run build
 
 # --- Stage 2: python base (runtime deps + app) ---
-FROM python:3.12-slim AS python-base
+FROM python:3.14.7-slim AS python-base
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
@@ -30,12 +31,13 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY src ./src
-RUN pip install --no-cache-dir .
+RUN python -m pip install --upgrade pip==26.2.1 && pip install --no-cache-dir .
 
 # --- Stage 3: dev / test (dev deps + tests, editable install for hot reload) ---
 FROM python-base AS dev
 RUN pip install --no-cache-dir -e ".[dev]"
 COPY tests ./tests
+COPY tools ./tools
 EXPOSE 8320
 # Default dev command: hot-reloading single worker (scheduler runs in the worker only).
 CMD ["python", "-m", "uvicorn", "energy_optimizer.web:create_app", "--factory", \

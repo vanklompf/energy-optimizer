@@ -84,5 +84,7 @@ docker compose -f compose.dev.yml run --rm --no-deps \
 
 The replay opens SQLite read-only, uses the 60-second production solver budget,
 and never starts the service, HA, MQTT, or control jobs. Compare elapsed time and
-stage status across revisions before tuning the formulation. PuLP is constrained
-below version 4 because this code uses the pre-v4 modelling API.
+stage status across revisions before tuning the formulation. PuLP 4 uses
+problem-owned variables and explicit `LpSolveStats`: a feasible incumbent with a
+time, gap, node, or other non-optimal stop status never authorizes control. CBC is
+installed through the `pulp[cbc]` extra and invoked with `COIN_CMD`.

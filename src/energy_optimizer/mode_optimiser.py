@@ -297,7 +297,13 @@ def optimise_modes(
         return ModeOptimiseResult(status="error", objective_pln=None, solver="invalid_ev_grid")
 
     def variable(name: str, index: int, upper: float | None = None) -> pulp.LpVariable:
-        return pulp.LpVariable(f"{name}_{index}", lowBound=0, upBound=upper)
+        return problem.add_variable(f"{name}_{index}", lowBound=0, upBound=upper)
+
+    def _fixed(name: str, index: int, value: float) -> pulp.LpVariable:
+        return problem.add_variable(f"{name}_fixed_{index}", lowBound=value, upBound=value)
+
+    def _zero(name: str, index: int) -> pulp.LpVariable:
+        return problem.add_variable(f"{name}_zero_{index}", lowBound=0, upBound=0)
 
     for i, interval in enumerate(intervals):
         dt_h = interval.dt_hours
@@ -315,7 +321,7 @@ def optimise_modes(
         )
         can_export = params.export_enabled and interval.price_is_real
         soc.append(
-            pulp.LpVariable(
+            problem.add_variable(
                 f"soc_{i}",
                 lowBound=params.battery_hard_min_kwh,
                 upBound=min(params.battery_capacity_kwh, params.soc_max_kwh),
@@ -328,12 +334,12 @@ def optimise_modes(
         grid_import.append(variable("grid_import", i, params.site_import_limit_kw * dt_h))
         grid_export.append(variable("grid_export", i, params.site_export_limit_kw * dt_h))
         grid_charge_mode.append(
-            pulp.LpVariable(f"grid_charge_mode_{i}", cat="Binary")
+            problem.add_variable(f"grid_charge_mode_{i}", cat="Binary")
             if can_grid_charge
             else _zero("grid_charge_mode", i)
         )
         export_mode.append(
-            pulp.LpVariable(f"export_mode_{i}", cat="Binary")
+            problem.add_variable(f"export_mode_{i}", cat="Binary")
             if can_export
             else _zero("export_mode", i)
         )
@@ -343,11 +349,11 @@ def optimise_modes(
         export_start.append(variable("export_start", i, 1.0))
         if params.ev_joint:
             full = (
-                pulp.LpVariable(f"ev_full_{i}", cat="Binary")
+                problem.add_variable(f"ev_full_{i}", cat="Binary")
                 if i in ev_candidates and full_count else _zero("ev_full", i)
             )
             partial = (
-                pulp.LpVariable(f"ev_final_{i}", cat="Binary")
+                problem.add_variable(f"ev_final_{i}", cat="Binary")
                 if i in ev_candidates and remainder > 1e-8 else _zero("ev_final", i)
             )
             ev_minimum.append(full)
@@ -386,7 +392,7 @@ def optimise_modes(
             reserve_available.append(variable("reserve_available", i))
 
     salvage = terminal_salvage_price(params, intervals)
-    objective_terms: list[pulp.LpAffineExpression] = []
+    objective_terms: list[pulp.LpAffineExpression | float] = []
 
     for i, interval in enumerate(intervals):
         dt_h = interval.dt_hours
@@ -407,7 +413,7 @@ def optimise_modes(
         problem += grid_charge_mode[i] + export_mode[i] <= 1, f"one_mode_{i}"
         previous_grid_charge_mode = 0 if i == 0 else grid_charge_mode[i - 1]
         previous_export_mode = 0 if i == 0 else export_mode[i - 1]
-        for mode, previous_mode, session_start, name in (
+        for mode_variable, previous_mode, session_start, name in (
             (
                 grid_charge_mode[i],
                 previous_grid_charge_mode,
@@ -416,8 +422,8 @@ def optimise_modes(
             ),
             (export_mode[i], previous_export_mode, export_start[i], "export"),
         ):
-            problem += session_start >= mode - previous_mode, f"{name}_start_lower_{i}"
-            problem += session_start <= mode, f"{name}_start_current_{i}"
+            problem += session_start >= mode_variable - previous_mode, f"{name}_start_lower_{i}"
+            problem += session_start <= mode_variable, f"{name}_start_current_{i}"
             problem += session_start <= 1 - previous_mode, f"{name}_start_previous_{i}"
         problem += local_charge[i] <= params.max_charge_kw * dt_h * local_mode
         problem += local_discharge[i] <= params.max_discharge_kw * dt_h * local_mode
@@ -447,7 +453,7 @@ def optimise_modes(
         problem += soc[i] >= reserve_floor, f"operating_reserve_{i}"
         available = reserve_available[i]
         if i > 0 and soc_start_kwh < params.soc_min_kwh:
-            above_reserve = pulp.LpVariable(f"above_reserve_{i}", cat="Binary")
+            above_reserve = problem.add_variable(f"above_reserve_{i}", cat="Binary")
             reserve_gap = previous - params.soc_min_kwh
             problem += available >= reserve_gap
             problem += available <= reserve_gap + big_m * (1 - above_reserve)
@@ -476,8 +482,8 @@ def optimise_modes(
             == load - output
         ), f"meter_balance_{i}"
 
-        limiter = pulp.LpVariable(f"native_limiter_{i}", cat="Binary")
-        clipping = pulp.LpVariable(f"pv_clipping_{i}", cat="Binary")
+        limiter = problem.add_variable(f"native_limiter_{i}", cat="Binary")
+        clipping = problem.add_variable(f"pv_clipping_{i}", cat="Binary")
         problem += limiter <= local_mode
         for case_index, (case_energy, selected) in enumerate(ev_cases[i]):
             native_case(
@@ -594,8 +600,8 @@ def optimise_modes(
         and assigned_opportunistic > 0
     ):
         problem += soc[-1] >= params.ev_opportunistic_terminal_soc_kwh
-        for charge in grid_charge:
-            problem += charge == 0
+        for charge_variable in grid_charge:
+            problem += charge_variable == 0
     if salvage and not params.preserve_terminal_soc:
         objective_terms.append(-soc[-1] * salvage)
     economic_objective = pulp.lpSum(objective_terms)
@@ -618,47 +624,50 @@ def optimise_modes(
         "optimality_scope": "joint" if params.ev_joint else "battery_with_fixed_ev",
     }
 
-    def solve_stage(name: str) -> None:
+    def solve_stage(name: str) -> pulp.LpSolveStats:
         stage_started = time.perf_counter()
         stage: dict[str, object] = {
             "name": name, "started_at": dt.datetime.now(dt.UTC).isoformat(),
             "time_limit_seconds": _solver_time_limit(chosen_solver),
-            "variables": len(problem.variables()), "constraints": len(problem.constraints),
+            "variables": len(problem.variables()), "constraints": len(problem.constraints()),
             "integer_variables": sum(v.cat == pulp.LpInteger for v in problem.variables()),
         }
         stages.append(stage)
+        stats: pulp.LpSolveStats | None = None
         try:
-            problem.solve(chosen_solver)
+            stats = problem.solve(chosen_solver)
+            return stats
         finally:
             version, termination, bound, stage_gap = _solver_provenance(chosen_solver, problem)
             stage.update(
                 ended_at=dt.datetime.now(dt.UTC).isoformat(),
                 elapsed_ms=_milliseconds(stage_started),
-                problem_status=pulp.LpStatus[problem.status],
-                solution_status=pulp.LpSolution[problem.sol_status],
-                solver_version=version, termination=termination,
+                problem_status=stats.status_str if stats else "solver_error",
+                solution_status=_solution_status(stats) if stats else "No Solution Found",
+                solver_version=version,
+                termination=_termination_status(stats) if stats else termination,
                 best_bound=bound, gap=stage_gap,
                 incumbent=(_optional_expression_value(problem.objective)
-                           if problem.sol_status in {
-                               pulp.LpSolutionOptimal, pulp.LpSolutionIntegerFeasible
-                           } else None),
+                           if stats is not None and stats.has_solution else None),
             )
 
     try:
         if readiness_terms and (params.ev_minimum_ac_kwh > 0 or params.ev_force_charge):
             readiness_objective = pulp.lpSum(readiness_terms)
             problem.setObjective(readiness_objective)
-            solve_stage("readiness")
+            stats = solve_stage("readiness")
             if (
-                problem.status != pulp.LpStatusOptimal
-                or problem.sol_status != pulp.LpSolutionOptimal
+                stats.status != pulp.LpSolveStatus.Optimal or not stats.has_solution
             ):
                 return ModeOptimiseResult(
                     status="error", objective_pln=None, solver=type(chosen_solver).__name__,
                     solve_ms=_milliseconds(started), termination_status="ev_readiness_not_optimal",
                     diagnostics=diagnostics,
                 )
-            problem += readiness_objective <= float(pulp.value(readiness_objective)) + 1e-7
+            readiness_value = _optional_expression_value(readiness_objective)
+            if readiness_value is None:
+                raise pulp.PulpSolverError("Optimal readiness solve has no objective")
+            problem += readiness_objective <= readiness_value + 1e-7
             problem.setObjective(economic_objective)
         if total_time_limit is not None:
             # Reserve time for an optimal battery solve with a feasible EV schedule
@@ -667,10 +676,10 @@ def optimise_modes(
                 0.01, (total_time_limit - _milliseconds(started) / 1000)
                 * (0.65 if params.ev_joint and ev_candidates else 1.0)
             )
-        solve_stage("economic")
+        stats = solve_stage("economic")
         if (
             params.ev_joint and ev_candidates and total_time_limit is not None
-            and problem.sol_status == pulp.LpSolutionIntegerFeasible
+            and stats.status == pulp.LpSolveStatus.TimeLimit and stats.has_solution
             and _milliseconds(started) / 1000 < total_time_limit
         ):
             for choice in ev_minimum + ev_opportunistic:
@@ -680,7 +689,7 @@ def optimise_modes(
             chosen_solver.timeLimit = max(
                 0.01, total_time_limit - _milliseconds(started) / 1000
             )
-            solve_stage("fixed_ev_recovery")
+            stats = solve_stage("fixed_ev_recovery")
     except pulp.PulpSolverError as exc:  # pragma: no cover - environment-specific
         logger.error("Mode optimiser solver error: %s", exc)
         return ModeOptimiseResult(
@@ -693,29 +702,25 @@ def optimise_modes(
             configured_time_limit_seconds=_solver_time_limit(chosen_solver),
             diagnostics=diagnostics,
         )
-    problem_status = pulp.LpStatus[problem.status]
-    solution_status = pulp.LpSolution[problem.sol_status]
-    solver_version, log_termination, best_bound, gap = _solver_provenance(chosen_solver, problem)
+    problem_status = stats.status_str
+    solution_status = _solution_status(stats)
+    solver_version, _, best_bound, gap = _solver_provenance(chosen_solver, problem)
     configured_time_limit = total_time_limit
     incumbent_objective = (
         _optional_expression_value(problem.objective)
-        if problem.sol_status
-        in {pulp.LpSolutionOptimal, pulp.LpSolutionIntegerFeasible}
+        if stats.has_solution
         else None
     )
-    termination_status = log_termination or _termination_status(
-        problem.status,
-        problem.sol_status,
-        configured_time_limit,
-    )
+    termination_status = _termination_status(stats)
     if (
-        problem.status != pulp.LpStatusOptimal
-        or problem.sol_status != pulp.LpSolutionOptimal
+        stats.status != pulp.LpSolveStatus.Optimal or not stats.has_solution
     ):
-        if problem.status == pulp.LpStatusInfeasible:
+        if stats.status == pulp.LpSolveStatus.Infeasible:
             result_status = "infeasible"
-        elif problem.sol_status == pulp.LpSolutionIntegerFeasible:
+        elif stats.status == pulp.LpSolveStatus.TimeLimit and stats.has_solution:
             result_status = "feasible_timeout"
+        elif stats.has_solution:
+            result_status = "non_optimal"
         else:
             result_status = "error"
         logger.warning(
@@ -814,9 +819,15 @@ def optimise_modes(
                 reason_codes=tuple(codes),
             )
         )
+    objective_value = _optional_expression_value(economic_objective)
+    if objective_value is None:
+        return ModeOptimiseResult(
+            status="error", objective_pln=None, solve_ms=_milliseconds(started),
+            termination_status="missing_objective", diagnostics=diagnostics,
+        )
     return ModeOptimiseResult(
         status="optimal",
-        objective_pln=float(pulp.value(economic_objective)),
+        objective_pln=objective_value,
         steps=steps,
         solve_ms=_milliseconds(started),
         solver=type(chosen_solver).__name__,
@@ -838,6 +849,7 @@ async def optimise_modes_bounded(
     params: ModeOptimiserParams,
 ) -> ModeOptimiseResult:
     """Run the production MILP off-thread with a hard solver time limit."""
+    solver: pulp.LpSolver
     try:
         solver = pulp.HiGHS(
             msg=False,
@@ -857,9 +869,11 @@ async def optimise_modes_bounded(
         logger.warning("HiGHS unavailable; falling back to CBC")
 
     with tempfile.NamedTemporaryFile(prefix="pvopti-cbc-", suffix=".log") as log:
-        solver = pulp.PULP_CBC_CMD(
+        solver = pulp.COIN_CMD(
             msg=False,
             timeLimit=SOLVER_TIME_LIMIT_SECONDS,
+            gapRel=0,
+            gapAbs=0,
             threads=1,
             logPath=log.name,
         )
@@ -870,14 +884,6 @@ async def optimise_modes_bounded(
             params,
             solver=solver,
         )
-
-
-def _zero(name: str, index: int) -> pulp.LpVariable:
-    return pulp.LpVariable(f"{name}_zero_{index}", lowBound=0, upBound=0)
-
-
-def _fixed(name: str, index: int, value: float) -> pulp.LpVariable:
-    return pulp.LpVariable(f"{name}_fixed_{index}", lowBound=value, upBound=value)
 
 
 def _with_fixed_ev_slots(
@@ -900,7 +906,7 @@ def _with_fixed_ev_slots(
     ]
 
 
-def _value(value: pulp.LpVariable) -> float:
+def _value(value: pulp.LpVariable | pulp.LpAffineExpression) -> float:
     result = value.value()
     return round(float(result), 6) if result is not None else 0.0
 
@@ -914,23 +920,22 @@ def _solver_time_limit(solver: pulp.LpSolver) -> float | None:
     return float(value) if isinstance(value, int | float) else None
 
 
-def _optional_expression_value(expression: pulp.LpAffineExpression) -> float | None:
+def _optional_expression_value(expression: pulp.LpAffineExpression | None) -> float | None:
+    if expression is None:
+        return None
     value = pulp.value(expression)
     return float(value) if value is not None and math.isfinite(value) else None
 
 
-def _termination_status(
-    problem_status: int,
-    solution_status: int,
-    configured_time_limit: float | None,
-) -> str:
-    if problem_status == pulp.LpStatusInfeasible:
-        return "infeasible"
-    if problem_status == pulp.LpStatusUnbounded:
-        return "unbounded"
-    if solution_status == pulp.LpSolutionOptimal:
-        return "optimal"
-    return "stopped"
+def _solution_status(stats: pulp.LpSolveStats) -> str:
+    if not stats.has_solution:
+        return "No Solution Found"
+    return ("Optimal Solution Found" if stats.status == pulp.LpSolveStatus.Optimal
+            else "Solution Found")
+
+
+def _termination_status(stats: pulp.LpSolveStats) -> str:
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", stats.status.name).lower()
 
 
 def _solver_provenance(
@@ -993,4 +998,4 @@ def _default_solver(msg: bool) -> pulp.LpSolver:
                 return candidate
         except (AttributeError, pulp.PulpSolverError):
             continue
-    return pulp.PULP_CBC_CMD(msg=msg)
+    return pulp.COIN_CMD(msg=msg, gapRel=0, gapAbs=0)

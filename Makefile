@@ -42,7 +42,7 @@ typecheck: build-dev ## Run mypy in Docker
 
 fe-build: ## Build the SPA (inside a node container)
 	docker run --rm -v "$(CURDIR)/frontend":/app/frontend -v "$(CURDIR)/src":/app/src \
-		-w /app/frontend node:20-slim sh -c "npm install && npm run build"
+		-w /app/frontend node:26.10.0-slim sh -c "npm install --global npm@12.1.0 && npm install && npm run build"
 
 shell: build-dev ## Open a shell in the dev image
 	$(COMPOSE_DEV) run --rm --no-deps app bash

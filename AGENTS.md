@@ -43,9 +43,9 @@ contain it in code that recovers on its own.
 
 ## Workflow
 
-- Use Docker/Compose v2 and the root `Makefile`; the supported workflow does not require host Python or Node. Python is 3.12 and frontend builds use Node 20.
+- Use Docker/Compose v2 and the root `Makefile`; the supported workflow does not require host Python or Node. Python is 3.14 and frontend builds use Node 26.
 - Run the local gate in this order: tests, `make lint`, `make typecheck`, `make fe-build`. The Make targets rebuild the `dev` image; CI currently treats mypy as non-blocking, but local changes should still pass it.
-- `make test` currently leaves two `tests/test_sigen_raw_diagnostic.py` failures because the dev image omits `tools/`. Run the complete non-actuating suite with `make build-dev`, then `docker compose -f compose.dev.yml run --rm --no-deps -v "$PWD/tools:/app/tools:ro" app pytest -q`; this only makes the script importable by its tests. Do not execute the diagnostic from pytest. It is the independent baseline whenever HA telemetry is in doubt.
+- `make test` runs the complete non-actuating suite. The dev image includes `tools/` so diagnostic-script tests can import their modules. Do not contact the live inverter from pytest; diagnostic tests use fakes.
 - Run one test without starting dependencies:
   `docker compose -f compose.dev.yml run --rm --no-deps app pytest tests/test_config.py::test_battery_control_defaults_are_non_actuating -v`
 - Run the API at `http://localhost:8320` with `make dev`. Run the optional Vite server at `http://localhost:5173` with `docker compose -f compose.dev.yml --profile frontend up frontend`.

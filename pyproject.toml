@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.32.4"]
 build-backend = "hatchling.build"
 
 [project]
@@ -7,32 +7,33 @@ name = "energy-optimizer"
 version = "0.1.0"
 description = "Solar + battery optimiser selecting native MSC, grid charge, export, and EV modes."
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 license = { text = "MIT" }
 authors = [{ name = "energy-optimizer contributors" }]
 dependencies = [
-    "fastapi>=0.115",
-    "uvicorn[standard]>=0.30",
-    "pydantic>=2.7",
-    "pydantic-settings>=2.3",
-    "sqlalchemy>=2.0",
-    "apscheduler>=3.10",
-    "httpx>=0.27",
-    "paho-mqtt>=2.1",
-    "pulp>=2.8,<4",
-    "highspy>=1.7",
-    "authlib>=1.3",
-    "itsdangerous>=2.1",
+    "fastapi>=0.141.1",
+    "uvicorn[standard]>=0.54.0",
+    "pydantic>=2.13.5",
+    "pydantic-settings>=2.15.0",
+    "sqlalchemy>=2.1.1",
+    "apscheduler>=3.11.3",
+    "httpx>=0.28.1",
+    "paho-mqtt>=2.1.0",
+    "pulp[cbc]>=4.0.0,<5",
+    "highspy>=1.15.1",
+    "authlib>=1.8.0",
+    "itsdangerous>=2.2.0",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=8.2",
-    "pytest-asyncio>=0.23",
-    "respx>=0.21",
-    "ruff>=0.5",
-    "mypy>=1.10",
-    "types-paho-mqtt",
+    "pytest>=9.1.1",
+    "pytest-asyncio>=1.4.0",
+    "respx>=0.23.1",
+    "ruff>=0.16.9",
+    "mypy>=2.3.1",
+    "types-paho-mqtt>=1.6.0.20240321",
+    "jinja2>=3.1.6",
 ]
 
 [project.scripts]
@@ -43,7 +44,7 @@ packages = ["src/energy_optimizer"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py312"
+target-version = "py314"
 src = ["src", "tests"]
 
 [tool.ruff.lint]
@@ -51,7 +52,7 @@ select = ["E", "F", "I", "UP", "B", "W"]
 ignore = ["B008"]  # FastAPI Depends() in defaults is idiomatic
 
 [tool.mypy]
-python_version = "3.12"
+python_version = "3.14"
 plugins = ["pydantic.mypy"]
 ignore_missing_imports = true
 warn_unused_ignores = false
