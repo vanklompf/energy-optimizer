@@ -40,6 +40,12 @@ from energy_optimizer.store import (
 from energy_optimizer.watchdog import watchdog_health_from_ha
 
 
+def _controller_outcome(*, control, trigger_failure_reason=None):
+    control.latency_ms = getattr(control, "latency_ms", 0.0)
+    return SimpleNamespace(control=control, trigger_failure_reason=trigger_failure_reason,
+                           verification={}, phase_timings_ms={})
+
+
 def _settings(**overrides: object) -> Settings:
     values: dict[str, object] = {
         "db": ":memory:",
@@ -394,7 +400,7 @@ async def test_expired_active_action_finishes_only_after_verified_local(
             pass
 
         async def fallback(self, *args, **kwargs):
-            return SimpleNamespace(
+            return _controller_outcome(
                 control=SimpleNamespace(
                     physical_verified=True,
                     entity_readback={"remote_ems": "off", "ems_mode": "Maximum Self Consumption"},
@@ -564,7 +570,7 @@ async def test_entry_fallback_uses_reason_appropriate_terminal_status(
             pass
 
         async def apply_intent(self, *args, **kwargs):
-            return SimpleNamespace(
+            return _controller_outcome(
                 trigger_failure_reason=trigger_reason,
                 control=SimpleNamespace(
                     failure_reason=None,
@@ -577,7 +583,7 @@ async def test_entry_fallback_uses_reason_appropriate_terminal_status(
             )
 
         async def fallback(self, *args, **kwargs):
-            return SimpleNamespace(
+            return _controller_outcome(
                 control=SimpleNamespace(
                     physical_verified=True,
                     entity_readback={"remote_ems": "off"},
@@ -671,7 +677,7 @@ async def test_verified_command_notifies_after_becoming_active(
             pass
 
         async def apply_intent(self, *args, **kwargs):
-            return SimpleNamespace(
+            return _controller_outcome(
                 trigger_failure_reason=None,
                 control=SimpleNamespace(
                     failure_reason=None,
@@ -746,7 +752,7 @@ async def test_export_notification_reports_clamped_command_power(monkeypatch) ->
             pass
 
         async def apply_intent(self, *args, **kwargs):
-            return SimpleNamespace(
+            return _controller_outcome(
                 trigger_failure_reason=None,
                 control=SimpleNamespace(
                     failure_reason=None,
@@ -845,7 +851,7 @@ async def test_verified_failed_action_notifies_lockout(monkeypatch, announced) -
             pass
 
         async def fallback(self, *args, **kwargs):
-            return SimpleNamespace(
+            return _controller_outcome(
                 control=SimpleNamespace(
                     physical_verified=True, entity_readback={}, failure_reason=None
                 )
@@ -928,7 +934,7 @@ async def test_export_period_restore_notifications(
             pass
 
         async def fallback(self, *args, **kwargs):
-            return SimpleNamespace(control=SimpleNamespace(
+            return _controller_outcome(control=SimpleNamespace(
                 physical_verified=True, entity_readback={}, failure_reason=None,
             ))
 
@@ -1195,7 +1201,7 @@ async def test_active_monitor_restores_local_on_invalid_or_stale_grid_evidence(
             pass
 
         async def fallback(self, *args, **kwargs):
-            return SimpleNamespace(
+            return _controller_outcome(
                 control=SimpleNamespace(
                     physical_verified=True,
                     entity_readback={"remote_ems": "off"},
@@ -1287,7 +1293,7 @@ async def test_active_monitor_cancels_export_absorbed_by_site_load(monkeypatch) 
             pass
 
         async def fallback(self, *args, **kwargs):
-            return SimpleNamespace(
+            return _controller_outcome(
                 control=SimpleNamespace(
                     physical_verified=True,
                     entity_readback={"remote_ems": "off"},
@@ -1371,7 +1377,7 @@ async def test_active_monitor_cancels_pv_saturation_without_lockout(
             pass
 
         async def fallback(self, *args, **kwargs):
-            return SimpleNamespace(
+            return _controller_outcome(
                 control=SimpleNamespace(
                     physical_verified=True,
                     entity_readback={"remote_ems": "off"},
@@ -1479,7 +1485,7 @@ async def test_active_monitor_uses_soc_margin_as_completion_boundary(monkeypatch
             pass
 
         async def fallback(self, *args, **kwargs):
-            return SimpleNamespace(
+            return _controller_outcome(
                 control=SimpleNamespace(
                     physical_verified=True,
                     entity_readback={"remote_ems": "off"},

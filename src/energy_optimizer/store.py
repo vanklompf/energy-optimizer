@@ -32,7 +32,7 @@ from sqlalchemy import (
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 def utcnow() -> dt.datetime:
@@ -313,6 +313,24 @@ class CapabilitySnapshotRow(Base):
     accepted_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class OperationalState(Base):
+    """Restart-safe provider cache/health and active diagnostic episodes."""
+
+    __tablename__ = "operational_state"
+    key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    payload: Mapped[str] = mapped_column(SAText)
+
+
+class OperationalEvent(Base):
+    """Sanitized exceptional operational events, independent of raw logs."""
+
+    __tablename__ = "operational_events"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    ts: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    kind: Mapped[str] = mapped_column(String(32), index=True)
+    payload: Mapped[str] = mapped_column(SAText)
+
+
 class Store:
     """Owns the SQLAlchemy engine and session factory for a single SQLite database."""
 
@@ -347,6 +365,9 @@ class Store:
             if metadata.version == 4:
                 # create_all adds the notification singleton without changing history.
                 metadata.version = 5
+            if metadata.version == 5:
+                # Additive diagnostic tables; preserve all existing action/plan history.
+                metadata.version = 6
             if metadata.version != SCHEMA_VERSION:
                 raise RuntimeError(
                     f"unsupported database schema {metadata.version}; expected {SCHEMA_VERSION}"
@@ -363,6 +384,25 @@ class Store:
             raise
         finally:
             session.close()
+
+    @contextmanager
+    def diagnostic_session(self) -> Iterator[Session]:
+        """Diagnostic writes must not spend control deadlines waiting for a DB writer."""
+        with self.engine.connect() as connection:
+            previous = int(connection.exec_driver_sql("PRAGMA busy_timeout").scalar_one())
+            connection.exec_driver_sql("PRAGMA busy_timeout=0")
+            connection.commit()
+            try:
+                with Session(bind=connection, expire_on_commit=False) as session:
+                    try:
+                        yield session
+                        session.commit()
+                    except Exception:
+                        session.rollback()
+                        raise
+            finally:
+                connection.exec_driver_sql(f"PRAGMA busy_timeout={previous}")
+                connection.commit()
 
 
 def _migrate_v1_to_v2(session: Session) -> None:
@@ -388,7 +428,7 @@ def _migrate_v1_to_v2(session: Session) -> None:
     config_row = session.execute(
         text("SELECT values_json FROM site_configurations ORDER BY effective_at DESC LIMIT 1")
     ).scalar_one_or_none()
-    config = json.loads(config_row) if config_row else {}
+    config: dict[str, float] = json.loads(config_row) if config_row else {}
     eta = math.sqrt(float(config.get("battery_round_trip_efficiency", 1.0)))
     capacity = float(config.get("battery_capacity_kwh", 0.0))
     session.execute(

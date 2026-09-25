@@ -185,7 +185,7 @@ def test_version_one_database_adds_mode_plan_columns(tmp_path) -> None:
         assert row is not None
         assert row.planner_mode == "GRID_CHARGE"
         assert row.commanded_battery_kwh == 1.0
-        assert session.get(SchemaMetadata, "schema").version == 5
+        assert session.get(SchemaMetadata, "schema").version == 6
     assert "capability_snapshot" in inspect(store.engine).get_table_names()
 
 
@@ -206,7 +206,7 @@ def test_version_two_database_adds_capability_cache(tmp_path) -> None:
 
     assert "capability_snapshot" in inspect(store.engine).get_table_names()
     with store.session() as session:
-        assert session.get(SchemaMetadata, "schema").version == 5
+        assert session.get(SchemaMetadata, "schema").version == 6
 
 
 def test_version_three_database_adds_nullable_solver_provenance(tmp_path) -> None:
@@ -244,4 +244,4 @@ def test_version_three_database_adds_nullable_solver_provenance(tmp_path) -> Non
         assert run.solver_name is None
         assert run.termination_status is None
         assert run.incumbent_objective_pln is None
-        assert session.get(SchemaMetadata, "schema").version == 5
+        assert session.get(SchemaMetadata, "schema").version == 6

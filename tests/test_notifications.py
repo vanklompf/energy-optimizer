@@ -171,7 +171,7 @@ def test_v4_migration_preserves_actions_and_adds_notification_state() -> None:
     store.create_all()
     with store.session() as session:
         assert session.get(BatteryActionRow, action_id).kind == "EXPORT"
-        assert session.get(SchemaMetadata, "schema").version == 5
+        assert session.get(SchemaMetadata, "schema").version == 6
     assert start_notification_period(
         store, Settings(db=":memory:"), action_id=action_id, power_kw=3, now=now,
     ) is not None

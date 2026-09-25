@@ -166,10 +166,16 @@ class BatteryMixin:
     async def control_battery(
         self, now: dt.datetime | None = None, *, force_fallback: bool = False
     ) -> dict[str, object]:
+        waiting = time.monotonic()
         async with self._battery_control_lock:
+            self._battery_activity = {
+                "started_at": utcnow().isoformat(), "phase": "control",
+                "lock_wait_ms": (time.monotonic() - waiting) * 1000,
+            }
             now = now or utcnow()
             lease = self._start_battery_lease()
             if lease is None:
+                self._battery_activity = {}
                 return {"result": "lease_conflict"}
             stop, lost, task = lease
             try:
@@ -186,6 +192,17 @@ class BatteryMixin:
                 return result
             finally:
                 await self._stop_battery_lease_renewal(stop, task)
+                self._battery_activity = {}
+
+    def _control_diagnostic(self, action_id: str | None, event: dict[str, object]) -> None:
+        from .action_store import record_diagnostic
+
+        self._battery_activity = {
+            **getattr(self, "_battery_activity", {}),
+            "action_id": action_id, "phase": event["phase"],
+        }
+        with self.store.diagnostic_session() as session:
+            record_diagnostic(session, action_id, event)
 
     async def _drive_battery_action(
         self, now: dt.datetime, lease_lost: asyncio.Event
@@ -392,7 +409,8 @@ class BatteryMixin:
                 verify_ssl=self.settings.ha_verify_ssl,
             ) as ha:
                 outcome = await SigenergyController(
-                    ha, self.settings, capabilities=self.effective_capabilities
+                    ha, self.settings, capabilities=self.effective_capabilities,
+                    on_event=lambda event: self._control_diagnostic(action_id, event),
                 ).apply_intent(
                     intent,
                     previous_direction=ControlDirection.IDLE,
@@ -429,6 +447,8 @@ class BatteryMixin:
                     "verified": outcome.control.physical_verified,
                     "entity_readback": outcome.control.entity_readback,
                     "commanded_power_kw": outcome.control.commanded_power_kw,
+                    "verification": outcome.verification,
+                    "phase_timings_ms": outcome.phase_timings_ms,
                 },
                 reason=outcome.trigger_failure_reason,
                 error_code=outcome.control.failure_reason,
@@ -903,7 +923,8 @@ class BatteryMixin:
                 verify_ssl=self.settings.ha_verify_ssl,
             ) as ha:
                 outcome = await SigenergyController(
-                    ha, self.settings, capabilities=self.effective_capabilities
+                    ha, self.settings, capabilities=self.effective_capabilities,
+                    on_event=lambda event: self._control_diagnostic(action_id, event),
                 ).fallback(
                     reason, command_id=action_id, cancel_event=lease_lost
                 )
@@ -912,9 +933,13 @@ class BatteryMixin:
                 "verified": verified,
                 "entity_readback": outcome.control.entity_readback,
                 "failure_reason": outcome.control.failure_reason,
+                "verification": outcome.verification,
+                "phase_timings_ms": outcome.phase_timings_ms,
+                "latency_ms": outcome.control.latency_ms,
             }
         except Exception as exc:  # noqa: BLE001
             physical["failure_reason"] = f"restore_exception:{type(exc).__name__}"
+        latency = physical.get("latency_ms")
         with self.store.session() as session:
             target = terminal_status if verified else ActionStatus.RECOVERY_REQUIRED
             transition(
@@ -932,6 +957,7 @@ class BatteryMixin:
                 physical=physical,
                 reason=reason,
                 error_code=None if verified else "local_restore_unverified",
+                latency_ms=float(latency) if isinstance(latency, (float, int)) else None,
             )
             state = ensure_controller_state(session)
             state.state = "LOCAL_MSC" if verified else "RECOVERY_REQUIRED"
@@ -1054,7 +1080,8 @@ class BatteryMixin:
                 verify_ssl=self.settings.ha_verify_ssl,
             ) as ha:
                 outcome = await SigenergyController(
-                    ha, self.settings, capabilities=self.effective_capabilities
+                    ha, self.settings, capabilities=self.effective_capabilities,
+                    on_event=lambda event: self._control_diagnostic(None, event),
                 ).fallback(
                     reason, cancel_event=lease_lost
                 )
@@ -1064,6 +1091,9 @@ class BatteryMixin:
                 "verified": verified,
                 "entity_readback": outcome.control.entity_readback,
                 "failure_reason": failure_reason,
+                "verification": outcome.verification,
+                "phase_timings_ms": outcome.phase_timings_ms,
+                "latency_ms": outcome.control.latency_ms,
             }
         except Exception as exc:  # noqa: BLE001 - persist recovery rather than admitting work
             verified = False

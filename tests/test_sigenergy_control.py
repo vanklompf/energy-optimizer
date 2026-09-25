@@ -429,6 +429,66 @@ async def test_export_uses_ess_first_mode_and_requires_physical_export(cutoff: f
     ) in result.service_calls
 
 
+async def test_neutral_timeout_preserves_failure_then_fresh_recovery() -> None:
+    settings = _settings()
+    ha = FakeHa(number_register_ack_reliable=True)
+    ha.states[settings.battery_control_remote_ems_switch_entity] = _state(
+        settings.battery_control_remote_ems_switch_entity, "on"
+    )
+    physical = FakePhysical([_phys(-4.0)])
+    controller = _controller(ha, physical, settings)
+    first = await controller.fallback("interval_expired")
+    assert first.control.failure_reason == "fallback_neutral_timeout"
+    assert not first.control.physical_verified
+    assert ha.states[controller.remote_switch].state == "off"
+    assert len([c for c in ha.calls if c[0] == "number"]) == 4
+    physical.sequence = [_phys(-0.3)]
+    second = await controller.fallback("automatic_recovery")
+    assert second.control.physical_verified
+    assert first.verification["attempt_id"] != second.verification["attempt_id"]
+    assert second.verification["verification_method"] == "fresh_local_power"
+
+
+@pytest.mark.parametrize("freeze", [True, False])
+async def test_neutral_requires_post_request_source_report(freeze: bool) -> None:
+    physical = FakePhysical([_phys(0.0)], freeze_timestamps=freeze)
+    controller = _controller(FakeHa(), physical, _settings())
+    assert await controller._wait_neutral(cancel_event=None) is (not freeze)
+
+
+async def test_configuration_only_recovery_is_not_physically_verified() -> None:
+    settings = _settings()
+    ha = FakeHa()
+    controller = _controller(ha, FakePhysical([_phys(0.0)], freeze_timestamps=True), settings)
+    ha.states[controller.remote_switch] = _state(controller.remote_switch, "off")
+    ha.states[ENTITY_EMS_MODE] = _state(ENTITY_EMS_MODE, "Maximum Self Consumption")
+    for entity, value in controller._local_restore_pairs():
+        ha.states[entity] = _state(entity, str(value))
+    outcome = await controller.fallback("recovery")
+    assert not outcome.control.physical_verified
+    assert outcome.control.failure_reason == "fallback_local_behavior_unverified"
+
+
+@pytest.mark.parametrize("method", [
+    "get_states", "get_state", "select_option", "set_number", "turn_switch",
+])
+async def test_restore_exception_always_attempts_off(monkeypatch, method: str) -> None:
+    ha = FakeHa()
+    settings = _settings()
+    ha.states[settings.battery_control_remote_ems_switch_entity] = _state(
+        settings.battery_control_remote_ems_switch_entity, "on"
+    )
+
+    async def fail(*args, **kwargs):
+        raise ConnectionError("transport failed")
+
+    monkeypatch.setattr(ha, method, fail)
+    result = await _controller(ha, FakePhysical([_phys(0.0)]), settings).fallback("test")
+    assert not result.control.physical_verified
+    assert result.control.failure_reason == "restore_exception:ConnectionError"
+    assert ("switch", "turn_off") in [(c[0], c[1]) for c in ha.calls]
+
+
 @pytest.mark.asyncio
 async def test_export_discharge_limit_is_clamped_to_meter_headroom() -> None:
     settings = _discharge_settings(battery_export_enabled=True)

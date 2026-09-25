@@ -98,6 +98,7 @@ class SigenergyControlResult:
     # code with its own verification result.
     trigger_failure_reason: str | None = None
     phase_timings_ms: dict[str, float] = field(default_factory=dict)
+    verification: dict[str, object] = field(default_factory=dict)
 
 
 class SigenergyController:
@@ -116,6 +117,7 @@ class SigenergyController:
         physical: PhysicalReader | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         monotonic: Callable[[], float] = time.monotonic,
+        on_event: Callable[[dict[str, object]], None] | None = None,
     ) -> None:
         self._ha = ha
         self._settings = settings
@@ -128,6 +130,24 @@ class SigenergyController:
         self._ack_results: list[AckResult] = []
         self._consecutive_failures = 0
         self._phase_timings_ms: dict[str, float] = {}
+        self._on_event = on_event
+        self._timeline: list[dict[str, object]] = []
+        self._attempt_id: str | None = None
+        self._attempt_started = time.perf_counter()
+        self._last_verification_sample: dict[str, object] = {}
+
+    def _event(self, phase: str, **values: object) -> None:
+        event = {"attempt_id": self._attempt_id, "phase": phase,
+                 "at": dt.datetime.now(dt.UTC).isoformat(),
+                 "sequence": len(self._timeline),
+                 "elapsed_ms": (time.perf_counter() - self._attempt_started) * 1000,
+                 **values}
+        self._timeline.append(event)
+        if self._on_event is not None:
+            try:
+                self._on_event(event)
+            except Exception:  # instrumentation must never interrupt cleanup
+                logger.exception("control diagnostic persistence failed")
 
     @property
     def remote_switch(self) -> str:
@@ -523,6 +543,60 @@ class SigenergyController:
         command_id: str | None = None,
         cancel_event: asyncio.Event | None = None,
     ) -> SigenergyControlResult:
+        self._attempt_id = str(uuid.uuid4())
+        self._attempt_started = time.perf_counter()
+        self._timeline = []
+        self._event("restore_start", reason=reason)
+        started = time.perf_counter()
+        try:
+            result = await self._fallback(reason, command_id=command_id)
+        except (Exception, asyncio.CancelledError) as exc:
+            # A failed read/ack must not bypass OFF. This is independently bounded
+            # even if an HA primitive has failed before installing its own timeout.
+            failure = f"restore_exception:{type(exc).__name__}"
+            self._event("restore_exception", error=failure)
+            try:
+                self._event("emergency_off_request")
+                async with asyncio.timeout(self._settings.battery_control_command_timeout_seconds):
+                    await self._ha.call_service(
+                        "switch", "turn_off", {"entity_id": self.remote_switch}
+                    )
+                self._event("emergency_off", sent=True)
+            except (Exception, asyncio.CancelledError) as off_exc:
+                self._event("emergency_off", sent=False, error=type(off_exc).__name__)
+            result = self._fallback_incomplete(
+                command_id or str(uuid.uuid4()), reason, failure, started, {}, lockout=True
+            )
+        self._event("restore_end", verified=result.control.physical_verified,
+                    failure_reason=result.control.failure_reason)
+        result.verification = {
+            "attempt_id": self._attempt_id,
+            "configuration_verified": next((event["verified"] for event in self._timeline
+                                             if event["phase"] == "configuration_readback"), None),
+            "physical_verified": result.control.physical_verified,
+            "neutral_verified": (True if any(e["phase"] == "neutral_sample" for e in self._timeline)
+                                 else False if any(e["phase"] == "neutral_timeout"
+                                                   for e in self._timeline) else None),
+            "local_behavior_verified": result.control.physical_verified,
+            "verification_method": (
+                "fresh_local_power" if result.control.physical_verified else None
+            ),
+            "timeline": list(self._timeline),
+            "phase_timings_ms": dict(result.phase_timings_ms),
+        }
+        logger.log(logging.INFO if result.control.physical_verified else logging.WARNING,
+                   "battery restore: action_id=%s attempt_id=%s verified=%s failure=%s",
+                   command_id, self._attempt_id, result.control.physical_verified,
+                   result.control.failure_reason)
+        return result
+
+    async def _fallback(
+        self,
+        reason: str,
+        *,
+        command_id: str | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> SigenergyControlResult:
         """Plan-independent fallback: Standby → restore local limits → Remote EMS off.
 
         ``physical_verified=True`` requires Standby ack, bounded neutral, local-limit
@@ -541,7 +615,15 @@ class SigenergyController:
 
         if await self._local_configuration_correct():
             evidence["already_local"] = True
-            return self._local_result(command_id, t0, evidence)
+            self._event("configuration_readback", verified=True)
+            local_ok = await self._wait_local_after_fallback(cancel_event=None)
+            evidence["local_behavior_ok"] = local_ok
+            if local_ok:
+                return self._local_result(command_id, t0, evidence)
+            return self._fallback_incomplete(
+                command_id, reason, "fallback_local_behavior_unverified", t0, evidence,
+                lockout=True,
+            )
 
         remote = await self._ha.get_state(self.remote_switch)
         remote_already_off = remote is not None and remote.state == "off"
@@ -709,6 +791,7 @@ class SigenergyController:
         # Best-effort cleanup; acknowledgement may be unavailable. Never marks verified.
         for entity_id, value in self._local_restore_pairs():
             try:
+                self._event("best_effort_limit_request", entity_id=entity_id, value=value)
                 await self._ha.call_service(
                     "number", "set_value", {"entity_id": entity_id, "value": value}
                 )
@@ -716,7 +799,10 @@ class SigenergyController:
                     ("number", "set_value", {"entity_id": entity_id, "value": value})
                 )
             except Exception as exc:  # noqa: BLE001 — fallback must continue
-                logger.warning("local limit restore failed for %s: %s", entity_id, exc)
+                self._event("best_effort_limit_failure", entity_id=entity_id,
+                            error=type(exc).__name__)
+                logger.warning("local limit restore failed for %s: %s",
+                               entity_id, type(exc).__name__)
 
     async def _restore_local_limits_verified(
         self, *, cancel_event: asyncio.Event | None
@@ -757,24 +843,96 @@ class SigenergyController:
         return await self.fallback("idle", cancel_event=cancel_event)
 
     async def _wait_neutral(self, *, cancel_event: asyncio.Event | None) -> bool:
+        self._last_verification_sample = {}
+        try:
+            async with asyncio.timeout(
+                self._settings.battery_control_physical_verify_timeout_seconds
+            ):
+                return await self._poll_neutral(cancel_event=cancel_event)
+        except TimeoutError:
+            self._event("neutral_timeout", read_deadline_expired=True,
+                        last_sample=self._last_verification_sample)
+            return False
+
+    async def _poll_neutral(self, *, cancel_event: asyncio.Event | None) -> bool:
         band = self._settings.battery_control_standby_neutral_band_kw
         timeout = self._settings.battery_control_physical_verify_timeout_seconds
         deadline = self._monotonic() + timeout
+        requested_at = dt.datetime.now(dt.UTC)
+        self._event("neutral_start", timeout_seconds=timeout)
+        last_sample: dict[str, object] = {}
         while self._monotonic() < deadline:
             if cancel_event is not None and cancel_event.is_set():
                 return False
             physical = await self._read_physical()
-            if physical.battery_power_kw is not None and abs(physical.battery_power_kw) <= band:
+            if not last_sample:
+                self._event("neutral_first_read", **self._power_evidence(physical))
+            last_sample = self._power_evidence(physical)
+            self._last_verification_sample = last_sample
+            if (
+                self._fresh_power(physical.battery_power_kw,
+                                  physical.battery_power_updated_at, requested_at)
+                and abs(physical.battery_power_kw or 0.0) <= band
+            ):
+                self._event("neutral_sample", **self._power_evidence(physical))
                 return True
             await self._sleep(0.2)
+        self._event("neutral_timeout", last_sample=last_sample)
         return False
 
+    def _fresh_power(
+        self, value: float | None, source_at: dt.datetime | None, since: dt.datetime
+    ) -> bool:
+        return bool(value is not None and math.isfinite(value) and source_at is not None
+                    and source_at >= since
+                    and 0 <= (dt.datetime.now(dt.UTC) - source_at).total_seconds()
+                    <= self._settings.battery_control_max_telemetry_age_seconds)
+
+    @staticmethod
+    def _power_evidence(physical: PhysicalSnapshot) -> dict[str, object]:
+        now = dt.datetime.now(dt.UTC)
+        def finite(value: float | None) -> float | None:
+            return value if value is not None and math.isfinite(value) else None
+
+        return {
+            "battery_kw": finite(physical.battery_power_kw),
+            "grid_import_kw": finite(physical.grid_import_kw),
+            "source_at": (physical.battery_power_updated_at.isoformat()
+                          if physical.battery_power_updated_at else None),
+            "age_seconds": ((now - physical.battery_power_updated_at).total_seconds()
+                            if physical.battery_power_updated_at else None),
+            "grid_source_at": (physical.grid_import_updated_at.isoformat()
+                               if physical.grid_import_updated_at else None),
+            "grid_age_seconds": ((now - physical.grid_import_updated_at).total_seconds()
+                                 if physical.grid_import_updated_at else None),
+        }
+
     async def _wait_local_after_fallback(self, *, cancel_event: asyncio.Event | None) -> bool:
+        started = time.perf_counter()
+        self._last_verification_sample = {}
+        try:
+            async with asyncio.timeout(
+                self._settings.battery_control_physical_verify_timeout_seconds
+            ):
+                return await self._poll_local_after_fallback(cancel_event=cancel_event)
+        except TimeoutError:
+            self._event("local_power_timeout", read_deadline_expired=True,
+                        last_sample=self._last_verification_sample)
+            return False
+        finally:
+            self._phase_timings_ms["fallback_local_verification"] = (
+                time.perf_counter() - started
+            ) * 1000
+
+    async def _poll_local_after_fallback(self, *, cancel_event: asyncio.Event | None) -> bool:
         """Require Remote EMS off plus bounded battery activity after fallback."""
         band = self._settings.battery_control_standby_neutral_band_kw
         timeout = self._settings.battery_control_physical_verify_timeout_seconds
         deadline = self._monotonic() + timeout
         good = 0
+        requested_at = dt.datetime.now(dt.UTC)
+        previous_source: dt.datetime | None = None
+        self._event("local_power_start", timeout_seconds=timeout)
         while self._monotonic() < deadline:
             if cancel_event is not None and cancel_event.is_set():
                 return False
@@ -785,6 +943,9 @@ class SigenergyController:
                 continue
             physical = await self._read_physical()
             work_mode = await self._ha.get_state(ENTITY_EMS_MODE)
+            if not self._last_verification_sample:
+                self._event("local_first_read", **self._power_evidence(physical))
+            self._last_verification_sample = self._power_evidence(physical)
             # Local Maximum Self Consumption is not idle: overnight the battery covers
             # house load (~0.3-0.5 kW here), which is above the Standby deadband. That is
             # restored local behaviour. Continued grid-import charging is not.
@@ -796,17 +957,26 @@ class SigenergyController:
                 physical.grid_import_kw is not None and physical.grid_import_kw > band
             )
             if (
-                physical.battery_power_kw is not None
+                self._fresh_power(physical.battery_power_kw,
+                                  physical.battery_power_updated_at, requested_at)
+                and self._fresh_power(physical.grid_import_kw,
+                                      physical.grid_import_updated_at, requested_at)
                 and not (charging and importing)
                 and work_mode is not None
                 and work_mode.state == "Maximum Self Consumption"
             ):
-                good += 1
+                if physical.battery_power_updated_at != previous_source:
+                    good += 1
+                    previous_source = physical.battery_power_updated_at
                 if good >= _STABLE_GOOD_SAMPLES:
+                    self._event("local_power_verified", samples=good,
+                                **self._power_evidence(physical))
                     return True
             else:
                 good = 0
             await self._sleep(0.2)
+        self._event("local_power_timeout", samples=good,
+                    last_sample=self._last_verification_sample)
         return False
 
     async def _verify_charge_command(
@@ -1122,9 +1292,13 @@ class SigenergyController:
             load_power_updated_at=(load.last_reported or load.last_updated) if load else None,
             pv_power_updated_at=(pv.last_reported or pv.last_updated) if pv else None,
             sampled_at=now,
-            battery_power_updated_at=batt.last_updated if batt else None,
-            grid_import_updated_at=grid_in.last_updated if grid_in else None,
-            grid_export_updated_at=grid_out.last_updated if grid_out else None,
+            battery_power_updated_at=(batt.last_reported or batt.last_updated) if batt else None,
+            grid_import_updated_at=(
+                (grid_in.last_reported or grid_in.last_updated) if grid_in else None
+            ),
+            grid_export_updated_at=(
+                (grid_out.last_reported or grid_out.last_updated) if grid_out else None
+            ),
             soc_updated_at=(soc.last_reported or soc.last_updated) if soc else None,
             charge_limit_kw=charge_lim.as_float() if charge_lim else None,
             discharge_limit_kw=discharge_lim.as_float() if discharge_lim else None,
@@ -1165,6 +1339,7 @@ class SigenergyController:
     async def _tracked_select(
         self, entity_id: str, option: str, *, cancel_event: asyncio.Event | None
     ) -> AckResult:
+        self._event("select_request", entity_id=entity_id, option=option)
         self._service_calls.append(
             ("select", "select_option", {"entity_id": entity_id, "option": option})
         )
@@ -1176,12 +1351,15 @@ class SigenergyController:
             cancel_event=cancel_event,
         )
         self._ack_results.append(ack)
+        self._event("select_ack", entity_id=entity_id, status=ack.status.value,
+                    latency_ms=ack.latency_ms)
         return ack
 
     async def _tracked_switch(
         self, entity_id: str, on: bool, *, cancel_event: asyncio.Event | None
     ) -> AckResult:
         service = "turn_on" if on else "turn_off"
+        self._event("switch_request", entity_id=entity_id, on=on)
         self._service_calls.append(("switch", service, {"entity_id": entity_id}))
         ack = await self._ha.turn_switch(
             entity_id,
@@ -1191,11 +1369,14 @@ class SigenergyController:
             cancel_event=cancel_event,
         )
         self._ack_results.append(ack)
+        self._event("switch_ack", entity_id=entity_id, status=ack.status.value,
+                    latency_ms=ack.latency_ms)
         return ack
 
     async def _tracked_number(
         self, entity_id: str, value: float, *, cancel_event: asyncio.Event | None
     ) -> AckResult:
+        self._event("limit_request", entity_id=entity_id, value=value)
         self._service_calls.append(
             ("number", "set_value", {"entity_id": entity_id, "value": value})
         )
@@ -1207,6 +1388,8 @@ class SigenergyController:
             cancel_event=cancel_event,
         )
         self._ack_results.append(ack)
+        self._event("limit_ack", entity_id=entity_id, status=ack.status.value,
+                    latency_ms=ack.latency_ms)
         return ack
 
     def _fallback_incomplete(

@@ -178,6 +178,10 @@ async def test_verified_local_fast_path_issues_no_writes() -> None:
     ):
         states[entity_id] = ha_state(entity_id, str(value))
     ha = EmulatedHa(states=states, number_register_ack_reliable=True)
-    outcome = await SigenergyController(ha, settings).fallback("steady_state")
+    from ha_emulator import EmulatedPhysical, phys
+
+    outcome = await SigenergyController(
+        ha, settings, physical=EmulatedPhysical([phys(-0.3, grid_in=0.0)])
+    ).fallback("steady_state")
     assert outcome.control.physical_verified is True
     assert ha.calls == []

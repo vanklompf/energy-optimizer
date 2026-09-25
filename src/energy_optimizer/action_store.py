@@ -184,6 +184,14 @@ def record_outcome(
     return row
 
 
+def record_diagnostic(session: Session, action_id: str | None, event: dict[str, object]) -> None:
+    """Append a phase observation without overwriting the action outcome summary."""
+    session.add(BatteryCommandEvent(
+        event_id=str(uuid.uuid4()), action_id=action_id, phase="DIAGNOSTIC",
+        physical_json=_safe_json(event),
+    ))
+
+
 def _aware(value: dt.datetime) -> dt.datetime:
     return value.replace(tzinfo=dt.UTC) if value.tzinfo is None else value.astimezone(dt.UTC)
 
