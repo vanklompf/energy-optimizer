@@ -96,14 +96,15 @@ def test_zero_export_command_falls_back_to_native_even_with_pv_clipping() -> Non
 
 def test_replay_and_milp_agree_with_shared_inverter() -> None:
     p = params(
+        charge_strategy="pv_first", pv_first_verified=True, pv_first_night_verified=True,
         inverter_limit_kw=6.6, site_export_limit_kw=6.6,
         max_charge_kw=8.8, max_discharge_kw=9.6,
     )
     inputs = [
-        ModeIntervalInput("0", 0.25, 0.5, 2.5, -10.0, 0.0),
-        ModeIntervalInput("1", 0.25, 0.75, 0.5, 10.0, 10.0),
-        ModeIntervalInput("2", 0.25, 5.0, 0.25, 1.0, -1.0),
-        ModeIntervalInput("3", 0.25, 0.0, 3.0, 1.0, 0.0),
+        ModeIntervalInput("2026-08-01T00:00:00+00:00", 0.25, 0.5, 2.5, -10.0, 0.0),
+        ModeIntervalInput("2026-08-01T00:15:00+00:00", 0.25, 0.75, 0.5, 10.0, 10.0),
+        ModeIntervalInput("2026-08-01T00:30:00+00:00", 0.25, 5.0, 0.25, 1.0, -1.0),
+        ModeIntervalInput("2026-08-01T00:45:00+00:00", 0.25, 0.0, 3.0, 1.0, 0.0),
     ]
     plan = optimise_modes(inputs, 5.0, p)
     assert plan.status == "optimal"

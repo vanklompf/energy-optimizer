@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from .capabilities import EffectiveCapabilities
+from .charge_strategy import charge_mode
 from .config import Settings
 from .mode_optimiser import Mode
 
@@ -55,6 +56,7 @@ class BatteryControlIntent:
     expected_grid_kw_max: float | None
     expected_financial_value_pln: float | None
     reason_codes: tuple[str, ...]
+    charge_mode: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,6 +159,7 @@ def intent_from_plan_mode(
             expected_grid_kw_max=capabilities.grid_import_limit_kw,
             expected_financial_value_pln=expected_financial_value_pln,
             reason_codes=reason_codes or ("grid_charge_arbitrage",),
+            charge_mode=charge_mode(settings),
         )
 
     if step.mode is not Mode.EXPORT:

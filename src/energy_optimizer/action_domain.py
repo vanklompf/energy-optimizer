@@ -61,6 +61,7 @@ class ActionSpec:
     requested_power_kw: float
     target_energy_kwh: float
     cutoff_soc_pct: float
+    charge_mode: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

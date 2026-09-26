@@ -105,7 +105,7 @@ def test_charge_command_keeps_house_demand_outside_inverter_headroom() -> None:
         house_demand_kw=1.4,
         pv_power_kw=0.4,
         eta_charge=0.9,
-    ) == pytest.approx(5.76)
+    ) == pytest.approx(5.4)
 
 
 @pytest.mark.parametrize("pv_kw,load_kw,expected", [
@@ -126,8 +126,8 @@ def test_export_command_uses_battery_side_headroom(pv_kw, load_kw, expected) -> 
 @pytest.mark.parametrize("house,pv,expected", [
     (5.0, 0.0, 5.94),  # House plus AC charging exceeds 6.6, not the 14 kW site cap.
     (12.0, 0.0, 1.8),
-    (12.0, 1.0, 2.7),
-    (1.0, 4.0, 8.8),  # DC PV can charge without crossing the AC bridge.
+    (12.0, 1.0, 1.8),
+    (1.0, 4.0, 5.94),  # Reserve headroom for instantaneous total PV loss.
     (15.0, 0.0, 0.0),
 ])
 def test_charge_independent_site_and_hybrid_bounds(house, pv, expected) -> None:

@@ -15,6 +15,7 @@ from energy_optimizer.battery_loop import _state_age_seconds
 from energy_optimizer.config import SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST, Settings
 from energy_optimizer.ha_client import (
     ENTITY_BATTERY_POWER,
+    ENTITY_CONSUMED_POWER,
     ENTITY_EMS_MODE,
     ENTITY_GRID_EXPORT_POWER,
     ENTITY_GRID_IMPORT_POWER,
@@ -49,6 +50,9 @@ def _controller_outcome(*, control, trigger_failure_reason=None):
 def _settings(**overrides: object) -> Settings:
     values: dict[str, object] = {
         "db": ":memory:",
+        # Most lifecycle fixtures use noon UTC; place their synthetic site at midnight.
+        "pv_lat": 0.0,
+        "pv_lon": 180.0,
         "mqtt_enabled": False,
         "battery_capacity_kwh": 18.08,
         "battery_max_charge_kw": 8.8,
@@ -145,6 +149,8 @@ def _seed_active_action(
                 requested_power_kw=requested_power_kw,
                 target_energy_kwh=0.5,
                 cutoff_soc_pct=100.0 if kind is ActionKind.GRID_CHARGE else 15.0,
+                charge_mode=SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST
+                if kind is ActionKind.GRID_CHARGE else None,
             ),
         )
         if status is not ActionStatus.QUEUED:
@@ -164,6 +170,87 @@ def _seed_active_action(
                 now=now,
             )
         return action.action_id
+
+
+async def test_action_retains_exact_charge_mode_across_configuration_change():
+    now = dt.datetime(2026, 8, 27, 22, 5, tzinfo=dt.UTC)
+    service = _service()
+    _seed_plan(service, now, grid_to_battery=0.5)
+    intent, *_ = service.build_battery_control_intent(now)
+    assert intent.charge_mode == SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST
+    with service.store.session() as session:
+        action, _ = create_for_interval(session, ActionSpec(
+            interval_start=intent.interval_start, interval_end=intent.expiry,
+            source_run_id="run-1", kind=ActionKind.GRID_CHARGE,
+            requested_power_kw=2, target_energy_kwh=0.5, cutoff_soc_pct=100,
+            charge_mode=intent.charge_mode,
+        ))
+    service.settings.battery_control_charge_strategy = "pv_first"
+    restored = service._intent_from_action(action)
+    assert restored.charge_mode == SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST
+    assert json.loads(action.intent_json)["charge_mode"] == restored.charge_mode
+
+
+def test_service_planner_copies_physical_verification_gate():
+    service = _service(_settings(battery_control_charge_strategy="pv_first"))
+    p = service.optimiser_params()
+    assert p.charge_strategy == "pv_first"
+    assert not p.pv_first_verified
+    service.settings.battery_control_pv_first_verified = True
+    assert service.optimiser_params().pv_first_verified
+
+
+@pytest.mark.parametrize("metadata, expected", [
+    (None, "charge_strategy_missing_or_changed"),
+    (SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST, "solar_possible_legacy_blocked"),
+])
+async def test_active_legacy_charge_returns_local_without_trusting_suppressed_zero(
+    monkeypatch, metadata, expected,
+):
+    service = _service(_settings(pv_lat=51.9, pv_lon=19.1))
+    now = dt.datetime(2026, 9, 26, 12, 5, tzinfo=dt.UTC)
+    action_id = _seed_active_action(service, now, kind=ActionKind.GRID_CHARGE)
+    with service.store.session() as session:
+        action = session.get(BatteryActionRow, action_id)
+        action.intent_json = json.dumps({"charge_mode": metadata})
+    calls = []
+    async def restore(*args):
+        calls.append(args)
+        return {"result": "restored"}
+    monkeypatch.setattr(service, "_restore_action", restore)
+    await service._resume_action(action_id, now, asyncio.Event())
+    assert calls[0][2] == expected
+
+
+async def test_capability_discovery_requires_selected_charge_mode(monkeypatch):
+    service = _service(_settings(ha_token="test", battery_control_charge_strategy="pv_first"))
+    captured = []
+    class Ha:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+    class Adapter:
+        def __init__(self, *args, **kwargs): captured.append(kwargs["required_modes"])
+        async def discover_capabilities(self): raise RuntimeError("offline discovery")
+    monkeypatch.setattr("energy_optimizer.service.HaClient", Ha)
+    monkeypatch.setattr("energy_optimizer.service.SigenHaAdapter", Adapter)
+    await service.reconcile_capabilities()
+    assert "Command Charging (PV First)" in captured[0]
+    assert "Command Charging (Grid First)" not in captured[0]
+
+
+async def test_authorization_exposes_daylight_strategy_blocker(monkeypatch):
+    service = _service(_settings(pv_lat=51.9, pv_lon=19.1))
+    now = dt.datetime(2026, 9, 26, 12, 5, tzinfo=dt.UTC)
+    _seed_plan(service, now, grid_to_battery=0.5)
+    intent, run, start, age = service.build_battery_control_intent(now)
+    async def watchdog(*args): return True, "ok"
+    monkeypatch.setattr(service, "_watchdog_health", watchdog)
+    report, _ = await service._evaluate_battery_authorization(
+        intent, now=now, interval_start=start, plan_age=age,
+        lease_held=True, shadow=False, source_run_id=run,
+    )
+    assert "solar_possible_legacy_blocked" in report.control_blockers
 
 
 async def test_watchdog_health_requires_ready_and_fresh_ack() -> None:
@@ -519,6 +606,8 @@ async def test_heartbeat_stops_when_control_cycle_is_stale() -> None:
     "trigger_reason,expected_status,expected_result",
     [
         ("wrong_ems_mode", ActionStatus.FAILED, "failed"),
+        ("solar_now_sufficient", ActionStatus.CANCELLED, "cancelled"),
+        ("pv_first_outside_verified_region", ActionStatus.CANCELLED, "cancelled"),
         (
             "site_export_headroom_exhausted",
             ActionStatus.CANCELLED,
@@ -1180,6 +1269,7 @@ async def test_active_monitor_restores_local_on_invalid_or_stale_grid_evidence(
                 ENTITY_GRID_IMPORT_POWER: str(grid_import_kw),
                 ENTITY_GRID_EXPORT_POWER: str(grid_export_kw),
                 ENTITY_PV_POWER: "0",
+                ENTITY_CONSUMED_POWER: "0.3",
                 ENTITY_SOC: "50",
                 ENTITY_EMS_MODE: "Remote EMS",
                 settings.battery_control_remote_ems_switch_entity: "on",
@@ -1468,6 +1558,7 @@ async def test_active_monitor_uses_soc_margin_as_completion_boundary(monkeypatch
                 ENTITY_GRID_IMPORT_POWER: "2.4",
                 ENTITY_GRID_EXPORT_POWER: "0",
                 ENTITY_PV_POWER: "0",
+                ENTITY_CONSUMED_POWER: "0.3",
                 ENTITY_SOC: "99.5",
                 ENTITY_EMS_MODE: "Remote EMS",
                 settings.battery_control_remote_ems_switch_entity: "on",

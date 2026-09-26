@@ -38,6 +38,7 @@ def create_for_interval(session: Session, spec: ActionSpec) -> tuple[BatteryActi
         requested_power_kw=spec.requested_power_kw,
         target_energy_kwh=spec.target_energy_kwh,
         cutoff_soc_pct=spec.cutoff_soc_pct,
+        intent_json=_safe_json({"charge_mode": spec.charge_mode}),
         delivered_energy_kwh=0.0,
         attempt_count=0,
         created_at=utcnow(),

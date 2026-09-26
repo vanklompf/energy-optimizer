@@ -102,6 +102,9 @@ def test_status_empty(client: TestClient) -> None:
     bc = body["battery_control"]
     assert bc["mode"] == "dry_run"
     assert bc["battery_control_enabled"] is False
+    assert bc["charge_strategy"] == "legacy_grid_first"
+    assert bc["pv_first_verified"] is False
+    assert bc["pv_first_night_verified"] is False
     assert bc["effective_state"] == "DRY_RUN"
     assert bc["steady_state"] == "LOCAL_MSC"
     assert bc["active_action"] is None

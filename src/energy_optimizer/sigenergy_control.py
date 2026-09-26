@@ -32,7 +32,6 @@ from .capabilities import (
 )
 from .config import (
     SIGENERGY_DISCHARGE_MODES,
-    SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST,
     SIGENERGY_MODE_STANDBY,
     Settings,
 )
@@ -221,6 +220,17 @@ class SigenergyController:
             )
 
         physical = await self._read_physical()
+        if intent.direction == ControlDirection.CHARGE:
+            from .charge_strategy import charge_mode, charge_strategy_blocker
+
+            blocker = charge_strategy_blocker(
+                self._settings, dt.datetime.now(dt.UTC),
+                pv_kw=physical.pv_power_kw or 0.0, requested_kw=intent.requested_power_kw,
+            )
+            if not blocker and intent.charge_mode != charge_mode(self._settings):
+                blocker = "charge_strategy_missing_or_changed"
+            if blocker:
+                return self._fail(command_id, ControllerState.ARMED_IDLE, blocker, t0)
         if physical.battery_power_kw is None:
             return self._fail(
                 command_id, ControllerState.LOCKOUT, "physical_state_unknown", t0, lockout=True
@@ -315,7 +325,11 @@ class SigenergyController:
         *,
         cancel_event: asyncio.Event | None,
     ) -> SigenergyControlResult:
-        mode = SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST
+        mode = intent.charge_mode
+        if mode is None:
+            return await self._failure_fallback(
+                command_id, "charge_strategy_missing", t0, cancel_event
+            )
         # Recheck live site and shared inverter headroom immediately before the write.
         physical = await self._read_physical()
         if not self._headroom_telemetry_fresh(physical):
@@ -331,6 +345,16 @@ class SigenergyController:
             pv_power_kw=physical.pv_power_kw,
             eta_charge=self._settings.eta_charge,
         )
+        from .charge_strategy import charge_mode, charge_strategy_blocker
+
+        blocker = charge_strategy_blocker(
+            self._settings, dt.datetime.now(dt.UTC),
+            pv_kw=physical.pv_power_kw, requested_kw=charge_limit,
+        )
+        if mode != charge_mode(self._settings):
+            blocker = "charge_strategy_missing_or_changed"
+        if blocker:
+            return await self._failure_fallback(command_id, blocker, t0, cancel_event)
         if charge_limit < self._settings.battery_control_deadband_kw:
             return await self._failure_fallback(
                 command_id, "site_import_headroom_exhausted", t0, cancel_event
@@ -1052,7 +1076,23 @@ class SigenergyController:
             return "battery_charge_below_min"
         if physical.grid_export_kw > deadband:
             return "charge_with_export_contradiction"
-        if intent.expected_grid_direction == "import":
+        source_reason = None
+        if s.battery_control_charge_strategy == "pv_first":
+            from .charge_strategy import charge_observation_reason
+
+            if not self._headroom_telemetry_fresh(physical):
+                return "charge_sources_stale_or_missing"
+            assert physical.load_power_kw is not None and physical.pv_power_kw is not None
+            source_reason = charge_observation_reason(
+                settings=s, requested_kw=commanded_charge_limit_kw,
+                battery_kw=physical.battery_power_kw, load_kw=physical.load_power_kw,
+                pv_kw=physical.pv_power_kw, grid_import_kw=physical.grid_import_kw,
+                grid_export_kw=physical.grid_export_kw,
+                site_limit_kw=self._require_capabilities().grid_import_limit_kw,
+            )
+            if source_reason not in {None, "solar_now_sufficient"}:
+                return source_reason
+        if intent.expected_grid_direction == "import" and source_reason != "solar_now_sufficient":
             if physical.grid_import_kw < deadband and intent.grid_charge:
                 return "expected_import_missing"
             if (
@@ -1082,7 +1122,7 @@ class SigenergyController:
             and abs(physical.charge_limit_kw - commanded_charge_limit_kw) > 0.05
         ):
             return "charge_limit_mismatch"
-        return None
+        return source_reason
 
     async def _verify_discharge_command(
         self,

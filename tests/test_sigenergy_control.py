@@ -192,6 +192,9 @@ def _phys(
 def _settings(**overrides: object) -> Settings:
     base: dict[str, object] = {
         "db": ":memory:",
+        # Unit fixtures represent a verified dark location at the test wall clock.
+        "pv_lat": 0.0,
+        "pv_lon": ((-dt.datetime.now(dt.UTC).hour * 15 + 180) % 360) - 180,
         "battery_capacity_kwh": 18.08,
         "battery_max_charge_kw": 8.8,
         "battery_max_discharge_kw": 9.6,
@@ -242,7 +245,84 @@ def _intent(
         expected_grid_kw_max=2.0,
         expected_financial_value_pln=0.1,
         reason_codes=("grid_charge_arbitrage",),
+        charge_mode="Command Charging (Grid First)" if grid_charge else None,
     )
+
+
+@pytest.mark.asyncio
+async def test_unverified_pv_first_cannot_issue_any_entry_write():
+    s = _settings(battery_control_charge_strategy="pv_first")
+    ha = _armed_ha(s)
+    controller = _controller(ha, FakePhysical([_phys(0.0)]), s)
+    result = await controller.apply_intent(_intent())
+    assert result.control.failure_reason == "pv_first_unverified"
+    assert ha.calls == []
+
+
+@pytest.mark.asyncio
+async def test_verified_pv_first_selects_exact_persisted_mode():
+    s = _settings(battery_control_charge_strategy="pv_first",
+                  battery_control_pv_first_verified=True,
+                  battery_control_pv_first_night_verified=True)
+    ha = _armed_ha(s)
+    physical = FakePhysical([_phys(0), _phys(0), _phys(0),
+                             _phys(0.5, grid_in=0.7, ems_mode="Command Charging (PV First)")])
+    controller = _controller(ha, physical, s)
+    result = await controller.apply_intent(
+        replace(_intent(), charge_mode="Command Charging (PV First)")
+    )
+    assert ("select", "select_option", {"entity_id": s.battery_control_mode_select_entity,
+                                       "option": "Command Charging (PV First)"}) in ha.calls
+    assert not any(c[2].get("option") == "Command Charging (Grid First)" for c in ha.calls)
+    assert result.control.physical_verified
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selected", [None, "Command Charging (Grid First)", "Unknown"])
+async def test_charge_metadata_mismatch_cannot_enable_remote(selected):
+    s = _settings(battery_control_charge_strategy="pv_first",
+                  battery_control_pv_first_verified=True,
+                  battery_control_pv_first_night_verified=True)
+    ha = _armed_ha(s)
+    controller = _controller(ha, FakePhysical([_phys(0)]), s)
+    result = await controller.apply_intent(replace(_intent(), charge_mode=selected))
+    assert result.control.failure_reason == "charge_strategy_missing_or_changed"
+    assert ha.calls == []
+
+
+@pytest.mark.asyncio
+async def test_charge_region_rechecked_after_live_power_clamp(monkeypatch):
+    s = _settings(battery_control_charge_strategy="pv_first",
+                  battery_control_pv_first_verified=True,
+                  battery_control_pv_first_night_verified=True, site_import_limit_kw=11)
+    ha = _armed_ha(s)
+    c = _controller(ha, FakePhysical([_phys(0, load_kw=10, pv_kw=3)]), s)
+    failures = []
+    async def fallback(command_id, reason, *args):
+        failures.append(reason)
+    monkeypatch.setattr(c, "_failure_fallback", fallback)
+    await c._command_charge(replace(_intent(power=8), charge_mode="Command Charging (PV First)"),
+                            "test", 0, cancel_event=None)
+    assert failures == ["pv_first_outside_verified_region"]
+    assert ha.calls == []
+
+
+@pytest.mark.parametrize("pv,grid,expected", [
+    (1, 6, "charge_source_inconsistent"), (3.12, 0, "solar_now_sufficient"),
+])
+def test_initial_pv_first_verification_checks_source_balance(pv, grid, expected):
+    s = _settings(battery_control_charge_strategy="pv_first",
+                  battery_control_pv_first_verified=True)
+    c = _controller(_armed_ha(s), FakePhysical([]), s)
+    now = dt.datetime.now(dt.UTC)
+    mode = "Command Charging (PV First)"
+    physical = _phys(2, load_kw=1, pv_kw=pv, grid_in=grid, ems_mode=mode)
+    reason = c._reject_charge_sample(
+        physical, replace(_intent(power=2), charge_mode=mode, expected_grid_kw_max=11),
+        min_kw=0.5, commanded_mode=mode, commanded_charge_limit_kw=2,
+        command_started_at=now-dt.timedelta(seconds=1),
+    )
+    assert reason == expected
 
 
 def _discharge_intent(*, power=1.0, export=False, cutoff=15.0):
@@ -562,11 +642,14 @@ async def test_daylight_export_shares_inverter_with_pv_despite_house_load() -> N
     assert writes[-1]["value"] == pytest.approx(4.0 / settings.eta_discharge)
 
 
-@pytest.mark.parametrize("house,pv,ac_bound", [(5.0, 0.0, 6.6), (12.0, 1.0, 3.0)])
+@pytest.mark.parametrize("house,pv,ac_bound", [(5.0, 0.0, 6.6), (12.0, 1.0, 2.0)])
 async def test_final_charge_write_uses_independent_live_bounds(
     monkeypatch, house, pv, ac_bound,
 ) -> None:
-    settings = _settings(site_import_limit_kw=14.0, inverter_limit_kw=6.6)
+    settings = _settings(site_import_limit_kw=14.0, inverter_limit_kw=6.6,
+                         battery_control_charge_strategy="pv_first",
+                         battery_control_pv_first_verified=True,
+                         battery_control_pv_first_night_verified=True)
     ha = _armed_ha(settings)
     controller = _stepping_controller(
         ha, FakePhysical([_phys(0.0, load_kw=house, pv_kw=pv)]), settings,
@@ -577,7 +660,8 @@ async def test_final_charge_write_uses_independent_live_bounds(
 
     monkeypatch.setattr(controller, "_verify_charge_command", verified)
     result = await controller._command_charge(
-        _intent(power=8.8), "test", 0.0, cancel_event=None,
+        replace(_intent(power=8.8), charge_mode="Command Charging (PV First)"),
+        "test", 0.0, cancel_event=None,
     )
     assert result.control.commanded_power_kw == pytest.approx(ac_bound * settings.eta_charge)
     assert ha.calls[0][2]["value"] == pytest.approx(ac_bound * settings.eta_charge)

@@ -209,8 +209,10 @@ def charge_command_limit_kw(
         min(
             requested_kw,
             capabilities.battery_max_charge_kw,
-            (capabilities.inverter_ac_limit_kw + pv_power_kw) * eta_charge,
-            (capabilities.site_import_limit_kw - house_demand_kw + pv_power_kw) * eta_charge,
+            # No independently verified instantaneous grid-point clamp exists.
+            # Reserve for complete PV loss, on both bridge and site, before issuing.
+            capabilities.inverter_ac_limit_kw * eta_charge,
+            (capabilities.site_import_limit_kw - house_demand_kw) * eta_charge,
         ),
     )
 

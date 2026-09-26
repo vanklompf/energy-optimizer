@@ -28,7 +28,6 @@ from .capabilities import (
     resolve_capabilities,
 )
 from .config import (
-    SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST,
     SIGENERGY_MODE_STANDBY,
     Settings,
 )
@@ -216,10 +215,12 @@ class Service(BatteryMixin, PlanningMixin):
         current: EquipmentCapabilities | None = None
         if s.ha_token:
             try:
+                from .charge_strategy import charge_mode
+
                 required_modes = frozenset(
                     {
                         SIGENERGY_MODE_STANDBY,
-                        SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST,
+                        charge_mode(s),
                         s.battery_control_export_command_mode,
                         s.battery_control_export_pv_command_mode,
                     }
@@ -1163,6 +1164,11 @@ class Service(BatteryMixin, PlanningMixin):
         s = self.settings
         capabilities = self.effective_capabilities
         return ModeOptimiserParams(
+            charge_strategy=s.battery_control_charge_strategy,
+            pv_first_verified=s.battery_control_pv_first_verified,
+            pv_first_night_verified=s.battery_control_pv_first_night_verified,
+            pv_lat=s.pv_lat,
+            pv_lon=s.pv_lon,
             battery_capacity_kwh=capabilities.battery_capacity_kwh,
             soc_min_kwh=capabilities.battery_capacity_kwh * s.battery_soc_min_pct / 100.0,
             battery_hard_min_kwh=0.0,

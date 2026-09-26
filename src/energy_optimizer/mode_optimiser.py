@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pulp
 
+from .charge_strategy import solar_possible
 from .ev import choose_ev_slot_indices
 from .ev_optimisation import candidate_indices, native_case
 
@@ -97,6 +98,11 @@ class ModeOptimiserParams:
     ev_full_value_pln_kwh: float = 0.7
     ev_early_value_pln_kwh_hour: float = 0.002
     ev_force_charge: bool = False
+    charge_strategy: str = "legacy_grid_first"
+    pv_first_verified: bool = False
+    pv_first_night_verified: bool = False
+    pv_lat: float = 51.9194
+    pv_lon: float = 19.1451
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +172,11 @@ def predict_transition(
     floor = min(soc, params.soc_min_kwh)
     charge = discharge = spill = 0.0
     load = net_demand_kwh + pv_energy_kwh
+    suppressed_pv = 0.0
+    if mode is Mode.GRID_CHARGE and params.charge_strategy == "legacy_grid_first":
+        suppressed_pv = pv_energy_kwh
+        pv_energy_kwh = 0.0
+        net_demand_kwh = load
     import_cap = params.site_import_limit_kw * dt_hours
     output_cap = load + params.site_export_limit_kw * dt_hours
     inverter_cap = (
@@ -202,9 +213,21 @@ def predict_transition(
         )
         bounded_charge = min(
             charge,
-            max(0.0, min(import_cap - net_demand_kwh, inverter_cap + pv_energy_kwh))
+            max(0.0, min(import_cap - load, inverter_cap))
             * params.eta_charge,
         )
+        if params.charge_strategy == "pv_first" and (
+            not params.pv_first_verified
+            or bounded_charge + 1e-6 < (
+                pv_energy_kwh + params.minimum_meter_effect_power_kw * dt_hours
+            ) * params.eta_charge
+            or (pv_energy_kwh <= 0.01 * dt_hours and not params.pv_first_night_verified)
+        ):
+            return predict_transition(
+                soc_start_kwh=soc_start_kwh, net_demand_kwh=net_demand_kwh,
+                pv_energy_kwh=pv_energy_kwh, dt_hours=dt_hours, mode=Mode.LOCAL_MSC,
+                commanded_battery_kwh=0.0, params=params,
+            )
         spill = (charge - bounded_charge) / params.eta_charge
         charge = bounded_charge
         exchange = net_demand_kwh + charge / params.eta_charge
@@ -230,7 +253,7 @@ def predict_transition(
         grid_import_kwh=max(0.0, exchange),
         grid_export_kwh=max(0.0, -exchange),
         spill_kwh=spill,
-        pv_clipped_kwh=pv_clipped,
+        pv_clipped_kwh=pv_clipped + suppressed_pv,
     )
 
 
@@ -313,11 +336,24 @@ def optimise_modes(
             or interval.ev_minimum or interval.ev_opportunistic else 0.0
         )
         has_real_future = any(item.price_is_real for item in intervals[i + 1 :])
+        start = dt.datetime.fromisoformat(interval.interval_start)
+        daylight = solar_possible(start, params.pv_lat, params.pv_lon) or solar_possible(
+            start + dt.timedelta(hours=dt_h), params.pv_lat, params.pv_lon
+        )
+        strategy_allowed = (
+            not daylight and interval.pv_energy_kwh <= 0.01 * dt_h
+            if params.charge_strategy == "legacy_grid_first"
+            else params.charge_strategy == "pv_first" and params.pv_first_verified
+            and (interval.pv_energy_kwh > 0.01 * dt_h or params.pv_first_night_verified)
+        )
         can_grid_charge = (
+            strategy_allowed
+            and
             params.grid_charge_enabled
             and interval.price_is_real
             and has_real_future
-            and interval.pv_energy_kwh <= interval.load_energy_kwh + ev_load + 1e-9
+            and (params.charge_strategy == "pv_first"
+                 or interval.pv_energy_kwh <= interval.load_energy_kwh + ev_load + 1e-9)
         )
         can_export = params.export_enabled and interval.price_is_real
         soc.append(
@@ -470,7 +506,9 @@ def optimise_modes(
 
         # PV and battery share the signed AC bridge, not the site's meter cap.
         raw_output = (
-            interval.pv_energy_kwh
+            interval.pv_energy_kwh * (
+                1 - grid_charge_mode[i] if params.charge_strategy == "legacy_grid_first" else 1
+            )
             - (local_charge[i] + grid_charge[i]) / params.eta_charge
             + (local_discharge[i] + export_discharge[i]) * params.eta_discharge
         )
@@ -505,8 +543,23 @@ def optimise_modes(
             grid_import[i]
             >= params.minimum_meter_effect_power_kw * dt_h * grid_charge_mode[i]
         )
-        if interval.pv_energy_kwh > interval.load_energy_kwh + 1e-9:
+        if (params.charge_strategy != "pv_first"
+                and interval.pv_energy_kwh > interval.load_energy_kwh + 1e-9):
             problem += grid_charge_mode[i] <= ev_on
+
+        # Reserve full no-PV headroom: no independently verified global import clamp.
+        problem += grid_charge[i] / params.eta_charge <= (
+            params.site_import_limit_kw * dt_h - load + big_m * (1 - grid_charge_mode[i])
+        )
+        if params.inverter_limit_kw is not None:
+            problem += grid_charge[i] <= (
+                params.inverter_limit_kw * dt_h * params.eta_charge
+            )
+        if params.charge_strategy == "pv_first":
+            # Only the characterized PV-below-target region. Excess/low target stays MSC.
+            problem += grid_charge[i] >= (
+                interval.pv_energy_kwh + params.minimum_meter_effect_power_kw * dt_h
+            ) * params.eta_charge * grid_charge_mode[i]
 
         # Export command energy is total battery-side discharge. It first supplies net
         # site demand, then produces meter export, matching the physical controller.

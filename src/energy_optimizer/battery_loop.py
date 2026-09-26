@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import json
 import logging
 import math
 import time
@@ -30,9 +31,10 @@ from .capabilities import (
     charge_command_limit_kw,
     export_command_limit_kw,
 )
-from .config import SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST, Settings
+from .config import Settings
 from .ha_client import (
     ENTITY_BATTERY_POWER,
+    ENTITY_CONSUMED_POWER,
     ENTITY_EMS_MODE,
     ENTITY_GRID_EXPORT_POWER,
     ENTITY_GRID_IMPORT_POWER,
@@ -255,6 +257,7 @@ class BatteryMixin:
                 / 3600.0
             ),
             cutoff_soc_pct=intent.cutoff_soc_pct,
+            charge_mode=intent.charge_mode,
         )
         with self.store.session() as session:
             action, created = create_for_interval(session, spec)
@@ -283,6 +286,26 @@ class BatteryMixin:
             if action is None:
                 return {"result": "action_missing"}
             status = ActionStatus(action.status)
+        if (status in {ActionStatus.QUEUED, ActionStatus.ACTIVE}
+                and action.kind == "GRID_CHARGE" and now < _aware(action.interval_end)):
+            from .charge_strategy import charge_mode, charge_strategy_blocker
+
+            selected = self._intent_from_action(action).charge_mode
+            blocker = (
+                "charge_strategy_missing_or_changed"
+                if selected != charge_mode(self.settings)
+                else charge_strategy_blocker(
+                    self.settings, now, pv_kw=0.0, requested_kw=action.requested_power_kw
+                ) if self.settings.battery_control_charge_strategy == "legacy_grid_first"
+                else "pv_first_unverified" if not self.settings.battery_control_pv_first_verified
+                else None
+            )
+            if blocker:
+                if status is ActionStatus.QUEUED:
+                    return self._cancel_queued_action(action_id, blocker)
+                return await self._restore_action(
+                    action_id, ActionStatus.CANCELLED, blocker, lease_lost
+                )
         if status is ActionStatus.QUEUED:
             if now >= _aware(action.interval_end):
                 return self._cancel_queued_action(action_id, "expired_before_start")
@@ -346,6 +369,7 @@ class BatteryMixin:
                     action_id,
                     intent={
                         "kind": "GRID_CHARGE" if intent.grid_charge else "EXPORT",
+                        "charge_mode": intent.charge_mode,
                         "requested_power_kw": intent.requested_power_kw,
                         "target_energy_kwh": target_energy_kwh,
                         "cutoff_soc_pct": intent.cutoff_soc_pct,
@@ -390,6 +414,7 @@ class BatteryMixin:
                 action_id,
                 intent={
                     "kind": "GRID_CHARGE" if intent.grid_charge else "EXPORT",
+                        "charge_mode": intent.charge_mode,
                     "requested_power_kw": intent.requested_power_kw,
                     "target_energy_kwh": target_energy_kwh,
                     "cutoff_soc_pct": intent.cutoff_soc_pct,
@@ -457,7 +482,10 @@ class BatteryMixin:
         if outcome.trigger_failure_reason is not None:
             terminal = (
                 ActionStatus.CANCELLED
-                if outcome.trigger_failure_reason == "site_export_headroom_exhausted"
+                if outcome.trigger_failure_reason in {
+                    "site_export_headroom_exhausted", "solar_now_sufficient",
+                    "pv_first_outside_verified_region", "solar_possible_legacy_blocked",
+                }
                 else ActionStatus.FAILED
             )
             return await self._restore_action(
@@ -560,6 +588,7 @@ class BatteryMixin:
                 states = await ha.get_states(
                     [
                         ENTITY_BATTERY_POWER,
+                        *([ENTITY_CONSUMED_POWER] if kind is ActionKind.GRID_CHARGE else []),
                         ENTITY_GRID_IMPORT_POWER,
                         ENTITY_GRID_EXPORT_POWER,
                         ENTITY_PV_POWER,
@@ -594,7 +623,7 @@ class BatteryMixin:
         remote = states.get(self.settings.battery_control_remote_ems_switch_entity)
         mode = states.get(self.settings.battery_control_mode_select_entity)
         expected_modes = (
-            {SIGENERGY_MODE_COMMAND_CHARGING_GRID_FIRST}
+            {self._intent_from_action(action).charge_mode}
             if kind is ActionKind.GRID_CHARGE
             else {
                 self.settings.battery_control_export_command_mode,
@@ -718,6 +747,56 @@ class BatteryMixin:
                 <= self.settings.battery_control_max_telemetry_age_seconds
             )
         )
+        if kind is ActionKind.GRID_CHARGE:
+            from .charge_strategy import charge_observation_reason, charge_strategy_blocker
+
+            load_state = states.get(ENTITY_CONSUMED_POWER)
+            load = _float_state(load_state)
+            # HA can report unchanged powers without changing last_updated.
+            # Only independently dark legacy operation may accept unreported zero PV;
+            # fresh load evidence remains mandatory even in that narrow exception.
+            pinned_dark_pv = (
+                self.settings.battery_control_charge_strategy == "legacy_grid_first"
+                and pv == 0.0
+                and charge_strategy_blocker(
+                    self.settings, checked_at, pv_kw=pv,
+                    requested_kw=action.requested_power_kw,
+                ) is None
+            )
+            fresh_sources = all(
+                state is not None and _state_age_seconds(
+                    state, checked_at, use_last_reported=True
+                ) <= self.settings.battery_control_max_telemetry_age_seconds
+                for state in (
+                    load_state,
+                    *([] if pinned_dark_pv else [pv_state]),
+                    *([states.get(ENTITY_GRID_IMPORT_POWER), grid_export_state]
+                      if self.settings.battery_control_charge_strategy == "pv_first" else []),
+                )
+            )
+            if not fresh_sources or load is None or pv is None:
+                return await self._restore_action(
+                    action_id, ActionStatus.FAILED, "charge_sources_stale_or_missing", lease_lost
+                )
+            charge_reason = charge_observation_reason(
+                settings=self.settings, requested_kw=action.requested_power_kw,
+                battery_kw=batt, load_kw=load, pv_kw=pv, grid_import_kw=grid_import,
+                grid_export_kw=grid_export, site_limit_kw=capabilities.grid_import_limit_kw,
+            )
+            if charge_reason is None:
+                charge_reason = charge_strategy_blocker(
+                    self.settings, checked_at, pv_kw=pv, requested_kw=action.requested_power_kw
+                )
+            if charge_reason:
+                # One durable action per interval prevents solar-driven re-entry/flapping.
+                economic_exit = charge_reason in {
+                    "solar_now_sufficient", "pv_first_outside_verified_region",
+                    "solar_possible_legacy_blocked",
+                }
+                return await self._restore_action(
+                    action_id, ActionStatus.CANCELLED if economic_exit else ActionStatus.FAILED,
+                    charge_reason, lease_lost,
+                )
         saturation_telemetry_fresh = (
             grid_export_state is not None
             and pv_state is not None
@@ -1035,7 +1114,17 @@ class BatteryMixin:
 
     def _intent_from_action(self, action: BatteryActionRow) -> BatteryControlIntent:
         kind = ActionKind(action.kind)
+        # Corrupt or pre-strategy metadata grants no charge-mode authority. Resume
+        # then cancels queued actions or runs the normal OFF-only restore for active ones.
+        try:
+            metadata = json.loads(action.intent_json or "{}")
+        except (ValueError, TypeError):
+            metadata = {}
+        selected_mode = metadata.get("charge_mode") if isinstance(metadata, dict) else None
+        if not isinstance(selected_mode, str):
+            selected_mode = None
         return BatteryControlIntent(
+            charge_mode=selected_mode,
             source_run_id=action.source_run_id,
             interval_start=_aware(action.interval_start),
             direction=(
@@ -1357,6 +1446,19 @@ class BatteryMixin:
         blockers: list[str] = []
         blockers.extend(self.capability_control_blockers)
         s = self.settings
+        if intent.grid_charge:
+            from .charge_strategy import charge_mode, charge_strategy_blocker
+
+            if intent.charge_mode != charge_mode(s):
+                blockers.append("charge_strategy_missing_or_changed")
+            if s.battery_control_charge_strategy == "legacy_grid_first":
+                strategy_reason = charge_strategy_blocker(
+                    s, now, pv_kw=0.0, requested_kw=intent.requested_power_kw
+                )
+                if strategy_reason:
+                    blockers.append(strategy_reason)
+            elif not s.battery_control_pv_first_verified:
+                blockers.append("pv_first_unverified")
         if s.mode != "control":
             blockers.append("mode_not_control")
         if not s.battery_control_enabled:

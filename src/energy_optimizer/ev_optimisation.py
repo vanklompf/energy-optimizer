@@ -62,7 +62,7 @@ def native_case(
         problem += output >= cap - big_m * (1 - clipping + absent)
     else:
         problem += clipped <= pv * absent
-    if pv > load + 1e-9:
+    if params.charge_strategy != "pv_first" and pv > load + 1e-9:
         problem += grid_charge_mode <= absent
 
     upper = min(params.battery_capacity_kwh, params.soc_max_kwh)

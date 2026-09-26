@@ -22,6 +22,8 @@ from energy_optimizer.mode_optimiser import (
 
 def params(**overrides: object) -> ModeOptimiserParams:
     values: dict[str, object] = {
+        "pv_lat": 0.0,
+        "pv_lon": 0.0,
         "battery_capacity_kwh": 10.0,
         "soc_min_kwh": 2.0,
         "battery_hard_min_kwh": 0.0,
@@ -50,6 +52,55 @@ def interval(index: int, **overrides: object) -> ModeIntervalInput:
     }
     values.update(overrides)
     return ModeIntervalInput(**values)  # type: ignore[arg-type]
+
+
+def test_legacy_never_plans_daylight_charge_when_pv_was_suppressed():
+    result = optimise_modes([
+        interval(12, buy_price=-1, pv_energy_kwh=0),
+        interval(13, load_energy_kwh=4, buy_price=5),
+    ], 2, params(export_enabled=False))
+    assert result.status == "optimal"
+    assert result.steps[0].mode is Mode.LOCAL_MSC
+
+
+def test_legacy_transition_does_not_credit_suppressed_pv():
+    result = predict_transition(
+        soc_start_kwh=2, net_demand_kwh=1, pv_energy_kwh=1,
+        dt_hours=1, mode=Mode.GRID_CHARGE, commanded_battery_kwh=2,
+        params=params(),
+    )
+    assert result.grid_import_kwh == pytest.approx(2 + 2 / math.sqrt(0.9))
+    assert result.pv_clipped_kwh == pytest.approx(1)
+
+
+def test_verified_pv_first_mixed_sources_obey_conservative_import_headroom():
+    p = params(charge_strategy="pv_first", pv_first_verified=True,
+               site_import_limit_kw=5, inverter_limit_kw=4, export_enabled=False)
+    result = optimise_modes([
+        interval(12, pv_energy_kwh=2, load_energy_kwh=1, buy_price=-1),
+        interval(13, load_energy_kwh=4, buy_price=5),
+    ], 2, p)
+    assert result.status == "optimal"
+    first = result.steps[0]
+    assert first.mode is Mode.GRID_CHARGE
+    assert first.commanded_battery_kwh <= 4 * p.eta_charge + 1e-6
+    replay = predict_transition(soc_start_kwh=2, net_demand_kwh=-1, pv_energy_kwh=2,
+                                dt_hours=1, mode=first.mode,
+                                commanded_battery_kwh=first.commanded_battery_kwh, params=p)
+    assert replay.grid_import_kwh == pytest.approx(first.grid_import_kwh)
+    assert first.commanded_battery_kwh > 2 * p.eta_charge
+
+
+@pytest.mark.parametrize("verified,soc,pv", [(False, 2, 1), (True, 9.7, 2), (True, 2, 8)])
+def test_pv_first_replay_uses_native_outside_verified_region(verified, soc, pv):
+    p = params(charge_strategy="pv_first", pv_first_verified=verified)
+    actual = predict_transition(soc_start_kwh=soc, net_demand_kwh=1-pv,
+                                pv_energy_kwh=pv, dt_hours=1, mode=Mode.GRID_CHARGE,
+                                commanded_battery_kwh=2, params=p)
+    native = predict_transition(soc_start_kwh=soc, net_demand_kwh=1-pv,
+                                pv_energy_kwh=pv, dt_hours=1, mode=Mode.LOCAL_MSC,
+                                commanded_battery_kwh=0, params=p)
+    assert actual == native
 
 
 def test_native_transition_charges_surplus_and_exports_remainder() -> None:
@@ -577,9 +628,10 @@ def test_independent_limits_native_matches_simulation(soc_start, load, pv, sell)
 
 
 @pytest.mark.parametrize("load,pv,expected_ac", [(0.0, 0.0, 6.6), (10.0, 0.0, 4.0),
-                                                  (10.0, 2.0, 6.0), (2.0, 2.0, 8.6)])
+                                                  (10.0, 2.0, 4.0), (2.0, 2.0, 6.6)])
 def test_grid_charge_has_independent_site_and_inverter_headroom(load, pv, expected_ac) -> None:
     p = params(
+        charge_strategy="pv_first", pv_first_verified=True, pv_first_night_verified=True,
         battery_capacity_kwh=30.0, soc_max_kwh=30.0, max_charge_kw=20.0,
         site_import_limit_kw=14.0, site_export_limit_kw=6.6, inverter_limit_kw=6.6,
     )

@@ -20,6 +20,9 @@ from ha_emulator import EmulatedHa, EmulatedPhysical, ha_state, phys
 def _settings(**overrides) -> Settings:
     data = dict(
         db=":memory:",
+        # Synthetic dark site: integration fixtures must not depend on wall-clock daylight.
+        pv_lat=0.0,
+        pv_lon=((-dt.datetime.now(dt.UTC).hour * 15 + 180) % 360) - 180,
         mqtt_enabled=False,
         mode="dry_run",
         ha_token="token",
@@ -71,6 +74,7 @@ def _intent(
         expected_grid_kw_max=11.0 if grid_charge else None,
         expected_financial_value_pln=0.1,
         reason_codes=("test",),
+        charge_mode="Command Charging (Grid First)" if grid_charge else None,
     )
 
 

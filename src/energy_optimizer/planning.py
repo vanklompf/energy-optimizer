@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -15,7 +16,17 @@ from .forecast.load import LoadForecaster, LoadSample
 from .forecast.pv import CORRECTION_MAX, CORRECTION_MIN, PvForecaster
 from .ha_client import HaState
 from .mode_optimiser import ModeIntervalInput
-from .store import EvTelemetry, Forecast, Price, PstrykMeterInterval, Run, Store, Telemetry
+from .store import (
+    BatteryActionRow,
+    BatteryCommandEvent,
+    EvTelemetry,
+    Forecast,
+    Price,
+    PstrykMeterInterval,
+    Run,
+    Store,
+    Telemetry,
+)
 from .telemetry_energy import complete_ev_hourly_energy, complete_hourly_energy
 
 LOAD_LOOKBACK_DAYS = 28
@@ -164,7 +175,7 @@ class PlanningMixin:
 
     def _pv_correction_ratio(self, now: dt.datetime) -> float:
         """Compare measured PV with the latest forecast made before each completed hour."""
-        end = _aware(now).replace(minute=0, second=0, microsecond=0)
+        end = _aware(now).astimezone(dt.UTC).replace(minute=0, second=0, microsecond=0)
         start = end - dt.timedelta(days=PV_CALIBRATION_LOOKBACK_DAYS)
         with self.store.session() as session:
             forecasts = (
@@ -192,22 +203,109 @@ class PlanningMixin:
                 .all()
             )
 
-        latest_by_hour: dict[dt.datetime, float] = {}
-        for row in forecasts:
-            hour = _aware(row.interval_start).replace(minute=0, second=0, microsecond=0)
-            latest_by_hour.setdefault(hour, row.value)
+            actions = session.scalars(
+                select(BatteryActionRow).where(BatteryActionRow.interval_start < end)
+            ).all()
+            events = session.scalars(
+                select(BatteryCommandEvent).where(BatteryCommandEvent.created_at < end)
+            ).all()
 
+        # The planned interval end is not proof that Remote EMS was restored.
+        # Include entry and restoration, even if either overlaps only part of an hour.
+        terminal_states = {"COMPLETED", "CANCELLED", "FAILED", "ABORTED"}
+        verified_restores = [
+            _aware(row.terminal_at)
+            for row in actions
+            if row.terminal_at and row.observed_state == "LOCAL_MSC"
+            and row.status in terminal_states
+        ]
+        for event in events:
+            if event.phase != "RESTORE" or event.observed_state != "LOCAL_MSC":
+                continue
+            try:
+                physical = json.loads(event.physical_json or "null")
+            except (ValueError, TypeError):
+                continue
+            if isinstance(physical, dict) and physical.get("verified") is True:
+                verified_restores.append(_aware(event.created_at))
+        control_windows = []
+        for row in actions:
+            if not (
+                row.started_at or row.active_at or row.restore_started_at or row.attempt_count
+                or row.status in {"STARTING", "ACTIVE", "RESTORING_LOCAL", "RECOVERY_REQUIRED"}
+            ):
+                continue  # Queued/blocked/skipped plans did not command the plant.
+            entered = _aware(row.started_at or row.interval_start)
+            restored = min((ts for ts in verified_restores if ts > entered), default=end)
+            if (
+                row.terminal_at
+                and row.observed_state == "LOCAL_MSC"
+                and row.status in terminal_states
+                and _aware(row.terminal_at) > entered
+            ):
+                restored = _aware(row.terminal_at)
+            control_windows.append((entered, restored))
+        action_ids = {row.action_id for row in actions}
+        for event in events:
+            if event.phase != "ENTRY" or event.action_id in action_ids:
+                continue
+            entered = _aware(event.created_at) - dt.timedelta(
+                milliseconds=max(0.0, event.latency_ms or 0.0)
+            )
+            restored = min((ts for ts in verified_restores if ts > entered), default=end)
+            control_windows.append((entered, restored))
+        latest_by_hour: dict[dt.datetime, float] = {}
+        for forecast_row in forecasts:
+            hour = _aware(forecast_row.interval_start).replace(minute=0, second=0, microsecond=0)
+            latest_by_hour.setdefault(hour, forecast_row.value)
+
+        telemetry_exclusions: set[dt.datetime] = set()
+        for telemetry_row in telemetry:
+            mode = (telemetry_row.ems_mode or "").casefold()
+            # Mode-limited operation is not a weather observation. A nearly full
+            # battery also makes unobserved local clipping plausible; omit rather
+            # than invent the generation which would have been available.
+            if mode.startswith("command ") or mode == "standby" or (
+                telemetry_row.soc_pct is not None and telemetry_row.soc_pct >= 98.0
+            ):
+                telemetry_exclusions.add(
+                    _aware(telemetry_row.ts).replace(minute=0, second=0, microsecond=0)
+                )
         actual_by_hour = complete_hourly_energy(telemetry)
-        samples = [
-            (hour, forecast, actual_by_hour[hour]["pv"])
-            for hour, forecast in latest_by_hour.items()
-            if forecast >= PV_CALIBRATION_MIN_HOURLY_KWH and hour in actual_by_hour
-        ][-PV_CALIBRATION_MAX_HOURS:]
+        candidates = {
+            hour: forecast for hour, forecast in latest_by_hour.items()
+            if forecast >= PV_CALIBRATION_MIN_HOURLY_KWH
+        }
+        excluded = {"incomplete_telemetry": 0, "control_overlap": 0, "telemetry_constraint": 0}
+        clean = []
+        for hour, forecast in sorted(candidates.items()):
+            if hour not in actual_by_hour:
+                excluded["incomplete_telemetry"] += 1
+            elif any(
+                entered < hour + dt.timedelta(hours=1) and restored > hour
+                for entered, restored in control_windows
+            ):
+                excluded["control_overlap"] += 1
+            elif hour in telemetry_exclusions:
+                excluded["telemetry_constraint"] += 1
+            else:
+                clean.append((hour, forecast, actual_by_hour[hour]["pv"]))
+        samples = clean[-PV_CALIBRATION_MAX_HOURS:]
         forecast_total = sum(forecast for _, forecast, _ in samples)
-        if (
-            len(samples) < PV_CALIBRATION_MIN_HOURS
-            or forecast_total < PV_CALIBRATION_MIN_TOTAL_KWH
-        ):
+        sufficient = (
+            len(samples) >= PV_CALIBRATION_MIN_HOURS
+            and forecast_total >= PV_CALIBRATION_MIN_TOTAL_KWH
+        )
+        self.pv_calibration_diagnostics = {
+            "status": "ok" if sufficient else "insufficient_clean_evidence",
+            "daylight_forecast_hours": len(candidates),
+            "clean_hours": len(clean),
+            "selected_hours": len(samples),
+            "excluded_hours": excluded,
+            "clean_coverage_ratio": len(clean) / len(candidates) if candidates else 0.0,
+        }
+        logger.info("PV calibration coverage: %s", self.pv_calibration_diagnostics)
+        if not sufficient:
             return 1.0
 
         actual_total = sum(actual for _, _, actual in samples)
