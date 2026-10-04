@@ -206,3 +206,30 @@ test("blocked plans and relay recovery surface warnings instead of an active opt
   assert.match(html, /EV charging: relay retry backoff/);
   assert.doesNotMatch(html, /Optimizer active/);
 });
+
+test("recovered action errors remain historical and provider failures stay operation-specific", () => {
+  const html = renderDashboard({
+    battery_control: {
+      effective_state: "LOCAL_MSC", lockout: {}, watchdog_healthy: true,
+      watchdog_age_seconds: 0, heartbeat_expiry_seconds: 120,
+      current_failure: null,
+      last_action: { result: "completed", failure_reason: "neutral_timeout", failure_scope: "historical" },
+      latest_verified_recovery: { verified_at: "2026-09-12T11:59:00Z" },
+    },
+    providers: {
+      pstryk_prices: { refresh_state: "succeeded", recovered_at: "2026-09-12T11:59:00Z" },
+      pstryk_meter: { refresh_state: "failed", last_error: "http_503" },
+    },
+  });
+  assert.match(html, /Historical failure: Neutral timeout/);
+  assert.match(html, /Last verified recovery/);
+  assert.match(html, /Pstryk meter refresh failed/);
+  assert.doesNotMatch(html, /Current battery failure|Pstryk prices refresh failed/);
+  assert.match(html, /Optimizer active/);
+});
+
+test("shortened first plan interval ends at its actual boundary", () => {
+  const step = { interval_start: "2026-10-02T07:22:56Z", dt_hours: 424 / 3600,
+    mode: "GRID_CHARGE", soc_pct_end: 50 };
+  assert.equal(planHelpers.endTime(step), Date.parse("2026-10-02T07:30:00Z"));
+});

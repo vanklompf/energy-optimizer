@@ -143,6 +143,9 @@ class Service(BatteryMixin, PlanningMixin):
         self.discovered_capabilities: EquipmentCapabilities | None = None
         self.accepted_capabilities = self._load_accepted_capabilities()
         self.capability_discovery_error: str | None = None
+        self._capability_discovery_at: dt.datetime | None = None
+        self._last_capability_error: str | None = None
+        self._last_capability_error_at: dt.datetime | None = None
         self.capability_drift = False
         self._capability_resolution = self._resolve_capabilities(self.accepted_capabilities)
         self._record_site_configuration()
@@ -253,6 +256,10 @@ class Service(BatteryMixin, PlanningMixin):
 
         selected = self.accepted_capabilities
         self._capability_resolution = self._resolve_capabilities(selected)
+        self._capability_discovery_at = utcnow()
+        if self.capability_discovery_error:
+            self._last_capability_error = self.capability_discovery_error
+            self._last_capability_error_at = self._capability_discovery_at
         return self.capability_status()
 
     def capability_status(self) -> dict[str, object]:
@@ -294,6 +301,20 @@ class Service(BatteryMixin, PlanningMixin):
             ),
             "errors": list(self._capability_resolution.errors),
             "discovery_error": self.capability_discovery_error,
+            "discovery_observed_at": (
+                self._capability_discovery_at.isoformat() if self._capability_discovery_at else None
+            ),
+            "last_discovery_error": self._last_capability_error,
+            "last_discovery_error_at": (
+                self._last_capability_error_at.isoformat()
+                if self._last_capability_error_at else None
+            ),
+            "evidence_source": (
+                "accepted_cache" if self.accepted_capabilities is not None
+                and (self.discovered_capabilities is None or not self.discovered_capabilities.valid)
+                else "discovery" if self.accepted_capabilities is not None
+                else "configured_fallback"
+            ),
             "drift": self.capability_drift,
             "control_blockers": self.capability_control_blockers,
         }

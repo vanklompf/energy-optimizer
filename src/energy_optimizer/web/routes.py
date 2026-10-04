@@ -7,7 +7,7 @@ import inspect
 import json
 
 from fastapi import APIRouter, HTTPException, Request
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from ..config import Settings
 from ..control_store import (
@@ -76,6 +76,14 @@ async def _battery_control_status(request: Request, now: dt.datetime) -> dict:
         last_verified = next(
             (row for row in verified_candidates if _physical_verified(row)), None
         )
+        restores = select(BatteryCommandEvent).where(BatteryCommandEvent.phase == "RESTORE")
+        latest_restore = session.scalar(restores.order_by(
+            BatteryCommandEvent.created_at.desc(), BatteryCommandEvent.event_id.desc(),
+        ).limit(1))
+        latest_recovery = session.scalar(restores.where(
+            func.json_extract(BatteryCommandEvent.physical_json, "$.verified") == 1,
+        ).order_by(BatteryCommandEvent.created_at.desc(),
+                   BatteryCommandEvent.event_id.desc()).limit(1))
 
     lease_expires = _aware(lease.expires_at) if lease is not None else None
     lease_held = bool(
@@ -145,6 +153,18 @@ async def _battery_control_status(request: Request, now: dt.datetime) -> dict:
         "pv_first_night_verified": settings.battery_control_pv_first_night_verified,
         "effective_state": effective,
         "controller_state": state.state,
+        "current_failure": (
+            {"reason": state.lockout_reason or (
+                latest_restore.error_code if latest_restore else "local_recovery_unverified"
+            ), "observed_at": _iso(state.updated_at),
+             "action_id": latest_restore.action_id if latest_restore else None}
+            if state.state == "RECOVERY_REQUIRED" or lockout_active else None
+        ),
+        "latest_verified_recovery": (
+            {"event_id": latest_recovery.event_id, "action_id": latest_recovery.action_id,
+             "verified_at": _iso(latest_recovery.created_at), "scope": "historical_recovery"}
+            if latest_recovery else None
+        ),
         "lease": {
             "held": lease_held,
             "owner_id": lease.owner_id if lease else None,
@@ -263,6 +283,10 @@ def _action_dict(action: BatteryActionRow | None) -> dict | None:
         "attempt_count": action.attempt_count,
         "reason": action.reason,
         "failure_reason": action.failure_reason,
+        "current_failure_reason": (
+            action.failure_reason if action.status == "RECOVERY_REQUIRED" else None
+        ),
+        "failure_scope": "historical" if action.status != "RECOVERY_REQUIRED" else "current",
         "terminal_at": _iso(action.terminal_at),
     }
 
@@ -320,6 +344,10 @@ async def get_status(request: Request) -> dict:
         ),
         "battery_control": await _battery_control_status(request, now),
         "capabilities": request.app.state.service.capability_status(),
+        "providers": provider_health(
+            store, now, price_horizon_hours=settings.optimise_horizon_hours,
+            minimum_price_hours=settings.optimise_min_price_hours,
+        ),
     }
 
 

@@ -88,6 +88,8 @@ export interface RunSafety {
   control_authorized: boolean;
   control_blockers: string[];
   forecast_diagnostics?: { load?: LoadForecastDiagnostics };
+  authorization_context?: "planning_only";
+  live_authorization?: { state: "not_evaluated"; lease: "not_evaluated"; watchdog: "not_evaluated" };
 }
 
 export interface StatusResponse {
@@ -103,6 +105,22 @@ export interface StatusResponse {
   ev_control: EvControl;
   battery_control: BatteryControlStatus;
   capabilities: CapabilityStatus;
+  providers?: Record<string, ProviderStatus>;
+}
+
+export interface ProviderStatus {
+  refresh_state: "unknown" | "failed" | "succeeded";
+  last_attempt?: string;
+  last_success?: string;
+  last_error?: string | null;
+  failure_started_at?: string;
+  recovered_at?: string;
+  planning_coverage?: {
+    contiguous_hours: number;
+    requested_hours: number;
+    minimum_covered: boolean;
+    complete: boolean;
+  };
 }
 
 export interface CapabilityStatus {
@@ -119,6 +137,10 @@ export interface CapabilityStatus {
     grid_export_limit_kw: number;
   } | null;
   discovery_error: string | null;
+  discovery_observed_at?: string | null;
+  last_discovery_error?: string | null;
+  last_discovery_error_at?: string | null;
+  evidence_source?: string;
   drift: boolean;
   errors: string[];
   control_blockers: string[];
@@ -138,6 +160,8 @@ export interface BatteryControlAction {
   error_code: string | null;
   latency_ms: number | null;
   physical_verification: Record<string, unknown> | null;
+  failure_reason?: string | null;
+  failure_scope?: "historical" | "current";
 }
 
 export interface ActiveBatteryAction {
@@ -162,6 +186,8 @@ export interface BatteryControlStatus {
   grid_charge_enabled: boolean;
   effective_state: string;
   controller_state: string;
+  current_failure?: { reason: string; observed_at: string; action_id: string | null } | null;
+  latest_verified_recovery?: { verified_at: string; action_id: string | null; scope: string } | null;
   lease: {
     held: boolean;
     owner_id: string | null;
@@ -224,6 +250,9 @@ export interface EvControl {
     current_deficit_stored_kwh: number | null;
     shortfall_minutes: number;
     soc_trajectory: { interval_end: string; soc_pct: number }[];
+    expected_connection_at?: string | null;
+    availability_assumption?: string;
+    available?: boolean;
   } | null;
   relay_settle_seconds: number;
   relay_verify_interval_seconds: number;

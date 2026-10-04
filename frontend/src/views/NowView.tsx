@@ -72,6 +72,12 @@ export default function NowView() {
   if (run && run.status !== "ok") alerts.push(`Plan ${readable(run.status).toLowerCase()}: ${run.reason ?? "See plan details."}`);
   alerts.push(...(run?.safety?.warnings ?? []), ...(run?.safety?.blockers ?? []));
   if (data?.control_enabled) alerts.push(...(data.capabilities.control_blockers ?? []));
+  if (bc?.current_failure) alerts.push(`Current battery failure: ${readable(bc.current_failure.reason)}.`);
+  for (const [operation, provider] of Object.entries(data?.providers ?? {})) {
+    if (provider.refresh_state === "failed") alerts.push(
+      `${readable(operation)} refresh failed${provider.last_attempt ? ` at ${dateTime(provider.last_attempt)}` : ""}: ${readable(provider.last_error)}.${provider.planning_coverage?.minimum_covered ? " Cached prices still cover the planning minimum." : ""}`
+    );
+  }
   if (ec?.commitment && ec.commitment.shortfall_minutes > 0) alerts.push(`EV readiness target has a planned shortfall of ${Math.round(ec.commitment.shortfall_minutes)} minutes.`);
   const planMatches = Boolean(plan.data?.run && run && plan.data.run.run_id === run.run_id);
   const optimizerPaused = data?.control_enabled && (
@@ -152,7 +158,7 @@ export default function NowView() {
                 <p className="muted">
                   {ev?.soc_pct != null && !ev.stale && ev.age_seconds <= ev.max_age_seconds && ev.soc_pct >= ec.minimum_target_soc_pct
                     ? "Readiness target met"
-                    : ec.commitment?.ready_at ? `Expected ready ${dateTime(ec.commitment.ready_at)}`
+                    : ec.commitment?.ready_at ? `${ec.commitment.expected_connection_at ? "Conditionally ready" : "Expected ready"} ${dateTime(ec.commitment.ready_at)}`
                     : `Readiness target ${fmt(ec.minimum_target_soc_pct, 0)}%`}
                 </p>
                 <details>
@@ -168,8 +174,12 @@ export default function NowView() {
                     </div>
                     <div><dt>Planned end level</dt><dd>{fmt(ec.commitment?.soc_trajectory.at(-1)?.soc_pct, 0)}%</dd></div>
                     <div><dt>Charging control</dt><dd>{ec.enabled ? "Automatic" : "Disabled"}</dd></div>
+                    {ec.commitment?.expected_connection_at && (
+                      <div><dt>Assumed return</dt><dd>{dateTime(ec.commitment.expected_connection_at)}</dd></div>
+                    )}
                   </dl>
                   <p className="muted">{ec.reason}</p>
+                  {ec.commitment?.expected_connection_at && <p className="muted">Forecast charging and readiness depend on the vehicle returning; planned energy is not delivered charge.</p>}
                 </details>
               </>
             )}
@@ -210,6 +220,7 @@ export default function NowView() {
                   <div><dt>Horizon</dt><dd>{fmt(run.horizon_hours, 0)} hours</dd></div>
                   <div><dt>Published price coverage</dt><dd>{fmt(run.known_price_hours, 0)} / {fmt(run.horizon_hours, 0)} hours</dd></div>
                   <div><dt>Optimization objective</dt><dd>{fmt(run.objective_pln, 2)} PLN</dd></div>
+                  {run.safety?.authorization_context && <div><dt>Authorization snapshot</dt><dd>Planning only; live lease and watchdog not evaluated here.</dd></div>}
                 </dl>
                 <p className="muted">The objective includes model costs and stored-energy value; it is not a bill estimate.</p>
                 {run.reason && <p className="muted">{run.reason}</p>}
@@ -235,9 +246,20 @@ export default function NowView() {
             {bc.last_action && (
               <div>
                 <dt>Last action result</dt>
-                <dd>{readable(bc.last_action.result)}{bc.last_action.error_code && `: ${readable(bc.last_action.error_code)}`}</dd>
+                <dd>{readable(bc.last_action.result)}{bc.last_action.failure_reason && ` · ${bc.last_action.failure_scope === "current" ? "Current failure" : "Historical failure"}: ${readable(bc.last_action.failure_reason)}`}</dd>
               </div>
             )}
+            {bc.latest_verified_recovery && <div><dt>Last verified recovery</dt><dd>{dateTime(bc.latest_verified_recovery.verified_at)} (historical evidence)</dd></div>}
+            {data?.capabilities.evidence_source && <div><dt>Capability evidence</dt><dd>{readable(data.capabilities.evidence_source)}</dd></div>}
+            {data?.capabilities.last_discovery_error && <div><dt>Last discovery error</dt><dd>{data.capabilities.last_discovery_error_at ? dateTime(data.capabilities.last_discovery_error_at) : "Time unknown"} · {data.capabilities.last_discovery_error}</dd></div>}
+            {Object.entries(data?.providers ?? {}).map(([operation, provider]) => (
+              <div key={operation}><dt>{readable(operation)}</dt><dd>
+                Refresh {provider.refresh_state}
+                {provider.last_success && <> · last success {dateTime(provider.last_success)}</>}
+                {provider.recovered_at && <> · recovered {dateTime(provider.recovered_at)}</>}
+                {provider.planning_coverage && <> · cached coverage {provider.planning_coverage.contiguous_hours}/{provider.planning_coverage.requested_hours} hours</>}
+              </dd></div>
+            ))}
           </dl>
         </details>
       )}

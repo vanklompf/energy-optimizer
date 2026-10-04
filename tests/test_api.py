@@ -136,6 +136,80 @@ def test_status_exposes_failed_preparation_without_old_steps(client):
     assert client.get("/api/plan").json()["steps"] == []
 
 
+def test_status_distinguishes_recovery_history_from_current_failure(client):
+    from energy_optimizer.control_store import ensure_controller_state
+    from energy_optimizer.store import BatteryCommandEvent
+
+    now = dt.datetime.now(dt.UTC)
+    with client.app.state.store.session() as session:
+        state = ensure_controller_state(session)
+        state.state = "LOCAL_MSC"
+        state.last_fallback_at = now
+        state.last_fallback_verified = True
+        session.add(BatteryCommandEvent(
+            event_id="failed-restore", action_id=None, created_at=now - dt.timedelta(seconds=30),
+            phase="RESTORE", observed_state="RECOVERY_REQUIRED", error_code="neutral_timeout",
+            physical_json=json.dumps({"verified": False}),
+        ))
+        session.add(BatteryCommandEvent(
+            event_id="verified-restore", action_id=None, created_at=now,
+            phase="RESTORE", observed_state="LOCAL_MSC",
+            physical_json=json.dumps({"verified": True}),
+        ))
+    recovered = client.get("/api/status").json()["battery_control"]
+    assert recovered["current_failure"] is None
+    assert recovered["latest_verified_recovery"]["event_id"] == "verified-restore"
+    with client.app.state.store.session() as session:
+        state = session.get(ControllerStateRow, "current")
+        state.state = "RECOVERY_REQUIRED"
+        state.last_fallback_verified = False
+        session.add(BatteryCommandEvent(
+            event_id="new-failure", action_id=None, created_at=now + dt.timedelta(seconds=1),
+            phase="RESTORE", observed_state="RECOVERY_REQUIRED", error_code="local_unverified",
+            physical_json=json.dumps({"verified": False}),
+        ))
+    failed = client.get("/api/status").json()["battery_control"]
+    assert failed["current_failure"]["reason"] == "local_unverified"
+    assert failed["latest_verified_recovery"]["event_id"] == "verified-restore"
+
+
+def test_run_projection_marks_live_checks_not_evaluated():
+    from energy_optimizer.web.serializers import _run_dict
+
+    raw = json.dumps({"control_blockers": ["lease_not_held", "watchdog_unhealthy"]})
+    row = Run(run_id="planning", ts=dt.datetime.now(dt.UTC), safety=raw)
+    projected = _run_dict(row)["safety"]
+    assert projected["authorization_context"] == "planning_only"
+    assert projected["live_authorization"]["state"] == "not_evaluated"
+    assert projected["control_blockers"] == ["lease_not_held", "watchdog_unhealthy"]
+    assert row.safety == raw
+
+
+def test_status_provider_operations_and_actual_cached_coverage_are_independent(client):
+    from energy_optimizer.diagnostics import provider_result
+
+    now = dt.datetime.now(dt.UTC)
+    floor = now.replace(minute=0, second=0, microsecond=0)
+    store = client.app.state.store
+    provider_result(store, "pstryk_prices", coverage=[floor.isoformat()], now=now)
+    provider_result(store, "pstryk_prices", error="http_503", now=now)
+    provider_result(store, "pstryk_meter", error="http_503", now=now)
+    with store.session() as session:
+        for i in range(3):
+            session.add(Price(interval_start=floor + dt.timedelta(hours=i), buy_gross=1,
+                              sell_gross=0, source="api"))
+    client.app.state.settings.optimise_min_price_hours = 3
+    prices = client.get("/api/status").json()["providers"]["pstryk_prices"]
+    assert prices["refresh_state"] == "failed"
+    assert prices["planning_coverage"]["minimum_covered"]
+    assert prices["planning_coverage"]["contiguous_hours"] == 3
+    assert not prices["planning_coverage"]["complete"]
+    provider_result(store, "pstryk_prices", coverage=[], now=now)
+    providers = client.get("/api/status").json()["providers"]
+    assert providers["pstryk_prices"]["refresh_state"] == "succeeded"
+    assert providers["pstryk_meter"]["refresh_state"] == "failed"
+
+
 @pytest.mark.parametrize(
     "age,original_stale,expected", [(0, False, False), (0, True, True), (601, False, True)]
 )
@@ -248,7 +322,8 @@ def test_status_exposes_run_safety_and_forecast_diagnostics(client: TestClient) 
 
     run = client.get("/api/status").json()["last_run"]
 
-    assert run["safety"] == safety
+    assert {key: run["safety"][key] for key in safety} == safety
+    assert run["safety"]["authorization_context"] == "planning_only"
     assert run["solver_name"] == "PULP_CBC_CMD"
     assert run["termination_status"] == "time_limit"
     assert run["solution_status"] == "Solution Found"

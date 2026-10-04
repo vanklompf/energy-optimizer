@@ -139,6 +139,12 @@ def _run_dict(r: Run | None) -> dict | None:
             safety = json.loads(r.safety)
         except json.JSONDecodeError:
             safety = {"raw": r.safety}
+    if isinstance(safety, dict):
+        # Run snapshots are planning evidence, never a live lease/watchdog evaluation.
+        safety["authorization_context"] = "planning_only"
+        safety["live_authorization"] = {
+            "state": "not_evaluated", "lease": "not_evaluated", "watchdog": "not_evaluated",
+        }
     return {
         "run_id": r.run_id,
         "ts": _iso(r.ts),

@@ -69,7 +69,10 @@ def provider_result(
         logger.exception("provider health persistence failed: provider=%s", provider)
 
 
-def provider_health(store: Store, now: dt.datetime | None = None) -> dict[str, Any]:
+def provider_health(
+    store: Store, now: dt.datetime | None = None, *, price_horizon_hours: int | None = None,
+    minimum_price_hours: float = 0,
+) -> dict[str, Any]:
     now = now or utcnow()
     with store.session() as session:
         from sqlalchemy import select
@@ -98,7 +101,38 @@ def provider_health(store: Store, now: dt.datetime | None = None) -> dict[str, A
         if expired:
             state["data_state"] = "stale" if success else "unknown"
         state["current_data_usable"] = bool(hour in coverage and not expired)
+        state["refresh_state"] = (
+            "unknown" if not state.get("last_attempt") else
+            "failed" if state.get("last_error") else "succeeded"
+        )
         result[row.key.removeprefix("provider:")] = state
+    if price_horizon_hours is not None:
+        from sqlalchemy import select
+
+        from .store import Price
+
+        floor = now.replace(minute=0, second=0, microsecond=0)
+        end = floor + dt.timedelta(hours=price_horizon_hours)
+        with store.session() as session:
+            cached = list(session.scalars(select(Price).where(
+                Price.interval_start >= floor, Price.interval_start < end,
+                Price.buy_gross.is_not(None),
+            )))
+        available = {p.interval_start.replace(tzinfo=dt.UTC) for p in cached}
+        missing = [floor + dt.timedelta(hours=i) for i in range(price_horizon_hours)
+                   if floor + dt.timedelta(hours=i) not in available]
+        contiguous = 0
+        while floor + dt.timedelta(hours=contiguous) in available:
+            contiguous += 1
+        prices = result.setdefault("pstryk_prices", {"refresh_state": "unknown"})
+        prices["planning_coverage"] = {
+            "start": floor.isoformat(), "end": end.isoformat(),
+            "requested_hours": price_horizon_hours, "covered_hours": len(available),
+            "contiguous_hours": contiguous, "complete": not missing,
+            "minimum_required_hours": minimum_price_hours,
+            "minimum_covered": contiguous >= minimum_price_hours and contiguous > 0,
+            "missing_intervals": [value.isoformat() for value in missing],
+        }
     return result
 
 
