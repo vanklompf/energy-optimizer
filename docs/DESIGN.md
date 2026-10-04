@@ -160,7 +160,15 @@ entry even in the first planning slot.
 ## Optimisation model
 
 Rolling-horizon MILP over aligned 15-minute steps, re-solved every 15 minutes from
-measured SoC. Each interval selects `LOCAL_MSC`, `GRID_CHARGE`, or `EXPORT`, plus an
+measured SoC. Off-boundary replans begin with the remaining-duration current step,
+then resume the aligned grid. PV/load forecasts, EV capacity, power limits and costs
+use each step's actual `dt_hours`; hourly forecast persistence normalizes partial
+coverage back to hourly average energy. EV and battery selectors use actual end-exclusive
+step coverage. Battery actions retain one identity per aligned slot, independently of
+the model's partial start, so a replan cannot restart a terminal same-slot action.
+Successful publication checks current coverage, plan age and plant freshness. Run
+timestamps remain attempt-start timestamps; model/publication and source times are
+recorded separately. Each interval selects `LOCAL_MSC`, `GRID_CHARGE`, or `EXPORT`, plus an
 exceptional battery-side command and optional EV slot. It predicts only aggregate
 battery and grid energy. A pure transition approximates native MSC by charging forecast
 surplus and serving forecast deficit down to the operating reserve.
@@ -224,11 +232,25 @@ proven readiness optimum. This restriction is recorded in `ev_commitment` and ru
 warnings. An unproven battery solution is never promoted to actionable status; the
 restricted final solve must itself finish optimally.
 
+Periodic and post-plan battery-control requests share one routine owner with at most
+one pending refresh. Busy requests return without queuing on the actuator lock; the
+owner drains the latest refresh using current time and state. Command transactions,
+explicit fallback, shutdown and reconciliation still use the existing battery lock.
+No detached actuator drain task is created, and watchdog eligibility still depends on
+actual controller progress and lease health. Slow bounded transitions may still span
+multiple scheduler ticks.
+
 EV availability/SoC changes and full-charge overrides trigger debounced replanning
 from the minute collector in addition to quarter-hour planning. Charging retains the
-15-minute planning grid and relay minimum dwell times. Future availability assumes
-continued connection; there is no inferred trip or return schedule. EV power is
-subtracted from settled site consumption when building the household baseline;
+15-minute planning grid (with a remaining-duration first step) and relay minimum dwell times.
+Future availability assumes continued connection. While unplugged with trustworthy
+SoC and no fault, `ev_expected_absence_minutes` (30 minutes by default) assumes return
+after the first retained unplugged observation since the last known connection.
+Unknown statuses do not reset that episode; replans and process restarts reuse its
+persisted telemetry anchor. Expected return inside a step defers forecast charging to
+the next available step. This is conditional demand forecasting, not observed return,
+delivered energy or relay authorization; the existing unplugged-OFF predicate remains.
+EV power is subtracted from settled site consumption when building the household baseline;
 when automatic EV control is enabled, hours without covered charger telemetry are
 excluded and reported in load diagnostics. Billing remains entirely Pstryk-based.
 
@@ -341,6 +363,20 @@ The API distinguishes planning in progress and MQTT configured/connected/latest
 heartbeat broker-acknowledged states. MQTT uses Paho's asynchronous reconnect loop,
 including initial broker failure, without bypassing controller-progress or lease
 checks. Broker acknowledgement alone does not establish HA watchdog health.
+
+Status projections distinguish historical action failures and verified recovery from
+current recovery/lockout conditions. Planner lease/watchdog checks are explicitly
+not evaluated in that context. Accepted capability-cache provenance and timestamped
+discovery errors are separate from current capability blockers. Price and settlement
+refresh health are independent; cached price coverage is computed from SQLite for
+the requested horizon and displayed separately from transport success. None of these
+display projections changes actuation authorization.
+
+Neutral/local-verification timeouts retain predicate and pending-read diagnostics in
+the existing command-event ledger. Settling observations persist distinct source
+reports rather than every poll; neutral requires one qualifying report while local
+recovery requires three distinct consecutive good battery reports. Diagnostic failure
+cannot interrupt cleanup, and thresholds remain those of the commissioned behavior.
 
 The pinned HA Sigen overlay exposes a recognized Remote EMS mode-register readback
 even while Remote EMS is OFF, allowing OFF-first Standby restoration to complete.
