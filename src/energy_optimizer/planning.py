@@ -48,10 +48,9 @@ class PlanningMixin:
     def _interval_grid(
         self, prices: list[Price], now: dt.datetime | None = None
     ) -> list[tuple[dt.datetime, float]]:
-        """Expand hourly prices to aligned future sub-hour intervals."""
+        """Expand hourly prices, keeping only the remainder of the current slot."""
         step_h = self.settings.step_hours
         substeps = max(1, int(round(1.0 / step_h)))
-        first_start = _next_interval_start(now, self.settings.step_minutes) if now else None
         grid: list[tuple[dt.datetime, float]] = []
         for p in sorted(prices, key=lambda x: x.interval_start):
             if p.buy_gross is None:
@@ -59,8 +58,11 @@ class PlanningMixin:
             hour_start = _aware(p.interval_start)
             for k in range(substeps):
                 start = hour_start + dt.timedelta(hours=step_h * k)
-                if first_start is None or start >= first_start:
-                    grid.append((start, step_h))
+                end = start + dt.timedelta(hours=step_h)
+                if now is not None and end <= _aware(now):
+                    continue
+                actual_start = max(start, _aware(now)) if now is not None else start
+                grid.append((actual_start, (end - actual_start).total_seconds() / 3600))
         return grid
 
     def _build_intervals(
@@ -75,42 +77,43 @@ class PlanningMixin:
         ev_available_from: dt.datetime | None = None,
     ) -> list[ModeIntervalInput]:
         """Expand prices and attach forecasts plus EV availability/deadline flags."""
-        step_h = self.settings.step_hours
-        substeps = max(1, int(round(1.0 / step_h)))
-        first_start = _next_interval_start(now, self.settings.step_minutes) if now else None
         intervals: list[ModeIntervalInput] = []
-        for p in sorted(prices, key=lambda x: x.interval_start):
-            if p.buy_gross is None:
-                continue
-            hour_start = _aware(p.interval_start)
-            for k in range(substeps):
-                start = hour_start + dt.timedelta(hours=step_h * k)
-                if first_start is not None and start < first_start:
-                    continue
-                slot_available = ev_available or bool(
-                    ev_available_from is not None and start >= ev_available_from
-                )
-                intervals.append(
-                    ModeIntervalInput(
-                        interval_start=start.isoformat(),
-                        dt_hours=step_h,
-                        pv_energy_kwh=pv_map.get(start, 0.0),
-                        load_energy_kwh=load_map.get(start, 0.0),
-                        buy_price=float(p.buy_gross),
-                        sell_price=float(p.sell_gross or 0.0),
-                        price_is_real=(p.source == "api"),
-                        ev_available=slot_available,
-                        ev_required_soon=bool(
-                            slot_available and ev_departure_at and start < ev_departure_at
-                        ),
-                        ev_readiness_active=(
-                            self.settings.ev_readiness_start_hour
-                            <= start.astimezone(ZoneInfo(self.settings.tz)).hour
-                            < self.settings.ev_readiness_end_hour
-                        ),
-                        ev_opportunistic_allowed=True,
-                    )
-                )
+        hourly_prices = {_aware(p.interval_start): p for p in prices}
+        for start, duration in self._interval_grid(prices, now):
+            p = hourly_prices[start.replace(minute=0, second=0, microsecond=0)]
+            assert p.buy_gross is not None  # The shared grid excludes missing prices.
+            aligned = start.replace(
+                minute=start.minute // self.settings.step_minutes * self.settings.step_minutes,
+                second=0, microsecond=0,
+            )
+            ratio = duration / self.settings.step_hours
+            pv_energy = pv_map[start] if start in pv_map else pv_map.get(aligned, 0.0) * ratio
+            load_energy = (
+                load_map[start] if start in load_map else load_map.get(aligned, 0.0) * ratio
+            )
+
+            slot_available = ev_available or bool(
+                ev_available_from is not None and start >= ev_available_from
+            )
+            intervals.append(ModeIntervalInput(
+                interval_start=start.isoformat(),
+                dt_hours=duration,
+                pv_energy_kwh=pv_energy,
+                load_energy_kwh=load_energy,
+                buy_price=float(p.buy_gross),
+                sell_price=float(p.sell_gross or 0.0),
+                price_is_real=(p.source == "api"),
+                ev_available=slot_available,
+                ev_required_soon=bool(
+                    slot_available and ev_departure_at and start < ev_departure_at
+                ),
+                ev_readiness_active=(
+                    self.settings.ev_readiness_start_hour
+                    <= start.astimezone(ZoneInfo(self.settings.tz)).hour
+                    < self.settings.ev_readiness_end_hour
+                ),
+                ev_opportunistic_allowed=True,
+            ))
         return intervals
 
     async def _forecast_maps_live(
@@ -459,24 +462,21 @@ def _aware(value: dt.datetime) -> dt.datetime:
     return value if value.tzinfo else value.replace(tzinfo=dt.UTC)
 
 
-def _next_interval_start(value: dt.datetime, step_minutes: int) -> dt.datetime:
-    value = _aware(value)
-    floor = value.replace(
-        minute=(value.minute // step_minutes) * step_minutes,
-        second=0,
-        microsecond=0,
-    )
-    if (value - floor).total_seconds() <= 60:
-        return floor
-    return floor + dt.timedelta(minutes=step_minutes)
-
-
-def hourly_from_map(values: dict[dt.datetime, float]) -> dict[dt.datetime, float]:
-    """Aggregate a sub-hour-step map into hourly sums for compact forecast persistence."""
+def hourly_from_map(
+    values: dict[dt.datetime, float],
+    durations: dict[dt.datetime, float] | None = None,
+) -> dict[dt.datetime, float]:
+    """Aggregate energy, normalizing covered partial hours to full-hour forecasts."""
     out: dict[dt.datetime, float] = {}
+    covered: dict[dt.datetime, float] = {}
     for ts, value in values.items():
         hour = _aware(ts).replace(minute=0, second=0, microsecond=0)
         out[hour] = out.get(hour, 0.0) + value
+        if durations is not None:
+            covered[hour] = covered.get(hour, 0.0) + durations.get(ts, 0.0)
+    if durations is not None:
+        return {hour: energy / covered[hour] for hour, energy in out.items()
+                if covered.get(hour, 0.0) > 0}
     return out
 
 

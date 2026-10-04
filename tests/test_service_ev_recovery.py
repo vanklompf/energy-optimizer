@@ -6,7 +6,7 @@ import json
 import pytest
 
 from energy_optimizer.ev import EvRequirements
-from energy_optimizer.mode_optimiser import ModeOptimiseResult
+from energy_optimizer.mode_optimiser import Mode, ModeOptimiseResult, ModeStepResult
 from energy_optimizer.service import Service
 from energy_optimizer.store import EvTelemetry, Price, Run, Telemetry
 
@@ -44,6 +44,12 @@ async def test_joint_plan_failure_is_not_retried_as_a_different_ev_commitment(
         return ModeOptimiseResult(
             status=status, objective_pln=0 if status == "optimal" else None,
             solve_ms=10, termination_status=status,
+            steps=[ModeStepResult(
+                interval_start=now.isoformat(), dt_hours=0.25, mode=Mode.LOCAL_MSC,
+                commanded_battery_kwh=0, battery_charge_kwh=0, battery_discharge_kwh=0,
+                grid_import_kwh=0, grid_export_kwh=0, soc_kwh_end=soc, soc_pct_end=100,
+                expected_cost_pln=0,
+            )] if status == "optimal" else [],
         )
 
     monkeypatch.setattr("energy_optimizer.service.utcnow", lambda: now)

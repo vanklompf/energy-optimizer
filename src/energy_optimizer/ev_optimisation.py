@@ -22,7 +22,7 @@ def candidate_indices(intervals: Any, params: Any, count: int) -> set[int]:
         slot = intervals[i]
         energy = params.ev_charge_power_kw * slot.dt_hours
         solar = min(energy, max(0.0, slot.pv_energy_kwh - slot.load_energy_kwh))
-        return ((energy - solar) * slot.buy_price + solar * slot.sell_price, i)
+        return (((energy - solar) * slot.buy_price + solar * slot.sell_price) / energy, i)
     early = eligible[:count]
     cheap = sorted(eligible, key=cost)[:count]
     solar = sorted(

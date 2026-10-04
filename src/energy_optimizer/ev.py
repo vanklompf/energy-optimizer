@@ -132,6 +132,7 @@ def build_ev_requirements(
     interval_starts: list[dt.datetime],
     settings: Settings,
     *,
+    interval_hours: list[float] | None = None,
     forecast_surplus_kwh: float | None = None,
     max_opportunistic_slots: int | None = None,
 ) -> EvRequirements:
@@ -165,8 +166,14 @@ def build_ev_requirements(
         ac_energy = battery_deficit / settings.ev_charge_efficiency
         return math.ceil(ac_energy / slot_kwh - 1e-12)
 
-    available = len(interval_starts)
-    available_soon = sum(1 for start in interval_starts if start < departure_at)
+    durations = interval_hours if interval_hours is not None else [settings.step_hours] * len(
+        interval_starts
+    )
+    available = math.floor(sum(durations) / settings.step_hours + 1e-12)
+    available_soon = math.floor(sum(
+        hours for start, hours in zip(interval_starts, durations, strict=True)
+        if start < departure_at
+    ) / settings.step_hours + 1e-12)
     target_required = slots_for(EV_FULL_TARGET_SOC_PCT)
     minimum_required = slots_for(settings.ev_minimum_target_soc_pct)
     guaranteed_slots = min(minimum_required, available_soon)

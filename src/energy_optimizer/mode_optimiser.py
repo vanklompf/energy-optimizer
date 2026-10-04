@@ -309,14 +309,18 @@ def optimise_modes(
     reserve_available: list[pulp.LpVariable | pulp.LpAffineExpression | float] = []
     ev_energies: list[pulp.LpAffineExpression] = []
     ev_cases: list[list[tuple[float, pulp.LpAffineExpression | pulp.LpVariable | float]]] = []
-    full_energy = params.ev_charge_power_kw * intervals[0].dt_hours
+    full_energy = params.ev_charge_power_kw * max(i.dt_hours for i in intervals)
     full_count = int((params.ev_target_ac_kwh + 1e-8) / full_energy) if full_energy > 0 else 0
+    first_energy = params.ev_charge_power_kw * intervals[0].dt_hours
     remainder = max(0.0, params.ev_target_ac_kwh - full_count * full_energy)
     ev_candidates = (
-        candidate_indices(intervals, params, full_count + int(remainder > 1e-8))
+        candidate_indices(intervals, params, full_count + int(remainder > 1e-8) + 1)
         if params.ev_joint else set()
     )
-    if params.ev_joint and any(abs(i.dt_hours - intervals[0].dt_hours) > 1e-9 for i in intervals):
+    if params.ev_joint and any(
+        abs(i.dt_hours * params.ev_charge_power_kw - full_energy) > 1e-9
+        for i in intervals[1:]
+    ):
         return ModeOptimiseResult(status="error", objective_pln=None, solver="invalid_ev_grid")
 
     def variable(name: str, index: int, upper: float | None = None) -> pulp.LpVariable:
@@ -386,27 +390,44 @@ def optimise_modes(
         if params.ev_joint:
             full = (
                 problem.add_variable(f"ev_full_{i}", cat="Binary")
-                if i in ev_candidates and full_count else _zero("ev_full", i)
+                if i in ev_candidates and ev_energy <= params.ev_target_ac_kwh + 1e-8
+                else _zero("ev_full", i)
             )
-            partial = (
-                problem.add_variable(f"ev_final_{i}", cat="Binary")
-                if i in ev_candidates and remainder > 1e-8 else _zero("ev_final", i)
-            )
+            # All future slots are full length; the first may be shortened. The final
+            # charge therefore has two possible remainders, depending on first-slot ON.
+            options = [(remainder, False)]
+            if first_energy < full_energy - 1e-8:
+                if i == 0:
+                    options = [(params.ev_target_ac_kwh, False)]
+                elif params.ev_target_ac_kwh >= first_energy:
+                    after_first = params.ev_target_ac_kwh - first_energy
+                    options.append((after_first % full_energy, True))
+            finals: list[tuple[float, pulp.LpVariable]] = []
+            for index, (energy, first_on) in enumerate(options):
+                if i not in ev_candidates or not 1e-8 < energy < ev_energy - 1e-8:
+                    continue
+                choice = problem.add_variable(f"ev_final_{i}_{index}", cat="Binary")
+                if i > 0 and first_energy < full_energy - 1e-8:
+                    problem += choice <= (ev_minimum[0] if first_on else 1 - ev_minimum[0])
+                problem += pulp.lpSum(ev_energies) >= (params.ev_target_ac_kwh - energy) * choice
+                finals.append((energy, choice))
+            partial = variable("ev_final", i, 1.0)
+            problem += partial == pulp.lpSum(choice for _, choice in finals)
             ev_minimum.append(full)
             ev_opportunistic.append(partial)
             problem += full + partial <= 1
             if interval.ev_must_charge and params.ev_target_ac_kwh > 1e-8:
                 problem += full + partial == 1
             # A short slot is possible only when completing the full target.
-            problem += pulp.lpSum(ev_minimum[:i]) >= full_count * partial
-            ev_energies.append(ev_energy * full + remainder * partial)
+            ev_energies.append(ev_energy * full + pulp.lpSum(
+                energy * choice for energy, choice in finals
+            ))
             cases: list[tuple[float, pulp.LpAffineExpression | pulp.LpVariable | float]] = [
                 (0.0, 1 - full - partial)
             ]
-            if i in ev_candidates and full_count:
+            if i in ev_candidates and ev_energy <= params.ev_target_ac_kwh + 1e-8:
                 cases.append((ev_energy, full))
-            if i in ev_candidates and remainder > 1e-8:
-                cases.append((remainder, partial))
+            cases.extend(finals)
             ev_cases.append(cases)
         else:
             ev_minimum.append(
@@ -604,7 +625,6 @@ def optimise_modes(
     assigned_opportunistic = sum(1 for interval in intervals if interval.ev_opportunistic)
     readiness_terms: list[pulp.LpAffineExpression] = []
     if params.ev_joint:
-        problem += pulp.lpSum(ev_minimum) <= full_count
         problem += pulp.lpSum(ev_opportunistic) <= 1
         total_ev = pulp.lpSum(ev_energies)
         problem += total_ev <= params.ev_target_ac_kwh
@@ -639,7 +659,8 @@ def optimise_modes(
                 + lower * (params.ev_optional_value_pln_kwh - params.ev_full_value_pln_kwh)
             ),
             pulp.lpSum(
-                energy * i * intervals[i].dt_hours * params.ev_early_value_pln_kwh_hour
+                energy * sum(slot.dt_hours for slot in intervals[:i])
+                * params.ev_early_value_pln_kwh_hour
                 for i, energy in enumerate(ev_energies)
             ),
         ])

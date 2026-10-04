@@ -130,6 +130,24 @@ async def test_reconnection_ends_episode_and_next_unplug_starts_new_clock(
     assert steps[0].ev_charge_kwh == 0
 
 
+async def test_expected_return_inside_partial_slot_waits_for_next_boundary(
+    settings, store, monkeypatch,
+):
+    departure = dt.datetime(2026, 10, 2, 7, 58, tzinfo=dt.UTC)
+    with store.session() as session:
+        session.add(EvTelemetry(ts=departure, charging_status="3"))
+    now = dt.datetime(2026, 10, 2, 8, 22, 56, tzinfo=dt.UTC)
+    commitment, steps = await planned_service(settings, store, monkeypatch, now)
+    assert commitment["expected_connection_at"] == (
+        departure + dt.timedelta(minutes=30)
+    ).isoformat()
+    assert steps[0].interval_start.replace(tzinfo=dt.UTC) == now
+    assert steps[0].dt_hours == pytest.approx(424 / 3600)
+    assert steps[0].ev_charge_kwh == 0
+    assert steps[1].interval_start.replace(tzinfo=dt.UTC) == now.replace(minute=30, second=0)
+    assert steps[1].ev_charge_kwh > 0
+
+
 @pytest.mark.parametrize("fields", [
     {"soc_pct": None}, {"stale": True}, {"fault": True},
     {"charging_status": "unknown"}, {"soc_pct": 100},

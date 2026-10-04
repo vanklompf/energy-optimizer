@@ -510,7 +510,7 @@ class Service(BatteryMixin, PlanningMixin):
                 ).scalar_one_or_none()
                 if step is not None:
                     step_start = _aware(step.interval_start)
-                    if now < step_start + dt.timedelta(minutes=s.step_minutes):
+                    if now < step_start + dt.timedelta(hours=step.dt_hours):
                         planned_on = bool(step.ev_planned_on)
 
         if force_off:
@@ -873,6 +873,12 @@ class Service(BatteryMixin, PlanningMixin):
 
     async def _run_optimise(self, run_id: str, now: dt.datetime) -> str:
         s = self.settings
+        attempt_started_at = now
+        now = utcnow()
+        with self.store.session() as session:
+            plant_source_at = session.scalar(
+                select(Telemetry.ts).order_by(Telemetry.ts.desc()).limit(1)
+            )
 
         soc_start_pct = self._latest_soc_pct()
         telemetry_stale, stale_reasons = self._telemetry_stale(now)
@@ -938,6 +944,7 @@ class Service(BatteryMixin, PlanningMixin):
                 now,
                 interval_starts,
                 s,
+                interval_hours=[i.dt_hours for i in candidate_intervals if i.ev_available],
             )
             if ev_soc_trustworthy and ev_live is not None and ev_live.soc_pct is not None
             else EvRequirements(now, 0, 0)
@@ -1063,10 +1070,29 @@ class Service(BatteryMixin, PlanningMixin):
             future_max_sell=max((i.sell_price for i in intervals), default=None),
         )
 
+        published_at = utcnow()
+        if status != Status.BLOCKED and not any(
+            _aware(dt.datetime.fromisoformat(step.interval_start)) <= published_at
+            < _aware(dt.datetime.fromisoformat(step.interval_start))
+            + dt.timedelta(hours=step.dt_hours) for step in steps
+        ):
+            status = Status.BLOCKED
+            safety.blockers.append("replacement plan has no publication-time coverage")
+        if (published_at - attempt_started_at).total_seconds() > (
+            s.battery_control_max_plan_age_seconds
+        ):
+            status = Status.BLOCKED
+            safety.blockers.append("replacement plan expired before publication")
+        publication_stale, publication_reasons = self._telemetry_stale(published_at)
+        if status != Status.BLOCKED and publication_stale:
+            status = Status.BLOCKED
+            safety.blockers.extend(publication_reasons)
+        forecast_durations = dict(self._interval_grid(prices, now))
+
         with self.store.session() as session:
             retention_start = now - dt.timedelta(days=FORECAST_HISTORY_RETENTION_DAYS)
             session.execute(delete(Forecast).where(Forecast.interval_start < retention_start))
-            for hour, energy in hourly_from_map(pv_map).items():
+            for hour, energy in hourly_from_map(pv_map, forecast_durations).items():
                 session.add(
                     Forecast(
                         run_id=run_id,
@@ -1085,7 +1111,7 @@ class Service(BatteryMixin, PlanningMixin):
                         confidence=pv_conf or "low_confidence",
                     )
                 )
-            for hour, energy in hourly_from_map(load_map).items():
+            for hour, energy in hourly_from_map(load_map, forecast_durations).items():
                 point_confidences = [
                     confidence
                     for start, confidence in load_point_confidence.items()
@@ -1108,16 +1134,28 @@ class Service(BatteryMixin, PlanningMixin):
             session.merge(
                 Run(
                     run_id=run_id,
-                    ts=now,
+                    ts=attempt_started_at,
                     mode=s.mode,
                     horizon_hours=effective_horizon_hours,
                     known_price_hours=known_hours,
                     objective_pln=objective,
                     status=status.value,
-                    reason=decision.reason,
+                    reason=("; ".join(safety.blockers) if status == Status.BLOCKED
+                            and safety.blockers else decision.reason),
                     safety=json.dumps(
                         {
                             **safety.as_dict(),
+                            "status": status.value,
+                            "plan_timing": {
+                                "model_start_at": now.isoformat(),
+                                "published_at": published_at.isoformat(),
+                                "model_to_publication_seconds": (
+                                    published_at - now
+                                ).total_seconds(),
+                                "ev_source_at": _aware(ev_live.ts).isoformat() if ev_live else None,
+                                "plant_source_at": _aware(plant_source_at).isoformat()
+                                if plant_source_at else None,
+                            },
                             "planning_outcome": "completed",
                             "forecast_diagnostics": {"load": load_diagnostics},
                             "solver_diagnostics": solver_diagnostics,

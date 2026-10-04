@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import time
+from dataclasses import replace
 
 from sqlalchemy import select
 
@@ -109,8 +110,6 @@ class BatteryMixin:
         self, now: dt.datetime | None = None
     ) -> tuple[BatteryControlIntent, str, dt.datetime, float]:
         """Translate the current planner mode into a bounded control intent."""
-        from .safety import select_current_interval
-
         now = now or utcnow()
         if self._planning_in_progress:
             raise ValueError("planning in progress")
@@ -136,18 +135,18 @@ class BatteryMixin:
                     .order_by(PlanStep.interval_start)
                 ).scalars()
             )
-        selected = select_current_interval(
-            [_aware(step.interval_start) for step in steps],
-            now=now,
-            step_minutes=self.settings.step_minutes,
-            tz=self.settings.tz,
-        )
-        if selected is None:
+        step = next((step for step in steps if _aware(step.interval_start) <= now
+                     < _aware(step.interval_start) + dt.timedelta(hours=step.dt_hours)), None)
+        if step is None:
             raise ValueError("no current plan interval")
-        interval_start, interval_end = selected
-        step = next(row for row in steps if _aware(row.interval_start) == interval_start)
+        model_start = _aware(step.interval_start)
+        interval_end = model_start + dt.timedelta(hours=step.dt_hours)
+        interval_start = model_start.replace(
+            minute=model_start.minute // self.settings.step_minutes * self.settings.step_minutes,
+            second=0, microsecond=0,
+        )
         plan_step = PlanModeSnapshot(
-            interval_start=interval_start,
+            interval_start=model_start,
             dt_hours=step.dt_hours,
             mode=Mode(step.planner_mode),
             commanded_battery_kwh=step.commanded_battery_kwh,
@@ -162,6 +161,7 @@ class BatteryMixin:
             now=now,
             expiry=interval_end,
         )
+        intent = replace(intent, interval_start=interval_start)
         age = max(0.0, (now - _aware(run.ts)).total_seconds())
         return intent, run.run_id, interval_start, age
 
