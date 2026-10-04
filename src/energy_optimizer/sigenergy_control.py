@@ -15,7 +15,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Protocol, TypeVar
 
 from .battery_control import (
     BatteryControlIntent,
@@ -49,6 +49,7 @@ from .ha_client import (
 )
 
 logger = logging.getLogger(__name__)
+T = TypeVar("T")
 
 _STABLE_GOOD_SAMPLES = 3
 _NUMBER_WRITE_SENT = frozenset(
@@ -883,34 +884,72 @@ class SigenergyController:
         timeout = self._settings.battery_control_physical_verify_timeout_seconds
         deadline = self._monotonic() + timeout
         requested_at = dt.datetime.now(dt.UTC)
-        self._event("neutral_start", timeout_seconds=timeout)
+        self._last_verification_sample = {"requested_at": requested_at.isoformat(),
+                                          "band_kw": band, "timeout_seconds": timeout}
+        self._event("neutral_start", **self._last_verification_sample)
         last_sample: dict[str, object] = {}
+        previous_report: tuple[object, object] | None = None
+        observations = 0
         while self._monotonic() < deadline:
             if cancel_event is not None and cancel_event.is_set():
                 return False
-            physical = await self._read_physical()
+            physical = await self._verification_read("physical", self._read_physical())
             if not last_sample:
                 self._event("neutral_first_read", **self._power_evidence(physical))
             last_sample = self._power_evidence(physical)
-            self._last_verification_sample = last_sample
-            if (
-                self._fresh_power(physical.battery_power_kw,
-                                  physical.battery_power_updated_at, requested_at)
-                and abs(physical.battery_power_kw or 0.0) <= band
-            ):
+            freshness = self._power_predicate(
+                physical.battery_power_kw, physical.battery_power_updated_at, requested_at
+            )
+            rejection = freshness["rejection_reason"]
+            if rejection is None and abs(physical.battery_power_kw or 0.0) > band:
+                rejection = "outside_neutral_band"
+            self._last_verification_sample.update(
+                last_sample, battery_freshness=freshness, rejection_reason=rejection,
+            )
+            report = (physical.battery_power_updated_at, physical.battery_power_kw)
+            if report != previous_report and observations < 256:
+                observations += 1
+                self._event("neutral_observation", **self._last_verification_sample)
+                previous_report = report
+            if rejection is None:
                 self._event("neutral_sample", **self._power_evidence(physical))
                 return True
             await self._sleep(0.2)
-        self._event("neutral_timeout", last_sample=last_sample)
+        self._event("neutral_timeout", last_sample=self._last_verification_sample)
         return False
 
-    def _fresh_power(
-        self, value: float | None, source_at: dt.datetime | None, since: dt.datetime
-    ) -> bool:
-        return bool(value is not None and math.isfinite(value) and source_at is not None
-                    and source_at >= since
-                    and 0 <= (dt.datetime.now(dt.UTC) - source_at).total_seconds()
-                    <= self._settings.battery_control_max_telemetry_age_seconds)
+    async def _verification_read(self, phase: str, read: Awaitable[T]) -> T:
+        """Keep pending-read evidence in memory; persist only observations or timeout."""
+        started = time.perf_counter()
+        self._last_verification_sample.update(
+            pending_read=phase, read_started_at=dt.datetime.now(dt.UTC).isoformat(),
+        )
+        result = await read
+        self._last_verification_sample.update(
+            pending_read=None, last_read_phase=phase,
+            read_duration_ms=(time.perf_counter() - started) * 1000,
+        )
+        return result
+
+    def _power_predicate(
+        self, value: float | None, source_at: dt.datetime | None, since: dt.datetime,
+    ) -> dict[str, object]:
+        age = (dt.datetime.now(dt.UTC) - source_at).total_seconds() if source_at else None
+        finite = value is not None and math.isfinite(value)
+        post_request = source_at is not None and source_at >= since
+        fresh = age is not None and 0 <= age <= (
+            self._settings.battery_control_max_telemetry_age_seconds
+        )
+        rejection = (
+            "power_missing_or_nonfinite" if not finite else
+            "source_timestamp_missing" if source_at is None else
+            "source_timestamp_future" if age is not None and age < 0 else
+            "source_pre_request" if not post_request else
+            "source_stale" if not fresh else None
+        )
+        return {"finite": finite, "post_request": post_request, "fresh": fresh,
+                "source_at": source_at.isoformat() if source_at else None,
+                "age_seconds": age, "rejection_reason": rejection}
 
     @staticmethod
     def _power_evidence(physical: PhysicalSnapshot) -> dict[str, object]:
@@ -941,6 +980,7 @@ class SigenergyController:
                 return await self._poll_local_after_fallback(cancel_event=cancel_event)
         except TimeoutError:
             self._event("local_power_timeout", read_deadline_expired=True,
+                        samples=self._last_verification_sample.get("samples", 0),
                         last_sample=self._last_verification_sample)
             return False
         finally:
@@ -957,19 +997,34 @@ class SigenergyController:
         requested_at = dt.datetime.now(dt.UTC)
         previous_source: dt.datetime | None = None
         self._event("local_power_start", timeout_seconds=timeout)
+        self._last_verification_sample = {
+            "requested_at": requested_at.isoformat(), "timeout_seconds": timeout,
+            "band_kw": band, "samples": 0, "required_samples": _STABLE_GOOD_SAMPLES,
+            "remote_ems": None, "work_mode": None, "battery_freshness": None,
+            "grid_freshness": None, "last_counted_source_at": None,
+        }
         while self._monotonic() < deadline:
             if cancel_event is not None and cancel_event.is_set():
                 return False
-            remote = await self._ha.get_state(self.remote_switch)
+            remote = await self._verification_read("remote_ems", self._ha.get_state(
+                self.remote_switch
+            ))
+            self._last_verification_sample["remote_ems"] = remote.state if remote else None
             if remote is None or remote.state != "off":
                 good = 0
+                self._last_verification_sample.update(
+                    samples=0, rejection_reason="remote_ems_not_off",
+                    work_mode=None, battery_freshness=None, grid_freshness=None,
+                )
                 await self._sleep(0.2)
                 continue
-            physical = await self._read_physical()
-            work_mode = await self._ha.get_state(ENTITY_EMS_MODE)
-            if not self._last_verification_sample:
+            physical = await self._verification_read("physical", self._read_physical())
+            if "battery_kw" not in self._last_verification_sample:
                 self._event("local_first_read", **self._power_evidence(physical))
-            self._last_verification_sample = self._power_evidence(physical)
+            self._last_verification_sample.update(self._power_evidence(physical))
+            work_mode = await self._verification_read(
+                "work_mode", self._ha.get_state(ENTITY_EMS_MODE)
+            )
             # Local Maximum Self Consumption is not idle: overnight the battery covers
             # house load (~0.3-0.5 kW here), which is above the Standby deadband. That is
             # restored local behaviour. Continued grid-import charging is not.
@@ -980,15 +1035,20 @@ class SigenergyController:
             importing = (
                 physical.grid_import_kw is not None and physical.grid_import_kw > band
             )
-            if (
-                self._fresh_power(physical.battery_power_kw,
-                                  physical.battery_power_updated_at, requested_at)
-                and self._fresh_power(physical.grid_import_kw,
-                                      physical.grid_import_updated_at, requested_at)
-                and not (charging and importing)
-                and work_mode is not None
-                and work_mode.state == "Maximum Self Consumption"
-            ):
+            battery = self._power_predicate(
+                physical.battery_power_kw, physical.battery_power_updated_at, requested_at,
+            )
+            grid = self._power_predicate(
+                physical.grid_import_kw, physical.grid_import_updated_at, requested_at,
+            )
+            rejections = [f"{channel}:{predicate['rejection_reason']}"
+                          for channel, predicate in (("battery", battery), ("grid", grid))
+                          if predicate["rejection_reason"] is not None]
+            if charging and importing:
+                rejections.append("charging_with_grid_import")
+            if work_mode is None or work_mode.state != "Maximum Self Consumption":
+                rejections.append("work_mode_not_msc")
+            if not rejections:
                 if physical.battery_power_updated_at != previous_source:
                     good += 1
                     previous_source = physical.battery_power_updated_at
@@ -998,6 +1058,15 @@ class SigenergyController:
                     return True
             else:
                 good = 0
+            self._last_verification_sample.update(
+                samples=good, remote_ems=remote.state if remote else None,
+                work_mode=work_mode.state if work_mode else None,
+                battery_freshness=battery, grid_freshness=grid,
+                charging=charging, importing=importing, rejection_reasons=rejections,
+                rejection_reason=(rejections[0] if rejections else
+                                  "awaiting_distinct_samples"),
+                last_counted_source_at=previous_source.isoformat() if previous_source else None,
+            )
             await self._sleep(0.2)
         self._event("local_power_timeout", samples=good,
                     last_sample=self._last_verification_sample)

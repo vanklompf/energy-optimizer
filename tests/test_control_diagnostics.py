@@ -4,6 +4,7 @@ import asyncio
 import datetime as dt
 import json
 
+import pytest
 from sqlalchemy import select
 
 from energy_optimizer.action_store import record_diagnostic
@@ -130,3 +131,55 @@ async def test_database_writer_contention_does_not_delay_off(tmp_path):
     finally:
         writer.rollback()
         writer.close()
+
+
+@pytest.mark.parametrize("remote,mode,reason", [
+    ("on", "Maximum Self Consumption", "remote_ems_not_off"),
+    ("unavailable", "Maximum Self Consumption", "remote_ems_not_off"),
+    ("off", "Standby", "work_mode_not_msc"),
+])
+async def test_local_timeout_preserves_rejected_predicate(remote, mode, reason):
+    settings = _settings()
+    ha = FakeHa(states={
+        settings.battery_control_remote_ems_switch_entity: _state(
+            settings.battery_control_remote_ems_switch_entity, remote,
+        ), ENTITY_EMS_MODE: _state(ENTITY_EMS_MODE, mode),
+    })
+    controller = _controller(ha, FakePhysical([_phys(-0.289)]), settings)
+    assert not await controller._wait_local_after_fallback(cancel_event=None)
+    evidence = controller._timeline[-1]["last_sample"]
+    assert evidence["remote_ems"] == remote
+    assert evidence["rejection_reason"] == reason
+    assert evidence["samples"] == 0
+    assert evidence["required_samples"] == 3
+
+
+async def test_local_outer_timeout_keeps_counter_and_pending_read():
+    class HangAfterOne(FakePhysical):
+        async def read_physical(self):
+            if getattr(self, "read_once", False):
+                await asyncio.Event().wait()
+            self.read_once = True
+            return await super().read_physical()
+
+    settings = _settings().model_copy(update={
+        "battery_control_physical_verify_timeout_seconds": 0.02,
+    })
+    ha = FakeHa(states={
+        settings.battery_control_remote_ems_switch_entity: _state(
+            settings.battery_control_remote_ems_switch_entity, "off",
+        ), ENTITY_EMS_MODE: _state(ENTITY_EMS_MODE, "Maximum Self Consumption"),
+    })
+    async def yield_poll(_seconds):
+        await asyncio.sleep(0)
+
+    controller = SigenergyController(
+        ha, settings, physical=HangAfterOne([_phys(-0.289)]), sleep=yield_poll,
+    )
+    assert not await controller._wait_local_after_fallback(cancel_event=None)
+    timeout = controller._timeline[-1]
+    assert timeout["read_deadline_expired"]
+    assert timeout["samples"] == 1
+    assert timeout["last_sample"]["pending_read"] == "physical"
+    assert timeout["last_sample"]["battery_kw"] == -0.289
+    assert timeout["last_sample"]["battery_freshness"]["rejection_reason"] is None
