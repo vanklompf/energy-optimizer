@@ -48,6 +48,8 @@ def build_scheduler(service: Service) -> AsyncIOScheduler:
     heartbeat = max(1, int(service.settings.battery_control_heartbeat_interval_seconds))
     running: dict[str, dict] = {}
     skipped: set[str] = set()
+    routine_control_running = False
+    pending_control_context: str | None = None
 
     def _instrument(job_id, func):
         async def _run():
@@ -106,15 +108,36 @@ def build_scheduler(service: Service) -> AsyncIOScheduler:
         ):
             await _plan(bootstrap=False)
 
-    async def _run_battery_control(context: str) -> None:
+    async def _run_battery_control(context: str) -> dict[str, object]:
+        nonlocal routine_control_running, pending_control_context
+        if routine_control_running:
+            pending_control_context = context
+            record_event(service.store, "control_deferred", {
+                "caller": context, "requested_at": dt.datetime.now(dt.UTC).isoformat(),
+                "pending_refresh": True,
+            })
+            return {"result": "deferred", "pending_refresh": True}
+        routine_control_running = True
         try:
-            await service.control_battery()
-        except Exception:  # pragma: no cover
-            logger.exception("%s battery control failed; restoring local control", context)
-            try:
-                await service.fallback_battery(f"{context}_exception")
-            except Exception:
-                logger.exception("%s battery control exception fallback failed", context)
+            while True:
+                pending_control_context = None
+                try:
+                    # Re-read wall time and authoritative plan/state inside the owner.
+                    await service.control_battery()
+                except Exception:  # pragma: no cover
+                    logger.exception("%s battery control failed; restoring local control", context)
+                    try:
+                        await service.fallback_battery(f"{context}_exception")
+                    except Exception:
+                        logger.exception("%s battery control exception fallback failed", context)
+                    return {"result": "recovery_attempted"}
+                if pending_control_context is None:
+                    return {"result": "completed"}
+                context = pending_control_context
+        finally:
+            # No detached drain task: the original caller owns cancellation/shutdown.
+            routine_control_running = False
+            pending_control_context = None
 
     async def _battery_control() -> None:
         await _run_battery_control("control_job")

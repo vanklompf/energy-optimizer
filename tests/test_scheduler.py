@@ -53,6 +53,69 @@ def test_scheduler_registers_daily_operational_history_cleanup() -> None:
     assert "minute='15'" in str(job.trigger)
 
 
+async def test_periodic_and_post_plan_control_coalesce_one_latest_refresh(monkeypatch):
+    store = Store(":memory:")
+    store.create_all()
+    service = Service(Settings(db=":memory:", mqtt_enabled=False), store)
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def slow_control():
+        calls.append("control")
+        if len(calls) == 1:
+            entered.set()
+            await release.wait()
+
+    async def plan(*, prepare):
+        pass
+
+    async def ev_control():
+        pass
+
+    monkeypatch.setattr(service, "control_battery", slow_control)
+    monkeypatch.setattr(service, "run_optimise", plan)
+    monkeypatch.setattr(service, "control_ev_charging", ev_control)
+    scheduler = build_scheduler(service)
+    owner = asyncio.create_task(scheduler.get_job("battery_control").func())
+    await entered.wait()
+    for _ in range(5):
+        await asyncio.wait_for(scheduler.get_job("optimise").func(), 1)
+    assert calls == ["control"]
+    release.set()
+    await asyncio.wait_for(owner, 1)
+    assert calls == ["control", "control"]
+    await scheduler.get_job("battery_control").func()
+    assert calls == ["control", "control", "control"]
+
+
+async def test_cancelled_routine_owner_releases_coalescing_state(monkeypatch):
+    store = Store(":memory:")
+    store.create_all()
+    service = Service(Settings(db=":memory:", mqtt_enabled=False), store)
+    entered = asyncio.Event()
+    calls = []
+
+    async def control():
+        calls.append("control")
+        if len(calls) == 1:
+            entered.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(service, "control_battery", control)
+    scheduler = build_scheduler(service)
+    job = scheduler.get_job("battery_control")
+    owner = asyncio.create_task(job.func())
+    await entered.wait()
+    await job.func()
+    owner.cancel()
+    import pytest
+
+    with pytest.raises(asyncio.CancelledError):
+        await owner
+    await asyncio.wait_for(job.func(), 1)
+    assert calls == ["control", "control"]
+
+
 async def test_startup_and_optimise_refresh_ev_before_planning_and_control() -> None:
     calls: list[str] = []
 
