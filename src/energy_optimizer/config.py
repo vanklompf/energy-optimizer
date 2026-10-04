@@ -178,6 +178,7 @@ class Settings(BaseSettings):
     ev_grid_connection_entity: str = "sensor.sigen_plant_grid_connection_status"
     ev_grid_connection_max_sample_age_seconds: float = Field(default=120.0, ge=0)
     ev_unplugged_status: str = "3"
+    ev_expected_absence_minutes: float = Field(default=30.0, ge=0, allow_inf_nan=False)
     ev_start_charging_statuses: list[str] = Field(default_factory=lambda: ["2"])
     ev_active_charging_statuses: list[str] = Field(
         default_factory=lambda: ["0", "1", "2", "5", "6", "9", "10", "11", "12", "13", "14", "15"]

@@ -910,19 +910,33 @@ class Service(BatteryMixin, PlanningMixin):
                 s.ev_active_charging_statuses if ev_live.switch_on else s.ev_start_charging_statuses
             )
         )
+        expected_connection_at = None
+        if (
+            ev_soc_trustworthy and ev_live is not None and not ev_live.fault
+            and ev_live.soc_pct is not None
+            and ev_live.soc_pct < EV_FULL_TARGET_SOC_PCT
+            and ev_live.charging_status == s.ev_unplugged_status
+        ):
+            expected_connection_at = self._ev_unplugged_since(ev_live) + dt.timedelta(
+                minutes=s.ev_expected_absence_minutes
+            )
         candidate_intervals = self._build_intervals(
             prices,
             pv_map,
             load_map,
             now=now,
             ev_available=ev_available,
+            ev_available_from=expected_connection_at,
         )
-        interval_starts = [dt.datetime.fromisoformat(i.interval_start) for i in candidate_intervals]
+        interval_starts = [
+            dt.datetime.fromisoformat(i.interval_start)
+            for i in candidate_intervals if i.ev_available
+        ]
         ev_requirements = (
             build_ev_requirements(
                 ev_live.soc_pct,
                 now,
-                interval_starts if ev_available else [],
+                interval_starts,
                 s,
             )
             if ev_soc_trustworthy and ev_live is not None and ev_live.soc_pct is not None
@@ -934,6 +948,7 @@ class Service(BatteryMixin, PlanningMixin):
             load_map,
             now=now,
             ev_available=ev_available,
+            ev_available_from=expected_connection_at,
             ev_departure_at=ev_requirements.departure_at,
         )
         if ev_available and ev_live is not None and ev_live.switch_changed is not None:
@@ -1021,6 +1036,16 @@ class Service(BatteryMixin, PlanningMixin):
                 safety.blockers.append(f"solver status: {result.status}")
 
         commitment = ev_commitment(ev_requirements, steps, s, now, available=ev_available)
+        commitment["expected_connection_at"] = (
+            expected_connection_at.isoformat() if expected_connection_at else None
+        )
+        if expected_connection_at is not None:
+            commitment["availability_assumption"] = (
+                "expected return after observed unplugging; continued availability thereafter; "
+                "planned energy and SoC trajectory are conditional, not measured delivery"
+            )
+        elif not ev_available:
+            commitment["availability_assumption"] = "unavailable; no expected return assumed"
         commitment["schedule_fixed_after_timeout"] = ev_schedule_fixed_after_timeout
         if commitment["shortfall_ac_kwh"]:
             shortfall_slots = math.ceil(
@@ -1221,6 +1246,33 @@ class Service(BatteryMixin, PlanningMixin):
         if row is None:
             return None, None
         return row.soc_pct, max(0.0, (now - _aware(row.ts)).total_seconds())
+
+    def _ev_unplugged_since(self, current: EvTelemetry) -> dt.datetime:
+        """First observed unplugged sample since the last known connection.
+
+        Unknown status samples do not prove a reconnection. Without a retained
+        connected sample, use the earliest retained unplugged observation.
+        Relay switch_changed is deliberately unrelated to this episode clock.
+        """
+        connected = set(self.settings.ev_start_charging_statuses) | set(
+            self.settings.ev_active_charging_statuses
+        )
+        connected.discard(self.settings.ev_unplugged_status)
+        with self.store.session() as session:
+            last_connected = session.scalar(
+                select(EvTelemetry.ts).where(
+                    EvTelemetry.ts <= current.ts,
+                    EvTelemetry.charging_status.in_(connected),
+                ).order_by(EvTelemetry.ts.desc()).limit(1)
+            )
+            first_unplugged = select(EvTelemetry.ts).where(
+                EvTelemetry.ts <= current.ts,
+                EvTelemetry.charging_status == self.settings.ev_unplugged_status,
+            )
+            if last_connected is not None:
+                first_unplugged = first_unplugged.where(EvTelemetry.ts > last_connected)
+            observed = session.scalar(first_unplugged.order_by(EvTelemetry.ts).limit(1))
+        return _aware(observed if observed is not None else current.ts)
 
     def _latest_ev_telemetry(self) -> EvTelemetry | None:
         with self.store.session() as session:

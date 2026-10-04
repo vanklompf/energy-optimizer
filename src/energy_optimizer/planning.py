@@ -72,6 +72,7 @@ class PlanningMixin:
         now: dt.datetime | None = None,
         ev_available: bool = False,
         ev_departure_at: dt.datetime | None = None,
+        ev_available_from: dt.datetime | None = None,
     ) -> list[ModeIntervalInput]:
         """Expand prices and attach forecasts plus EV availability/deadline flags."""
         step_h = self.settings.step_hours
@@ -86,6 +87,9 @@ class PlanningMixin:
                 start = hour_start + dt.timedelta(hours=step_h * k)
                 if first_start is not None and start < first_start:
                     continue
+                slot_available = ev_available or bool(
+                    ev_available_from is not None and start >= ev_available_from
+                )
                 intervals.append(
                     ModeIntervalInput(
                         interval_start=start.isoformat(),
@@ -95,9 +99,9 @@ class PlanningMixin:
                         buy_price=float(p.buy_gross),
                         sell_price=float(p.sell_gross or 0.0),
                         price_is_real=(p.source == "api"),
-                        ev_available=ev_available,
+                        ev_available=slot_available,
                         ev_required_soon=bool(
-                            ev_available and ev_departure_at and start < ev_departure_at
+                            slot_available and ev_departure_at and start < ev_departure_at
                         ),
                         ev_readiness_active=(
                             self.settings.ev_readiness_start_hour
