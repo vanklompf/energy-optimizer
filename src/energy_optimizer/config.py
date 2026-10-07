@@ -135,6 +135,7 @@ class Settings(BaseSettings):
 
     site_import_limit_kw: float | None = Field(default=None, gt=0)
     site_export_limit_kw: float | None = Field(default=None, gt=0)
+    export_operating_margin_pct: float = Field(default=0.0, ge=0, lt=100, allow_inf_nan=False)
     inverter_limit_kw: float | None = Field(default=None, gt=0)
 
     # --- Pricing model ---

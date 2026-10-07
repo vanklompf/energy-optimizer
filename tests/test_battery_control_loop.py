@@ -1207,6 +1207,8 @@ async def test_charge_admission_uses_independent_live_bounds(
     "frozen_grid_entity,expected_reason",
     [
         (ActionKind.EXPORT, -2.0, 0.5, 1.0, 0, None, "monitor_grid_flow_invalid"),
+        (ActionKind.EXPORT, -4.5, 0.0, 4.013, 0, None, "monitor_grid_flow_invalid"),
+        (ActionKind.EXPORT, -4.5, 0.0, 3.95, 0, None, None),
         (ActionKind.GRID_CHARGE, 2.0, 2.4, 0.0, 121, None, "monitor_telemetry_stale"),
         (
             ActionKind.GRID_CHARGE,
@@ -1241,7 +1243,8 @@ async def test_active_monitor_restores_local_on_invalid_or_stale_grid_evidence(
     expected_reason: str | None,
 ) -> None:
     base = _settings().model_dump()
-    base.update(mode="control", battery_control_enabled=True, ha_token="token")
+    base.update(mode="control", battery_control_enabled=True, ha_token="token",
+                site_export_limit_kw=4.0, export_operating_margin_pct=3.0)
     settings = Settings.model_construct(**base)
     service = _service(settings)
     now = dt.datetime(2026, 8, 27, 12, 5, tzinfo=dt.UTC)

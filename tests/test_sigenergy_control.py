@@ -570,8 +570,13 @@ async def test_restore_exception_always_attempts_off(monkeypatch, method: str) -
 
 
 @pytest.mark.asyncio
-async def test_export_discharge_limit_is_clamped_to_meter_headroom() -> None:
-    settings = _discharge_settings(battery_export_enabled=True)
+@pytest.mark.parametrize("margin,hard_cap,expected_ac", [(0, 6.6, 6.0), (3, 6.0, 5.82)])
+async def test_export_discharge_limit_is_clamped_to_meter_headroom(
+    margin, hard_cap, expected_ac,
+) -> None:
+    settings = _discharge_settings(battery_export_enabled=True,
+                                   site_export_limit_kw=hard_cap,
+                                   export_operating_margin_pct=margin)
     ha = _armed_ha(settings)
     physical = FakePhysical(
         [
@@ -582,7 +587,7 @@ async def test_export_discharge_limit_is_clamped_to_meter_headroom() -> None:
                 grid_out=5.5,
                 soc=60.0,
                 ems_mode="Command Discharging (ESS First)",
-                discharge_limit_kw=6.0 / settings.eta_discharge,
+                discharge_limit_kw=expected_ac / settings.eta_discharge,
             ),
         ]
     )
@@ -601,8 +606,8 @@ async def test_export_discharge_limit_is_clamped_to_meter_headroom() -> None:
         and service == "set_value"
         and data["entity_id"] == settings.battery_control_discharge_limit_entity
     ]
-    assert writes[-1]["value"] == pytest.approx(6.0 / settings.eta_discharge)
-    assert result.control.commanded_power_kw == pytest.approx(6.0 / settings.eta_discharge)
+    assert writes[-1]["value"] == pytest.approx(expected_ac / settings.eta_discharge)
+    assert result.control.commanded_power_kw == pytest.approx(expected_ac / settings.eta_discharge)
 
 
 @pytest.mark.asyncio

@@ -178,6 +178,7 @@ class Service(BatteryMixin, PlanningMixin):
             inverter_ac_limit_kw=s.inverter_limit_kw,
             site_import_limit_kw=s.site_import_limit_kw,
             site_export_limit_kw=s.site_export_limit_kw,
+            export_operating_margin_pct=s.export_operating_margin_pct,
         )
 
     def _load_accepted_capabilities(self) -> EquipmentCapabilities | None:
@@ -293,6 +294,7 @@ class Service(BatteryMixin, PlanningMixin):
                 "inverter_ac_limit_kw": s.inverter_limit_kw,
                 "site_import_limit_kw": s.site_import_limit_kw,
                 "site_export_limit_kw": s.site_export_limit_kw,
+                "export_operating_margin_pct": s.export_operating_margin_pct,
             },
             "effective": (
                 self._capability_resolution.effective.as_dict()
@@ -332,6 +334,7 @@ class Service(BatteryMixin, PlanningMixin):
             "battery_round_trip_efficiency": s.battery_round_trip_efficiency,
             "site_import_limit_kw": s.site_import_limit_kw,
             "site_export_limit_kw": s.site_export_limit_kw,
+            "export_operating_margin_pct": s.export_operating_margin_pct,
             "inverter_limit_kw": s.inverter_limit_kw,
             "degradation_cost_pln_per_kwh": s.degradation_cost_pln_per_kwh,
             "import_price_adjustment_pln_kwh": s.import_price_adjustment_pln_kwh,
@@ -1262,7 +1265,7 @@ class Service(BatteryMixin, PlanningMixin):
             eta_charge=s.eta_charge,
             eta_discharge=s.eta_discharge,
             site_import_limit_kw=capabilities.site_import_limit_kw,
-            site_export_limit_kw=capabilities.site_export_limit_kw,
+            site_export_limit_kw=capabilities.export_operating_limit_kw,
             inverter_limit_kw=capabilities.inverter_ac_limit_kw,
             degradation_cost_pln_per_kwh=s.degradation_cost_pln_per_kwh,
             import_price_adjustment_pln_kwh=s.import_price_adjustment_pln_kwh,

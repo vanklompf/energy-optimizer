@@ -99,6 +99,12 @@ class EffectiveCapabilities:
     inverter_ac_limit_kw: float
     site_import_limit_kw: float
     site_export_limit_kw: float
+    export_operating_margin_pct: float = 0.0
+
+    @property
+    def export_operating_limit_kw(self) -> float:
+        """Meter-side command/planning target, never the hard trip threshold."""
+        return self.site_export_limit_kw * (1.0 - self.export_operating_margin_pct / 100.0)
 
     @property
     def grid_import_limit_kw(self) -> float:
@@ -113,6 +119,7 @@ class EffectiveCapabilities:
             **asdict(self),
             "grid_import_limit_kw": self.grid_import_limit_kw,
             "grid_export_limit_kw": self.grid_export_limit_kw,
+            "export_operating_limit_kw": self.export_operating_limit_kw,
         }
 
 
@@ -137,6 +144,7 @@ def resolve_capabilities(
     inverter_ac_limit_kw: float | None,
     site_import_limit_kw: float | None,
     site_export_limit_kw: float | None,
+    export_operating_margin_pct: float = 0.0,
 ) -> CapabilityResolution:
     """Apply each configured value as discovery ceiling or standalone fallback."""
 
@@ -152,6 +160,8 @@ def resolve_capabilities(
         return min(values)
 
     errors: list[str] = []
+    if not math.isfinite(export_operating_margin_pct) or not 0 <= export_operating_margin_pct < 100:
+        errors.append("export_operating_margin_invalid")
     usable = discovered if discovered is not None and discovered.valid else None
     capacity = rating(
         "battery_capacity",
@@ -190,6 +200,7 @@ def resolve_capabilities(
             inverter_ac_limit_kw=inverter,
             site_import_limit_kw=site_import_limit_kw,
             site_export_limit_kw=site_export_limit_kw,
+            export_operating_margin_pct=export_operating_margin_pct,
         ),
         (),
     )
@@ -228,7 +239,7 @@ def export_command_limit_kw(
 ) -> float:
     """Bound shared PV/battery AC output separately from whole-site export."""
     headroom_kw = (
-        min(capabilities.site_export_limit_kw, meter_limit_kw) + house_demand_kw - pv_power_kw
+        min(capabilities.export_operating_limit_kw, meter_limit_kw) + house_demand_kw - pv_power_kw
     )
     return max(
         0.0,

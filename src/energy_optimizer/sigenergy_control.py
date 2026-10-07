@@ -1602,5 +1602,6 @@ def _configured_capabilities(settings: Settings) -> EffectiveCapabilities | None
         inverter_ac_limit_kw=settings.inverter_limit_kw,
         site_import_limit_kw=settings.site_import_limit_kw,
         site_export_limit_kw=settings.site_export_limit_kw,
+        export_operating_margin_pct=settings.export_operating_margin_pct,
     )
     return resolution.effective
