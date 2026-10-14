@@ -40,11 +40,12 @@ def native_case(
     grid_import: Any, grid_export: Any, available: Any, previous: Any,
     params: Any, dt_h: float, soc_start: float, big_m: float,
     limiter: Any, clipping: Any,
-) -> None:
+) -> tuple[float, float]:
     """Enforce the existing native transition for one discrete EV load case.
 
     Off/full/final-partial are constant loads, retaining tight native min constraints
     instead of allowing a continuous EV load to manipulate local dispatch.
+    Return each case's charge/discharge caps for an aggregate relaxation bound.
     """
     absent = 1 - selected
     inactive = 1 - local_mode + absent
@@ -79,6 +80,7 @@ def native_case(
             local_discharge >= available
             - max(0.0, max(upper, soc_start) - params.soc_min_kwh) * (limiter + inactive)
         )
+        return 0.0, discharge
     else:
         charge = min(-net * params.eta_charge, params.max_charge_kw * dt_h)
         problem += local_discharge <= params.max_discharge_kw * dt_h * absent
@@ -89,3 +91,4 @@ def native_case(
         problem += local_charge <= charge + params.max_charge_kw * dt_h * absent
         problem += local_charge >= charge * (limiter - inactive)
         problem += local_charge >= upper - previous - (upper - floor) * (limiter + inactive)
+        return charge, 0.0

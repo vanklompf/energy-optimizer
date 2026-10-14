@@ -70,6 +70,10 @@ and incumbent. Readiness, economic search, and fixed-EV recovery remain separate
 `optimality_scope` distinguishes a joint solve from an optimal battery solve under
 a feasible fixed EV schedule. Admission still requires an optimal final solve.
 
+Native off/full/final-partial EV cases also supply weighted charge/discharge
+caps to strengthen the joint MILP relaxation without changing integer
+feasibility or the candidate set. See [the measured formulation change](SOLVER_NATIVE_BOUNDS.md).
+
 Timeout episodes survive restart and close only after an optimal actionable plan
 is persisted. Exceptional events retain their stage summaries after runs expire.
 The latest timeout's normalized inputs overwrite one bounded `solver_replay`

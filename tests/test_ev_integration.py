@@ -95,6 +95,58 @@ def test_joint_native_dispatch_matches_independent_transition(pv, soc):
         soc = step.soc_kwh_end
 
 
+@pytest.mark.parametrize("soc", [1.0, 2.0, 9.7])
+@pytest.mark.parametrize("first_duration", [0.1, 0.25])
+def test_joint_native_bounds_preserve_exhaustive_ev_optimum(soc, first_duration):
+    """Check integer feasibility/economics against native replay, not the MILP bounds."""
+    p = replace(
+        joint(grid_charge_enabled=False, export_enabled=False, inverter_limit_kw=2,
+              site_import_limit_kw=3, site_export_limit_kw=1,
+              ev_early_value_pln_kwh_hour=0),
+        ev_target_ac_kwh=0.8,
+    )
+    start = dt.datetime(2026, 10, 14, 10, tzinfo=dt.UTC)
+    slots = [
+        replace(interval(0), interval_start=(start + dt.timedelta(minutes=15*i)).isoformat(),
+                dt_hours=first_duration if i == 0 else 0.25,
+                ev_available=i != 2, pv_energy_kwh=pv, load_energy_kwh=0.2,
+                buy_price=buy, sell_price=0.1)
+        for i, (pv, buy) in enumerate([(0.05, 0.2), (0.4, -0.1), (1.8, 0.3), (0.1, 1.2)])
+    ]
+
+    def enumerate_cost(index, battery, delivered):
+        if index == len(slots):
+            return -p.ev_efficiency * delivered * p.ev_full_value_pln_kwh
+        slot = slots[index]
+        capacity = p.ev_charge_power_kw * slot.dt_hours
+        remaining = p.ev_target_ac_kwh - delivered
+        choices = [0.0]
+        if slot.ev_available and remaining > 1e-8:
+            # Fixed-power slots or one final remainder that completes the target.
+            choices.append(min(capacity, remaining))
+        costs = []
+        for energy in choices:
+            try:
+                native = predict_transition(
+                    soc_start_kwh=battery,
+                    net_demand_kwh=slot.load_energy_kwh + energy - slot.pv_energy_kwh,
+                    pv_energy_kwh=slot.pv_energy_kwh, dt_hours=slot.dt_hours,
+                    mode=Mode.LOCAL_MSC, commanded_battery_kwh=0, params=p,
+                )
+            except ValueError:  # Demand cannot be served within the physical import ceiling.
+                continue
+            cost = (native.grid_import_kwh * slot.buy_price
+                    - native.grid_export_kwh * slot.sell_price
+                    + (native.battery_charge_kwh + native.battery_discharge_kwh)
+                    * p.degradation_cost_pln_per_kwh)
+            costs.append(cost + enumerate_cost(index + 1, native.soc_kwh_end, delivered + energy))
+        return min(costs, default=float("inf"))
+
+    result = optimise_modes(slots, soc, p)
+    assert result.status == "optimal"
+    assert result.objective_pln == pytest.approx(enumerate_cost(0, soc, 0), abs=1e-6)
+
+
 @pytest.mark.parametrize("hour,active,next_day", [
     (8, False, False), (9, True, False), (12, True, False),
     (17, True, False), (18, False, True), (23, False, True),

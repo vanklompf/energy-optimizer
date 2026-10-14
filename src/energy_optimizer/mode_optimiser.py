@@ -544,8 +544,10 @@ def optimise_modes(
         limiter = problem.add_variable(f"native_limiter_{i}", cat="Binary")
         clipping = problem.add_variable(f"pv_clipping_{i}", cat="Binary")
         problem += limiter <= local_mode
+        native_charge_caps = []
+        native_discharge_caps = []
         for case_index, (case_energy, selected) in enumerate(ev_cases[i]):
-            native_case(
+            charge_cap, discharge_cap = native_case(
                 problem, name=f"{i}_{case_index}", selected=selected,
                 load=interval.load_energy_kwh + case_energy, pv=interval.pv_energy_kwh,
                 output=output, clipped=clipped, local_mode=local_mode,
@@ -555,6 +557,12 @@ def optimise_modes(
                 previous=previous, params=params, dt_h=dt_h, soc_start=soc_start_kwh, big_m=big_m,
                 limiter=limiter, clipping=clipping,
             )
+            native_charge_caps.append(charge_cap * selected)
+            native_discharge_caps.append(discharge_cap * selected)
+        # The EV cases form a partition. These valid weighted bounds also hold
+        # for fractional choices, where separate big-M case bounds are weak.
+        problem += local_charge[i] <= pulp.lpSum(native_charge_caps)
+        problem += local_discharge[i] <= pulp.lpSum(native_discharge_caps)
 
         # Grid charging is permitted only when current PV does not create a site surplus.
         problem += (
