@@ -24,5 +24,9 @@ event-loop blocker investigation) remains deferred. This change does not
 establish the delay's cause or reconstruct historical successful delivery.
 Verification on 14 October: **815 tests passed**, `make lint` passed,
 `make typecheck` passed (39 source files), and `make fe-build` passed, in that
-order. The focused scheduler/MQTT suite passed **31 tests**. Deployment evidence
-will be recorded after the ansible-nas release.
+order. The focused scheduler/MQTT suite passed **31 tests**. Committed as
+`72c1853` and deployed to HpeNas on 14 October. Installed registration confirms
+the 2-second grace; runtime source manifests match the committed tree and
+current watchdog/MQTT/controller status is healthy. See
+[release evidence](2026-10-14_RELIABILITY_RELEASE.md). Ordinary recurrence
+observation remains follow-up work.

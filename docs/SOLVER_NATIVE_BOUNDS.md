@@ -1,8 +1,10 @@
 # Joint-solver native-dispatch bounds (14 October 2026)
 
-Addresses KB proposition **R3 — joint economic-search performance**. Applied to
-the local checkout based on `27c8a62`; deployment and a subsequent operational
-timeout-rate comparison are pending.
+Addresses KB proposition **R3 — joint economic-search performance**. Committed
+as `4f29065`, deployed to HpeNas with release `72c1853` on 14 October. Runtime
+source manifests matched; bootstrap planning reached a joint optimum in
+2.887 seconds. See [release evidence](2026-10-14_RELIABILITY_RELEASE.md).
+A sustained operational timeout-rate comparison remains follow-up work.
 
 ## Applied change
 
@@ -85,8 +87,8 @@ suite emitted the existing HTTP-client deprecation warnings.
 
 ## Remaining evidence
 
-One retained timeout is not a production workload distribution. After any
-deployment through ansible-nas, compare joint-search timeouts, solve durations,
+One retained timeout is not a production workload distribution. Following the
+verified ansible-nas deployment, compare joint-search timeouts, solve durations,
 readiness and scope across ordinary planning windows before closing the
 operational R3 issue. Preserve attribution to deployed source and do not
 interpret quiet days or fixed-EV recovery as globally optimal EV scheduling.
