@@ -1,6 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
+
+import pytest
+from apscheduler.events import EVENT_JOB_EXECUTED, EVENT_JOB_MISSED
+from apscheduler.executors.base import run_coroutine_job
 
 from energy_optimizer.config import Settings
 from energy_optimizer.scheduler import build_scheduler
@@ -39,6 +44,40 @@ def test_scheduler_registers_serialized_battery_control_and_heartbeat() -> None:
     assert control.coalesce is True
     assert str(control.trigger) == "interval[0:00:30]"
     assert str(heartbeat.trigger) == "interval[0:00:15]"
+    assert heartbeat.misfire_grace_time == 2
+    assert heartbeat.max_instances == 1
+    assert heartbeat.coalesce is True
+    assert settings.battery_control_heartbeat_expiry_seconds == 60
+
+
+@pytest.mark.parametrize("lateness,expected", [(1.3, EVENT_JOB_EXECUTED), (2.1, EVENT_JOB_MISSED)])
+async def test_heartbeat_dispatch_grace_uses_real_executor(monkeypatch, lateness, expected):
+    now = dt.datetime(2026, 10, 14, 12, tzinfo=dt.UTC)
+
+    class FixedDateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr("apscheduler.executors.base.datetime", FixedDateTime)
+    store = Store(":memory:")
+    store.create_all()
+    service = Service(Settings(db=":memory:", mqtt_enabled=False), store)
+    calls = []
+
+    async def publish():
+        calls.append("fresh_heartbeat")
+
+    monkeypatch.setattr(service, "publish_battery_heartbeat", publish)
+    scheduler = build_scheduler(service)
+    job = scheduler.get_job("battery_heartbeat")
+    events = await run_coroutine_job(
+        job, "default", [now - dt.timedelta(seconds=lateness)], "test.heartbeat",
+    )
+    assert [event.code for event in events] == [expected]
+    assert calls == (["fresh_heartbeat"] if expected == EVENT_JOB_EXECUTED else [])
+    assert not hasattr(scheduler.get_job("battery_control"), "misfire_grace_time")
+    store.engine.dispose()
 
 
 def test_scheduler_registers_daily_operational_history_cleanup() -> None:

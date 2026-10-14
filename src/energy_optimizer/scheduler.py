@@ -205,6 +205,7 @@ def build_scheduler(service: Service) -> AsyncIOScheduler:
         id="battery_heartbeat",
         max_instances=1,
         coalesce=True,
+        misfire_grace_time=2,
     )
     scheduler.add_job(
         _instrument("prices", _prices),
