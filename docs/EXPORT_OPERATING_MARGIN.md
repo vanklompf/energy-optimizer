@@ -1,5 +1,10 @@
 # Export operating margin (2026-10-07)
 
+Current-setting update (15 Oct UTC / 16 Oct CEST): the deployed effective
+ceiling is **5.0 kW**, with **3% / 4.85 kW** operating target. The 4.0/3.88 kW
+settings and samples below are the **7 October calibration regime**, retained
+as dated evidence. See [the latest release record](2026-10-15_R4_R5_RELEASE.md).
+
 HpeNas sets `EO_EXPORT_OPERATING_MARGIN_PCT=3.0`: the 4.0 kW hard meter
 ceiling remains unchanged; the planning and battery-command operating target
 is **3.88 kW**, reserving **120 W**. Generic image/role defaults remain 0%

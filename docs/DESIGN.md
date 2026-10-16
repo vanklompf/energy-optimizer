@@ -176,6 +176,18 @@ The MILP enforces that same native dispatch with physical constraints, not an
 objective penalty: a full battery or exhausted reserve is normal, not a reason
 to enter Remote EMS.
 
+At an expired action's boundary, an adjacent slot with the same direction,
+actual command mode and cutoff can continue remotely. It goes through the
+existing live authorization, bounded command and physical verification path,
+without returning to local mode between slots. One transaction completes the
+predecessor and claims the successor as `STARTING`; normal restart/shutdown
+restoration therefore still has one current actuator owner. `HANDOFF` evidence
+links the slots and explicitly distinguishes continued remote operation from
+a verified local restore. Different/local/unavailable plans use normal restoration.
+Sampled energy is partitioned at the boundary; continuous delivery during command
+verification is retained in the successor's budget. These remain telemetry
+estimates, not authoritative settlement energy.
+
 Displayed usable-empty and the control minimum are fixed at 0%; neither is an
 `EO_*` setting. The BMS owns the physical protection reserve.
 `EO_BATTERY_SOC_MIN_PCT` is the only configurable minimum-SoC policy and remains

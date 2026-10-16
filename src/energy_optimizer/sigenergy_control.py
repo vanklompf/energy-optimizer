@@ -164,6 +164,7 @@ class SigenergyController:
         *,
         previous_direction: ControlDirection | None = None,
         cancel_event: asyncio.Event | None = None,
+        continuation_mode: str | None = None,
     ) -> SigenergyControlResult:
         self._service_calls = []
         self._ack_results = []
@@ -222,6 +223,22 @@ class SigenergyController:
             )
 
         physical = await self._read_physical()
+        if continuation_mode is not None and (
+            physical.ems_mode != continuation_mode
+            or (intent.grid_charge and intent.charge_mode != continuation_mode)
+        ):
+            return await self._failure_fallback(
+                command_id, "continuation_mode_changed", t0, cancel_event,
+            )
+        if continuation_mode is not None:
+            capabilities = self._require_capabilities()
+            if any(value is None or not math.isfinite(value) or value > limit for value, limit in (
+                (physical.grid_import_kw, capabilities.grid_import_limit_kw),
+                (physical.grid_export_kw, capabilities.grid_export_limit_kw),
+            )):
+                return await self._failure_fallback(
+                    command_id, "continuation_grid_flow_invalid", t0, cancel_event,
+                )
         if intent.direction == ControlDirection.CHARGE:
             from .charge_strategy import charge_mode, charge_strategy_blocker
 
@@ -253,6 +270,10 @@ class SigenergyController:
 
         # 1-3: Remote EMS off path — dormant Standby then configured limits.
         remote = await self._ha.get_state(self.remote_switch)
+        if continuation_mode is not None and (remote is None or remote.state != "on"):
+            return await self._failure_fallback(
+                command_id, "continuation_remote_off", t0, cancel_event,
+            )
         if remote is None or remote.state in {"unknown", "unavailable", None}:
             return self._fail(
                 command_id, ControllerState.LOCKOUT, "remote_switch_unavailable", t0, lockout=True
@@ -315,7 +336,8 @@ class SigenergyController:
             )
         if intent.direction == ControlDirection.DISCHARGE:
             return await self._command_discharge(
-                intent, command_id, t0, cancel_event=cancel_event
+                intent, command_id, t0, cancel_event=cancel_event,
+                continuation_mode=continuation_mode,
             )
         return self._fail(command_id, ControllerState.ARMED_IDLE, "unsupported_direction", t0)
 
@@ -435,6 +457,7 @@ class SigenergyController:
         t0: float,
         *,
         cancel_event: asyncio.Event | None,
+        continuation_mode: str | None = None,
     ) -> SigenergyControlResult:
         s = self._settings
         # Give the inverter the action-specific cut-off. Cut-off
@@ -452,6 +475,10 @@ class SigenergyController:
             )
 
         mode, physical = await self._export_mode()
+        if continuation_mode is not None and mode != continuation_mode:
+            return await self._failure_fallback(
+                command_id, "continuation_mode_changed", t0, cancel_event,
+            )
         if mode not in SIGENERGY_DISCHARGE_MODES:
             return self._fail(command_id, ControllerState.ARMED_IDLE, "discharge_mode_invalid", t0)
         if not self._headroom_telemetry_fresh(physical):

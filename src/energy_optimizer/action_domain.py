@@ -42,7 +42,8 @@ _TRANSITIONS = {
         ActionStatus.CANCELLED,
     },
     ActionStatus.STARTING: {ActionStatus.ACTIVE, ActionStatus.RESTORING_LOCAL},
-    ActionStatus.ACTIVE: {ActionStatus.RESTORING_LOCAL},
+    # Direct completion transfers ownership to an adjacent remote continuation.
+    ActionStatus.ACTIVE: {ActionStatus.RESTORING_LOCAL, ActionStatus.COMPLETED},
     ActionStatus.RESTORING_LOCAL: set(TERMINAL_STATUSES) | {ActionStatus.RECOVERY_REQUIRED},
     ActionStatus.RECOVERY_REQUIRED: {ActionStatus.RESTORING_LOCAL},
 }
