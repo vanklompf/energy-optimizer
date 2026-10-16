@@ -177,7 +177,9 @@ class HaClient:
         HA 2026.8.1 updates an unchanged State.last_reported in memory without
         invalidating its cached REST JSON. Rendering the State fields directly
         preserves actual report times; neither request time nor template time is
-        substituted for a source observation. /api/template only renders data.
+        substituted for a source observation. Only capability/control metadata is
+        rendered: unrelated integration attributes can contain non-JSON values.
+        /api/template only renders data.
         """
         if not entity_ids:
             return {}
@@ -189,7 +191,10 @@ class HaClient:
             "{% for entity_id in " + json.dumps(entity_ids) + " %}"
             "{% set s = states[entity_id] %}{% if s is defined and s is not none %}"
             "{% set ns.rows = ns.rows + [dict(entity_id=s.entity_id, state=s.state, "
-            "attributes=s.attributes, last_changed=s.last_changed.isoformat(), "
+            "attributes=dict(unit_of_measurement=s.attributes.get('unit_of_measurement'), "
+            "options=s.attributes.get('options'), min=s.attributes.get('min'), "
+            "max=s.attributes.get('max'), step=s.attributes.get('step')), "
+            "last_changed=s.last_changed.isoformat(), "
             "last_updated=s.last_updated.isoformat(), "
             "last_reported=s.last_reported.isoformat() if s.last_reported is not none "
             "else none)] %}{% endif %}{% endfor %}{{ ns.rows | tojson }}"

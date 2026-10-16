@@ -30,12 +30,20 @@ without direct-state captures cannot establish whether every missed report was
 serialization-related or whether additional source outages also occurred.
 
 `HaClient.get_states()` now renders the requested entities through HA's read-only
-`POST /api/template`, reading `state`, attributes and the three timestamps directly
+`POST /api/template`, reading `state`, required metadata and the three timestamps directly
 from the State fields. It never serializes `State.as_dict()` or supplies `now()` as
 source time. This replaces one bulk state GET with one bounded read-only render;
 it does not cause a device refresh, service call or new polling job. Missing entities
 remain missing; malformed/failed renders use the existing bounded retries and raise
 `HaError`, without silently falling back to known-stale REST serialization.
+
+Batch metadata is limited to `unit_of_measurement`, select `options`, and number
+`min`/`max`/`step`. The first deployment exposed datetime-valued Mercedes attributes
+that HA's template JSON filter cannot serialize; unrelated attributes are excluded
+instead of allowing them to break EV collection and planning. A read-only live
+check of the corrected client returned all 13 requested EV/capability entities,
+including the rated-capacity unit and mode options. The regression renders native
+datetime-valued attributes and verifies that required control metadata survives.
 
 Physical verification still requires post-request source evidence and three distinct
 battery reports. Frozen, missing, pre-request and future report times cannot pass
@@ -43,11 +51,11 @@ merely because template requests succeed. Single-entity reads used for ordinary
 acknowledgments retain their existing state-change semantics. No timeout, neutral
 band, OFF/recovery behavior, integration overlay or HA runtime file is changed.
 
-Verification on 16 October: **47 focused tests passed** with networking disabled.
+Verification on 16 October: **48 focused tests passed** with networking disabled.
 Jinja-rendered HTTP/controller regressions cover advancing unchanged-zero reports,
 duplicate reports counting once, pre-request/missing/future source rejection, and
 bounded HTTP/JSON/shape failures without cached-REST fallback. The final cumulative
-gate passed **864 tests**, lint, typecheck (39 source files) and frontend build, in
+gate passed **865 tests**, lint, typecheck (39 source files) and frontend build, in
 that order. Separate read-only live requests exercised the exact corrected client
 against HA; no controller/service was started for that validation.
 

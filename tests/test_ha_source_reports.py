@@ -64,6 +64,28 @@ async def test_batch_reads_native_report_time_without_using_cached_state_dict():
     assert len(calls) == 1
 
 
+async def test_batch_keeps_control_metadata_without_serializing_vehicle_datetime_attributes():
+    now = dt.datetime.now(dt.UTC)
+    vehicle = source_state("sensor.vehicle_soc", "38", reported_at=now)
+    vehicle.attributes = {"unit_of_measurement": "%", "last_seen": now}
+    control = source_state("select.mode", "Standby", reported_at=now)
+    control.attributes = {"options": ["Standby", "Maximum Self Consumption"]}
+    limit = source_state("number.limit", "5", reported_at=now)
+    limit.attributes = {"min": 0, "max": 10, "step": 0.1, "unit_of_measurement": "kW"}
+    states = {state.entity_id: state for state in (vehicle, control, limit)}
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda request: render_request(request, states),
+    )) as transport:
+        async with HaClient("http://ha.local:8123", "dummy", client=transport) as ha:
+            observed = await ha.get_states(list(states))
+    assert observed[vehicle.entity_id].as_float() == 38
+    assert observed[vehicle.entity_id].attributes["unit_of_measurement"] == "%"
+    assert "last_seen" not in observed[vehicle.entity_id].attributes
+    assert observed[control.entity_id].attributes["options"] == control.attributes["options"]
+    assert observed[limit.entity_id].attributes == {"options": None, **limit.attributes}
+
+
 @pytest.mark.parametrize("reports", ["advancing", "frozen", "pre_request", "missing", "future"])
 async def test_real_controller_counts_source_reports_not_template_requests(reports):
     settings = _settings().model_copy(update={
