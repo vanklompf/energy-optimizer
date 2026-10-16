@@ -11,7 +11,8 @@ unchanged values can still demonstrate a live source.
 
 ### Source-report transport correction (16 October, R4)
 
-**Implemented locally; deployment and natural-operation efficacy pending.**
+**Deployed to HpeNas on 16 October as release `6c5de19`; sustained natural-operation
+efficacy remains under observation.** See [release evidence](2026-10-16_R4_R10_RELEASE.md).
 On the inspected HA **2026.8.1**, `StateMachine.async_set_internal()` updates an
 unchanged state's `last_reported` but does not invalidate its cached `_as_dict`,
 `as_dict_json` or `json_fragment`. Both single-entity and bulk state REST views
