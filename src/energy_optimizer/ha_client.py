@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import json
 import logging
 import re
 import time
@@ -171,17 +172,39 @@ class HaClient:
         raise HaError(f"HA get_state({entity_id}) failed") from last_exc
 
     async def get_states(self, entity_ids: list[str]) -> dict[str, HaState | None]:
+        """Read source reports directly, bypassing HA's cached State serialization.
+
+        HA 2026.8.1 updates an unchanged State.last_reported in memory without
+        invalidating its cached REST JSON. Rendering the State fields directly
+        preserves actual report times; neither request time nor template time is
+        substituted for a source observation. /api/template only renders data.
+        """
+        if not entity_ids:
+            return {}
         client = self._require_client()
         requested = set(entity_ids)
-        url = f"{self._base_url}/api/states"
+        url = f"{self._base_url}/api/template"
+        template = (
+            "{% set ns = namespace(rows=[]) %}"
+            "{% for entity_id in " + json.dumps(entity_ids) + " %}"
+            "{% set s = states[entity_id] %}{% if s is defined and s is not none %}"
+            "{% set ns.rows = ns.rows + [dict(entity_id=s.entity_id, state=s.state, "
+            "attributes=s.attributes, last_changed=s.last_changed.isoformat(), "
+            "last_updated=s.last_updated.isoformat(), "
+            "last_reported=s.last_reported.isoformat() if s.last_reported is not none "
+            "else none)] %}{% endif %}{% endfor %}{{ ns.rows | tojson }}"
+        )
         last_exc: Exception | None = None
         for attempt in range(1, self._max_retries + 1):
             try:
-                resp = await client.get(url, headers=self._headers())
+                resp = await client.post(url, headers=self._headers(), json={"template": template})
                 resp.raise_for_status()
+                payloads = resp.json()
+                if not isinstance(payloads, list):
+                    raise ValueError("HA state template did not return a list")
                 states = {
                     state.entity_id: state
-                    for payload in resp.json()
+                    for payload in payloads
                     if isinstance(payload, dict)
                     and (state := _parse_state(payload)).entity_id in requested
                 }

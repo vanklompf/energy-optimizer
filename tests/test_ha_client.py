@@ -384,7 +384,7 @@ def test_redact_secrets_masks_bearer_token() -> None:
 async def test_control_snapshot_validates_bounds_and_options() -> None:
     select_id = "select.mode"
     number_id = "number.limit"
-    bulk = respx.get("http://ha.local:8123/api/states").mock(
+    bulk = respx.post("http://ha.local:8123/api/template").mock(
         return_value=httpx.Response(
             200,
             json=[
