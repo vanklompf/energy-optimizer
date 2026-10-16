@@ -103,29 +103,33 @@ make shell
 All settings use the `EO_` env prefix (see `.env.example`). Required for real use:
 `EO_HA_TOKEN`, `EO_PSTRYK_API_KEY`, MQTT credentials, PV planes, and site/inverter limits.
 
-EV control (`EO_EV_CONTROL_ENABLED`) is off by default. Planning targets
+EV control (`EO_EV_CONTROL_ENABLED`) is off by default. When enabled and the vehicle
+is freshly observed connected, planning targets
 `EO_EV_MINIMUM_TARGET_SOC_PCT` (50% by default) throughout the local readiness window
 `EO_EV_READINESS_START_HOUR=9` to `EO_EV_READINESS_END_HOUR=18`, exposing shortfalls
 when infeasible. Optional charging toward 100% may use solar or economical grid energy.
 `EO_EV_CHARGE_TO_100_ENTITY` requests immediate full charge when ON.
 
-A fresh, trustworthy EV SoC remains a joint battery/grid planning demand while the car
-is unplugged. `EO_EV_EXPECTED_ABSENCE_MINUTES=30` (finite, nonnegative minutes) assumes
-return after a short trip, anchored to the first persisted `EvTelemetry` unplugged
+While unplugged or with automatic EV control disabled, EV readiness remains diagnostic;
+it does not add hypothetical charging to the executable battery/grid plan.
+`EO_EV_EXPECTED_ABSENCE_MINUTES=30` (finite, nonnegative minutes) displays an informational
+return estimate, anchored to the first persisted `EvTelemetry` unplugged
 observation after the last known connected status—not the relay's `switch_changed`.
 If connection/departure history is missing, the earliest retained unplugged observation
 in the current episode is used. Unknown statuses do not establish a new connection.
-Replans and service restarts reuse that timestamp; after the expected return has elapsed,
-availability is assumed from the next planning interval rather than postponing return
-again. A measured reconnection ends the episode; the next unplugging starts a new one.
-There is no evening-only return restriction or new readiness window.
+Replans and service restarts reuse that timestamp. A missed return expires the estimate
+(`expected_connection_at=null`, `expected_return_expired=true`), rather than enabling
+future charging or sliding the clock forward. A measured reconnection ends the episode;
+the next unplugging starts a new one.
 
-The plan's EV commitment retains actual `available=false` while unplugged and publishes
-`expected_connection_at` separately. Planned energy, readiness time and SoC trajectory
-are conditional forecasts, never evidence of delivered charge; replanning always starts
-from measured SoC. Missing/stale SoC, faults and actual connected behavior retain their
-existing handling. This planning assumption does not change relay control or authorize
-live writes.
+With automatic control disabled, fresh measured charging is included once as fixed
+load in the current remaining planning slot, bounded by energy needed to reach 100%.
+Later slots do not assume continued manual charging. Manual charging starts/stops trigger
+debounced replanning; no relay schedule or readiness guarantee is produced. Load history
+excludes measured EV energy in either control mode, rejecting hours without covered
+charger telemetry instead of treating missing readings as zero. The plan's EV commitment
+records `control_enabled` and `observed_current_slot_ac_kwh` separately from scheduled
+`planned_ac_kwh`. Missing/stale EV readings cannot invent charging demand.
 
 Stationary battery control defaults to non-actuating: `EO_MODE=dry_run` and
 `EO_BATTERY_CONTROL_ENABLED=false`. Live actuation needs `EO_MODE=control` and

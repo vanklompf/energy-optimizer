@@ -255,16 +255,27 @@ multiple scheduler ticks.
 EV availability/SoC changes and full-charge overrides trigger debounced replanning
 from the minute collector in addition to quarter-hour planning. Charging retains the
 15-minute planning grid (with a remaining-duration first step) and relay minimum dwell times.
-Future availability assumes continued connection. While unplugged with trustworthy
-SoC and no fault, `ev_expected_absence_minutes` (30 minutes by default) assumes return
-after the first retained unplugged observation since the last known connection.
-Unknown statuses do not reset that episode; replans and process restarts reuse its
-persisted telemetry anchor. Expected return inside a step defers forecast charging to
-the next available step. This is conditional demand forecasting, not observed return,
-delivered energy or relay authorization; the existing unplugged-OFF predicate remains.
-EV power is subtracted from settled site consumption when building the household baseline;
-when automatic EV control is enabled, hours without covered charger telemetry are
-excluded and reported in load diagnostics. Billing remains entirely Pstryk-based.
+Flexible EV demand enters the executable battery/grid plan only with automatic EV control
+enabled and fresh observed connection. Continued connection may then be assumed for the
+horizon. Unplugged/disabled readiness deficits remain diagnostic, with no hypothetical
+EV delivery, readiness reward, dwell constraint or full-charge override in that solve.
+`ev_expected_absence_minutes` (30 minutes by default) provides an informational return
+estimate from the first retained unplugged observation since the last known connection.
+Unknown statuses do not reset that episode; replans and restarts reuse its persisted
+anchor. Once missed, the estimate expires instead of admitting future charging or moving
+forward at every replan. Reconnection supplies actual availability and starts normal
+readiness planning again.
+
+When EV automation is disabled, fresh measured charger power adds fixed demand only to
+the current remaining slot, capped at the energy needed to reach 100% from measured SoC.
+This is not a relay instruction or a claim of future manual charging. Manual charging
+starts/stops trigger debounced replanning, without retriggering on every watt change.
+The same added energy is persisted in the load forecast and exposed separately as
+`observed_current_slot_ac_kwh`; `planned_ac_kwh` remains scheduled relay charging.
+EV power is subtracted from settled site consumption in either control mode when building
+the household baseline. Hours without covered charger telemetry are excluded and reported
+in load diagnostics, avoiding double-counting manual charging. Billing remains entirely
+Pstryk-based.
 
 Each run's existing JSON diagnostics persist `ev_commitment`, including current
 readiness, recovery ETA, missing energy, policy values and predicted EV SoC trajectory.

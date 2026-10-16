@@ -103,7 +103,7 @@ def build_scheduler(service: Service) -> AsyncIOScheduler:
             except Exception:  # pragma: no cover
                 logger.exception("EV control job failed")
         if (
-            service.settings.ev_control_enabled and not plan_pipeline_lock.locked()
+            not failed and not plan_pipeline_lock.locked()
             and service.ev_planning_signature() != last_ev_signature
         ):
             await _plan(bootstrap=False)
@@ -162,8 +162,7 @@ def build_scheduler(service: Service) -> AsyncIOScheduler:
                 await service.collect_telemetry()
             async with ev_pipeline_lock:
                 await service.collect_ev_telemetry()
-                if service.settings.ev_control_enabled:
-                    last_ev_signature = service.ev_planning_signature()
+                last_ev_signature = service.ev_planning_signature()
 
         failed = False
         async with plan_pipeline_lock:

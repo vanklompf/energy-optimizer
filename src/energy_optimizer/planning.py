@@ -74,7 +74,6 @@ class PlanningMixin:
         now: dt.datetime | None = None,
         ev_available: bool = False,
         ev_departure_at: dt.datetime | None = None,
-        ev_available_from: dt.datetime | None = None,
     ) -> list[ModeIntervalInput]:
         """Expand prices and attach forecasts plus EV availability/deadline flags."""
         intervals: list[ModeIntervalInput] = []
@@ -92,9 +91,7 @@ class PlanningMixin:
                 load_map[start] if start in load_map else load_map.get(aligned, 0.0) * ratio
             )
 
-            slot_available = ev_available or bool(
-                ev_available_from is not None and start >= ev_available_from
-            )
+            slot_available = ev_available
             intervals.append(ModeIntervalInput(
                 interval_start=start.isoformat(),
                 dt_hours=duration,
@@ -423,7 +420,9 @@ class PlanningMixin:
             meter = meter_by_hour.get(hour)
             if meter is None:
                 continue
-            if self.settings.ev_control_enabled and hour not in ev_by_hour:
+            # Both controlled and manual charging are modeled separately from
+            # household demand. Missing EV history cannot establish a zero load.
+            if hour not in ev_by_hour:
                 missing_ev_hours += 1
                 continue
 

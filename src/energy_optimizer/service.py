@@ -481,6 +481,11 @@ class Service(BatteryMixin, PlanningMixin):
         """Material changes only: avoids replanning for every watt or relay readback."""
         now = utcnow()
         ev = ev_live_state(self._latest_ev_telemetry(), now)
+        if not self.settings.ev_control_enabled:
+            return (
+                "observed_load", ev.power_kw is not None and math.isfinite(ev.power_kw)
+                and ev.power_kw >= self.settings.ev_min_charging_power_kw,
+            )
         local = now.astimezone(ZoneInfo(self.settings.tz))
         available = ev.charging_status in (
             self.settings.ev_active_charging_statuses if ev.switch_on
@@ -922,14 +927,15 @@ class Service(BatteryMixin, PlanningMixin):
         capabilities = self.effective_capabilities
         ev_live = self._latest_ev_telemetry()
         ev_row_fresh = bool(
-            ev_live is not None and (now - _aware(ev_live.ts)).total_seconds() <= 10 * 60
+            ev_live is not None and 0 <= (now - _aware(ev_live.ts)).total_seconds() <= 10 * 60
         )
         ev_soc_trustworthy = bool(
             ev_row_fresh and ev_live is not None
             and not ev_live.stale and ev_live.soc_pct is not None
         )
         ev_available = bool(
-            ev_row_fresh
+            s.ev_control_enabled
+            and ev_row_fresh
             and ev_live is not None
             and not ev_live.stale
             and not ev_live.fault
@@ -941,6 +947,7 @@ class Service(BatteryMixin, PlanningMixin):
             )
         )
         expected_connection_at = None
+        expected_return_expired = False
         if (
             ev_soc_trustworthy and ev_live is not None and not ev_live.fault
             and ev_live.soc_pct is not None
@@ -950,13 +957,15 @@ class Service(BatteryMixin, PlanningMixin):
             expected_connection_at = self._ev_unplugged_since(ev_live) + dt.timedelta(
                 minutes=s.ev_expected_absence_minutes
             )
+            if expected_connection_at <= now:
+                expected_return_expired = True
+                expected_connection_at = None
         candidate_intervals = self._build_intervals(
             prices,
             pv_map,
             load_map,
             now=now,
             ev_available=ev_available,
-            ev_available_from=expected_connection_at,
         )
         interval_starts = [
             dt.datetime.fromisoformat(i.interval_start)
@@ -979,9 +988,29 @@ class Service(BatteryMixin, PlanningMixin):
             load_map,
             now=now,
             ev_available=ev_available,
-            ev_available_from=expected_connection_at,
             ev_departure_at=ev_requirements.departure_at,
         )
+        # An unmanaged charger is observed load, not a flexible relay schedule.
+        # Carry measured power only through the current remaining slot; later
+        # slots wait for new observations rather than assuming a future session.
+        observed_ev_kwh = 0.0
+        if (
+            not s.ev_control_enabled and intervals and ev_row_fresh
+            and ev_live is not None and not ev_live.stale
+            and ev_live.power_kw is not None and math.isfinite(ev_live.power_kw)
+            and ev_live.power_kw >= s.ev_min_charging_power_kw
+        ):
+            observed_ev_kwh = ev_live.power_kw * intervals[0].dt_hours
+            if ev_soc_trustworthy and ev_live.soc_pct is not None:
+                observed_ev_kwh = min(observed_ev_kwh, ev_requirements.target_ac_kwh)
+            first = intervals[0]
+            intervals[0] = replace(
+                first, load_energy_kwh=first.load_energy_kwh + observed_ev_kwh,
+            )
+            load_map = {
+                **load_map,
+                dt.datetime.fromisoformat(first.interval_start): intervals[0].load_energy_kwh,
+            }
         if ev_available and ev_live is not None and ev_live.switch_changed is not None:
             dwell_end = _aware(ev_live.switch_changed) + dt.timedelta(
                 minutes=s.ev_min_on_minutes if ev_live.switch_on else s.ev_min_off_minutes
@@ -1021,7 +1050,7 @@ class Service(BatteryMixin, PlanningMixin):
             )
         )
 
-        params = self.optimiser_params(ev_requirements)
+        params = self.optimiser_params(ev_requirements if ev_available else None)
         soc_start_kwh = (
             soc_pct_or_reserve(soc_start_pct, s.battery_soc_min_pct)
             / 100.0
@@ -1070,10 +1099,22 @@ class Service(BatteryMixin, PlanningMixin):
         commitment["expected_connection_at"] = (
             expected_connection_at.isoformat() if expected_connection_at else None
         )
-        if expected_connection_at is not None:
+        commitment["expected_return_expired"] = expected_return_expired
+        commitment["control_enabled"] = s.ev_control_enabled
+        commitment["observed_current_slot_ac_kwh"] = observed_ev_kwh
+        if not s.ev_control_enabled:
             commitment["availability_assumption"] = (
-                "expected return after observed unplugging; continued availability thereafter; "
-                "planned energy and SoC trajectory are conditional, not measured delivery"
+                "automatic EV control disabled; only measured charging in the current slot "
+                "is included as fixed load; no scheduled EV delivery assumed"
+            )
+        elif expected_connection_at is not None:
+            commitment["availability_assumption"] = (
+                "expected return after observed unplugging is informational only; "
+                "charging excluded until connection is observed"
+            )
+        elif expected_return_expired:
+            commitment["availability_assumption"] = (
+                "expected return missed; charging excluded until connection is observed"
             )
         elif not ev_available:
             commitment["availability_assumption"] = "unavailable; no expected return assumed"
@@ -1284,7 +1325,7 @@ class Service(BatteryMixin, PlanningMixin):
             ev_charge_power_kw=s.ev_charge_power_kw if ev else 0.0,
             ev_target_slots=ev.target_slots if ev else 0,
             ev_minimum_slots=ev.minimum_slots if ev else 0,
-            ev_joint=True,
+            ev_joint=ev is not None,
             ev_minimum_ac_kwh=ev.minimum_ac_kwh if ev else 0.0,
             ev_target_ac_kwh=ev.target_ac_kwh if ev else 0.0,
             ev_lower_band_ac_kwh=ev.optional_lower_band_ac_kwh if ev else 0.0,
@@ -1292,7 +1333,7 @@ class Service(BatteryMixin, PlanningMixin):
             ev_optional_value_pln_kwh=s.ev_optional_value_pln_kwh,
             ev_full_value_pln_kwh=s.ev_full_value_pln_kwh,
             ev_early_value_pln_kwh_hour=s.ev_early_value_pln_kwh_hour,
-            ev_force_charge=self.ev_charge_to_100_active,
+            ev_force_charge=self.ev_charge_to_100_active if ev else False,
         )
 
     # --- helpers -----------------------------------------------------------

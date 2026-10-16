@@ -256,11 +256,12 @@ async def test_unplugged_ev_shortfall_preserves_real_battery_authorization(monke
 
 
 @pytest.mark.parametrize("covered", [False, True])
-def test_load_baseline_subtracts_measured_ev_and_rejects_missing_coverage(covered):
+@pytest.mark.parametrize("enabled", [False, True])
+def test_load_baseline_subtracts_measured_ev_and_rejects_missing_coverage(covered, enabled):
     from energy_optimizer.store import EvTelemetry, PstrykMeterInterval, Telemetry
     from test_battery_control_loop import _service, _settings
 
-    service = _service(_settings(ev_control_enabled=True))
+    service = _service(_settings(ev_control_enabled=enabled))
     now = dt.datetime(2026, 9, 12, 14, tzinfo=dt.UTC)
     start = now - dt.timedelta(hours=1)
     with service.store.session() as session:
@@ -390,3 +391,36 @@ async def test_ev_changes_replan_once_and_unchanged_samples_do_not(monkeypatch):
     await tick()
     await tick()
     assert plans == [("unplugged",), ("connected",)]
+
+
+async def test_manual_charge_start_and_stop_replan_while_relay_automation_is_disabled(
+    settings, store, monkeypatch,
+):
+    from energy_optimizer.scheduler import build_scheduler
+    from energy_optimizer.service import Service
+    from energy_optimizer.store import EvTelemetry
+
+    now = dt.datetime(2026, 10, 16, 8, tzinfo=dt.UTC)
+    monkeypatch.setattr("energy_optimizer.service.utcnow", lambda: now)
+    service = Service(settings, store)
+    plans = []
+
+    async def no_op(*args, **kwargs):
+        pass
+
+    async def plan(*, prepare):
+        await prepare()
+        plans.append(service.ev_planning_signature())
+
+    monkeypatch.setattr(service, "collect_ev_telemetry", no_op)
+    monkeypatch.setattr(service, "control_battery", no_op)
+    monkeypatch.setattr(service, "run_optimise", plan)
+    tick = build_scheduler(service).get_job("ev_control").func
+    for power in (0, 1.8, 1.79, 0, 0):
+        with store.session() as session:
+            session.merge(EvTelemetry(
+                ts=now, soc_pct=40, power_kw=power, charging_status="2", switch_on=True,
+                stale=False, fault=False,
+            ))
+        await tick()
+    assert plans == [("observed_load", False), ("observed_load", True), ("observed_load", False)]

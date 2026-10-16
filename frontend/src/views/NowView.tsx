@@ -179,7 +179,7 @@ export default function NowView() {
                     )}
                   </dl>
                   <p className="muted">{ec.reason}</p>
-                  {ec.commitment?.expected_connection_at && <p className="muted">Forecast charging and readiness depend on the vehicle returning; planned energy is not delivered charge.</p>}
+                  {ec.commitment?.expected_connection_at && <p className="muted">Return estimate only; charging is excluded from the battery plan until connection is observed and automatic EV control is enabled.</p>}
                 </details>
               </>
             )}

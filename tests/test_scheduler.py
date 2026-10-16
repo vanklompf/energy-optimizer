@@ -161,6 +161,9 @@ async def test_startup_and_optimise_refresh_ev_before_planning_and_control() -> 
     class FakeService:
         settings = Settings(db=":memory:", mqtt_enabled=False)
 
+        def ev_planning_signature(self):
+            return ("observed_load", False)
+
         async def bootstrap(self):
             calls.append("bootstrap")
 
@@ -234,6 +237,9 @@ async def test_ev_control_runs_during_in_progress_optimisation_pipeline() -> Non
     class FakeService:
         settings = Settings(db=":memory:", mqtt_enabled=False)
 
+        def ev_planning_signature(self):
+            return ("observed_load", False)
+
         async def collect_ev_telemetry(self):
             calls.append("ev")
 
@@ -272,6 +278,9 @@ async def test_battery_control_runs_during_in_progress_optimisation_pipeline() -
 
     class FakeService:
         settings = Settings(db=":memory:", mqtt_enabled=False)
+
+        def ev_planning_signature(self):
+            return ("observed_load", False)
 
         async def collect_ev_telemetry(self):
             calls.append("ev")
@@ -342,6 +351,9 @@ async def test_optimise_failure_does_not_write_battery_while_local() -> None:
 
     class FakeService:
         settings = Settings(db=":memory:", mqtt_enabled=False)
+
+        def ev_planning_signature(self):
+            return ("observed_load", False)
 
         async def collect_ev_telemetry(self):
             calls.append("ev")

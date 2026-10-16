@@ -1,4 +1,4 @@
-"""Expected connection is a planning assumption, never relay authorization."""
+"""Only executable EV demand may influence the battery plan."""
 import datetime as dt
 import json
 
@@ -6,11 +6,15 @@ import pytest
 from sqlalchemy import select
 
 from energy_optimizer.service import Service
-from energy_optimizer.store import EvTelemetry, PlanStep, Price, Run, Store, Telemetry
+from energy_optimizer.store import EvTelemetry, Forecast, PlanStep, Price, Run, Store, Telemetry
 
 
-async def planned_service(settings, store, monkeypatch, now, **ev_fields):
+async def planned_service(
+    settings, store, monkeypatch, now, *, control_enabled=True, force_charge=False, **ev_fields,
+):
+    settings.ev_control_enabled = control_enabled
     service = Service(settings, store)
+    service.ev_charge_to_100_active = force_charge
     with store.session() as session:
         session.add(Telemetry(ts=now, soc_pct=15, stale=False))
         session.add(EvTelemetry(
@@ -39,7 +43,7 @@ async def planned_service(settings, store, monkeypatch, now, **ev_fields):
     return commitment, steps
 
 
-async def test_unplugged_known_soc_is_included_in_joint_short_trip_energy(
+async def test_expected_short_trip_return_is_informational_not_battery_demand(
     settings, store, monkeypatch,
 ):
     settings.ev_control_enabled = True
@@ -47,22 +51,20 @@ async def test_unplugged_known_soc_is_included_in_joint_short_trip_energy(
     now = dt.datetime(2026, 9, 28, 14, tzinfo=dt.UTC)  # 16:00 Warsaw
     commitment, steps = await planned_service(settings, store, monkeypatch, now)
     energy = sum(step.ev_charge_kwh for step in steps)
-    assert energy > 0
+    assert energy == 0
     arrival = now + dt.timedelta(minutes=30)
-    deadline = now + dt.timedelta(hours=2)
     assert commitment["available"] is False
     assert commitment["expected_connection_at"] == arrival.isoformat()
     assert commitment["availability_assumption"].startswith("expected return")
     assert commitment["ready_now"] is False
-    assert sum(step.ev_charge_kwh for step in steps
-               if arrival <= step.interval_start.replace(tzinfo=dt.UTC) < deadline) > 0
-    assert all(step.ev_charge_kwh == 0 for step in steps
-               if step.interval_start.replace(tzinfo=dt.UTC) < arrival)
-    # No solar or initial usable home battery: EV must appear in the joint grid balance.
-    assert sum(step.grid_import_kwh for step in steps) >= 30 + energy - 1e-5
+    assert commitment["ready_at"] is None
+    assert commitment["current_deficit_stored_kwh"] == pytest.approx(3.27)
+    assert commitment["planned_ac_kwh"] == 0
+    # No solar or usable home battery: only the real household demand is imported.
+    assert sum(step.grid_import_kwh for step in steps) == pytest.approx(30)
 
 
-async def test_return_anchor_survives_replanning_and_service_restart(
+async def test_return_anchor_expires_without_sliding_after_replan_or_restart(
     settings, tmp_path, monkeypatch,
 ):
     db = str(tmp_path / "ev-return.sqlite")
@@ -81,13 +83,13 @@ async def test_return_anchor_survives_replanning_and_service_restart(
             settings, store, monkeypatch, now, switch_changed=now,
         )
         assert commitment["expected_connection_at"] == (
-            departure + dt.timedelta(minutes=30)
-        ).isoformat()
+            (departure + dt.timedelta(minutes=30)).isoformat() if elapsed < 30 else None
+        )
+        assert commitment["expected_return_expired"] is (elapsed >= 30)
         assert commitment["available"] is False
         assert commitment["ready_now"] is False
         assert commitment["current_deficit_stored_kwh"] == pytest.approx(3.27)
-        if elapsed >= 30:
-            assert steps[0].ev_charge_kwh > 0
+        assert all(step.ev_charge_kwh == 0 for step in steps)
 
 
 @pytest.mark.parametrize("departure", [
@@ -107,7 +109,7 @@ async def test_missing_connection_history_and_dst_use_elapsed_time(
     assert commitment["expected_connection_at"] == arrival.isoformat()
     assert all(s.ev_charge_kwh == 0 for s in steps
                if s.interval_start.replace(tzinfo=dt.UTC) < arrival)
-    assert sum(s.ev_charge_kwh for s in steps) > 0
+    assert sum(s.ev_charge_kwh for s in steps) == 0
 
 
 async def test_reconnection_ends_episode_and_next_unplug_starts_new_clock(
@@ -130,7 +132,7 @@ async def test_reconnection_ends_episode_and_next_unplug_starts_new_clock(
     assert steps[0].ev_charge_kwh == 0
 
 
-async def test_expected_return_inside_partial_slot_waits_for_next_boundary(
+async def test_expected_return_inside_partial_slot_does_not_admit_future_demand(
     settings, store, monkeypatch,
 ):
     departure = dt.datetime(2026, 10, 2, 7, 58, tzinfo=dt.UTC)
@@ -145,7 +147,87 @@ async def test_expected_return_inside_partial_slot_waits_for_next_boundary(
     assert steps[0].dt_hours == pytest.approx(424 / 3600)
     assert steps[0].ev_charge_kwh == 0
     assert steps[1].interval_start.replace(tzinfo=dt.UTC) == now.replace(minute=30, second=0)
+    assert all(step.ev_charge_kwh == 0 for step in steps)
+
+
+@pytest.mark.parametrize("connected", [False, True])
+async def test_disabled_control_and_full_charge_override_never_schedule_ev(
+    settings, store, monkeypatch, connected,
+):
+    now = dt.datetime(2026, 10, 16, 8, tzinfo=dt.UTC)
+    commitment, steps = await planned_service(
+        settings, store, monkeypatch, now, control_enabled=False, force_charge=True,
+        charging_status="2" if connected else "3", power_kw=0,
+    )
+    assert commitment["control_enabled"] is False
+    assert commitment["available"] is False
+    assert commitment["ready_at"] is None
+    assert commitment["planned_ac_kwh"] == 0
+    assert commitment["current_deficit_stored_kwh"] == pytest.approx(3.27)
+    assert all(step.ev_charge_kwh == 0 and not step.ev_planned_on for step in steps)
+    assert sum(step.grid_import_kwh for step in steps) == pytest.approx(30)
+
+
+@pytest.mark.parametrize("soc,power,expected", [(20, 1.8, 0.24), (99, 1.8, 10.9*.01/.9)])
+async def test_manual_charging_is_fixed_current_slot_load_not_a_flexible_schedule(
+    settings, store, monkeypatch, soc, power, expected,
+):
+    now = dt.datetime(2026, 10, 16, 8, 7, tzinfo=dt.UTC)
+    commitment, steps = await planned_service(
+        settings, store, monkeypatch, now, control_enabled=False,
+        soc_pct=soc, charging_status="2", charging_active=True, switch_on=True,
+        switch_changed=now, power_kw=power,
+    )
+    steps.sort(key=lambda step: step.interval_start)
+    assert steps[0].dt_hours == pytest.approx(8/60)
+    assert steps[0].grid_import_kwh == pytest.approx(8/60+expected, abs=1e-6)
+    assert all(step.ev_charge_kwh == 0 and not step.ev_planned_on for step in steps)
+    assert all(step.grid_import_kwh == pytest.approx(step.dt_hours, abs=1e-6)
+               for step in steps[1:])
+    assert commitment["observed_current_slot_ac_kwh"] == pytest.approx(expected)
+    assert commitment["planned_ac_kwh"] == 0
+    with store.session() as session:
+        forecast = session.scalar(select(Forecast).where(
+            Forecast.run_id == steps[0].run_id, Forecast.kind == "load",
+            Forecast.interval_start == now.replace(minute=0),
+        ))
+        # The persisted total forecast includes manual energy once, matching the solver.
+        assert forecast.value == pytest.approx(1 + expected/(53/60))
+
+
+async def test_enabled_connected_override_keeps_readiness_and_minimum_off_time(
+    settings, store, monkeypatch,
+):
+    now = dt.datetime(2026, 10, 16, 8, tzinfo=dt.UTC)
+    commitment, steps = await planned_service(
+        settings, store, monkeypatch, now, force_charge=True, charging_status="2",
+        switch_on=False, switch_changed=now,
+    )
+    steps.sort(key=lambda step: step.interval_start)
+    assert commitment["available"] is True
+    assert commitment["ready_at"] is not None
+    assert commitment["shortfall_ac_kwh"] == 0
+    assert sum(step.ev_charge_kwh for step in steps) == pytest.approx(10.9*.8/.9, abs=1e-5)
+    assert steps[0].ev_charge_kwh == 0  # Minimum OFF dwell still applies to the override.
     assert steps[1].ev_charge_kwh > 0
+
+
+@pytest.mark.parametrize("fields", [
+    {"stale": True}, {"power_kw": None}, {"power_kw": float("nan")},
+    {"power_kw": -1}, {"power_kw": float("inf")},
+    {"ts": dt.datetime(2026, 10, 16, 7, tzinfo=dt.UTC)},
+])
+async def test_invalid_manual_power_does_not_invent_charging_demand(
+    settings, store, monkeypatch, fields,
+):
+    now = dt.datetime(2026, 10, 16, 8, tzinfo=dt.UTC)
+    commitment, steps = await planned_service(
+        settings, store, monkeypatch, now, control_enabled=False,
+        **{"power_kw": 1.8, "switch_on": True, "charging_status": "2", **fields},
+    )
+    assert commitment["observed_current_slot_ac_kwh"] == 0
+    assert all(step.ev_charge_kwh == 0 for step in steps)
+    assert sum(step.grid_import_kwh for step in steps) == pytest.approx(30)
 
 
 @pytest.mark.parametrize("fields", [

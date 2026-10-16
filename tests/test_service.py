@@ -896,6 +896,8 @@ def test_pstryk_meter_reconciles_load_history_used_for_forecasting() -> None:
     hour = utcnow().replace(minute=0, second=0, microsecond=0) - dt.timedelta(hours=1)
     with store.session() as session:
         for minute in (0, 15, 30, 45):
+            session.add(EvTelemetry(ts=hour + dt.timedelta(minutes=minute), power_kw=0,
+                                    stale=False))
             session.add(
                 Telemetry(
                     ts=hour + dt.timedelta(minutes=minute),
@@ -1076,7 +1078,7 @@ async def test_collect_ev_telemetry_persists_vehicle_and_charger_state(monkeypat
     assert service.ev_grid_connection_sampled_at is not None
 
 
-async def test_run_optimise_adds_shadow_vehicle_slots_while_relay_control_is_disabled(
+async def test_run_optimise_excludes_shadow_vehicle_slots_while_relay_control_is_disabled(
     monkeypatch,
 ) -> None:
     settings = _settings().model_copy(
@@ -1152,10 +1154,8 @@ async def test_run_optimise_adds_shadow_vehicle_slots_while_relay_control_is_dis
         ev_steps = (
             session.execute(select(PlanStep).where(PlanStep.run_id == run_id)).scalars().all()
         )
-    assert sum(step.ev_charge_kwh for step in ev_steps) == pytest.approx(
-        10.9 * 0.10 / 0.9, abs=1e-6
-    )
-    assert any(step.ev_planned_on for step in ev_steps)
+    assert sum(step.ev_charge_kwh for step in ev_steps) == 0
+    assert not any(step.ev_planned_on for step in ev_steps)
 
 
 @pytest.mark.parametrize(

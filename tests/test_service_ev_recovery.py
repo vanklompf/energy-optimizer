@@ -27,10 +27,12 @@ async def test_joint_plan_failure_is_not_retried_as_a_different_ev_commitment(
     first_status, retry_status, minimum, target, attempts, blocked,
 ):
     now = dt.datetime(2026, 9, 6, 12, tzinfo=dt.UTC)
+    settings.ev_control_enabled = True
     service = Service(settings, store)
     with store.session() as session:
         session.add(Telemetry(ts=now, soc_pct=100, stale=False))
-        session.add(EvTelemetry(ts=now, soc_pct=40, stale=False))
+        session.add(EvTelemetry(ts=now, soc_pct=40, charging_status="2", switch_on=False,
+                                stale=False, fault=False))
         session.add(Price(interval_start=now, buy_gross=1, sell_gross=0.1, source="api"))
 
     async def forecast(*args):
