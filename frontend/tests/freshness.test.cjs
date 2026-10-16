@@ -161,7 +161,7 @@ test("mode sessions merge contiguous slots but preserve gaps and exclude the pas
   assert.equal(soc[1][1], 51);
 });
 
-function renderDashboard(overrides = {}, hookError = null) {
+function renderDashboard(overrides = {}, hookError = null, planData = null) {
   const data = {
     now: "2026-09-12T12:00:00Z", mode: "control", control_enabled: true,
     telemetry: { ts: "2026-09-12T12:00:00Z", age_seconds: 0, max_age_seconds: 120, stale: false, ems_mode: "LOCAL_MSC", soc_pct: 68, pv_kw: 3, load_kw: 1, grid_import_kw: 0, grid_export_kw: 0, batt_charge_kw: 2, batt_discharge_kw: 0 },
@@ -172,7 +172,7 @@ function renderDashboard(overrides = {}, hookError = null) {
   const api = { status() {}, plan() {}, prices() {} };
   const { default: NowView } = load("views/NowView.tsx", {
     "../api": { api }, "../plan": planHelpers, "./PlanCharts": { default: () => null },
-    "../hooks": { useSnapshot: fetcher => fetcher === api.status ? { data, error: hookError, loading: false } : { data: null, error: null, loading: false } },
+    "../hooks": { useSnapshot: fetcher => fetcher === api.status ? { data, error: hookError, loading: false } : { data: fetcher === api.plan ? planData : null, error: null, loading: false } },
   });
   return renderToStaticMarkup(React.createElement(NowView));
 }
@@ -232,4 +232,44 @@ test("shortened first plan interval ends at its actual boundary", () => {
   const step = { interval_start: "2026-10-02T07:22:56Z", dt_hours: 424 / 3600,
     mode: "GRID_CHARGE", soc_pct_end: 50 };
   assert.equal(planHelpers.endTime(step), Date.parse("2026-10-02T07:30:00Z"));
+});
+
+test("disabled EV control hides vehicle UI and warnings even with retained telemetry and plan", () => {
+  const run = { run_id: "ev-plan", status: "ok", ts: "2026-09-12T12:00:00Z",
+    safety: { warnings: ["EV readiness shortfall: 2 slots", "Load forecast low confidence"], blockers: [] } };
+  const plan = { run, steps: [{ interval_start: run.ts, dt_hours: .25,
+    mode: "LOCAL_MSC", soc_pct_end: 68, ev_planned_on: true }] };
+  const overrides = {
+    last_run: run,
+    ev: { stale: true, age_seconds: 3600, max_age_seconds: 120, fault: true, soc_pct: 20 },
+    ev_control: { enabled: false, reason: "unavailable", readiness_start_hour: 9,
+      readiness_end_hour: 18, commitment: { shortfall_minutes: 30, soc_trajectory: [] } },
+  };
+  const disabled = renderDashboard(overrides, null, plan);
+  assert.doesNotMatch(disabled, /EV charging|Vehicle telemetry|EV charger|EV readiness|Charging details/);
+  assert.match(disabled, /Load forecast low confidence/);
+  const enabled = renderDashboard({ ...overrides, ev_control: { ...overrides.ev_control, enabled: true } }, null, plan);
+  assert.match(enabled, /EV charging scheduled now/);
+  assert.match(enabled, /Vehicle telemetry stale|EV charger protection fault/);
+  assert.match(enabled, /EV readiness shortfall/);
+  assert.match(enabled, /Charging details/);
+});
+
+test("disabled EV control removes chart series, toggle and interval row", () => {
+  const options = [];
+  const { default: PlanCharts } = load("views/PlanCharts.tsx", {
+    "../hooks": { useDarkMode: () => false }, "../plan": planHelpers,
+    "echarts-for-react": { default: ({ option }) => { options.push(option); return null; } },
+  });
+  const props = { now: Date.parse("2026-09-12T12:00:00Z"), prices: null, currentPrice: null,
+    planError: null, priceError: null, loading: false,
+    plan: { run: null, steps: [{ interval_start: "2026-09-12T12:00:00Z", dt_hours: .25,
+      mode: "LOCAL_MSC", soc_pct_end: 68, grid_import_kw: 0, grid_export_kw: 0,
+      battery_charge_kw: 0, battery_discharge_kw: 0, ev_charge_kw: 1.8 }] } };
+  for (const evEnabled of [false, true]) {
+    const html = renderToStaticMarkup(React.createElement(PlanCharts, { ...props, evEnabled }));
+    assert.equal(html.includes("EV charge"), evEnabled);
+    assert.equal(options.at(-1).series.some(series => series.name === "EV charge"), evEnabled);
+    assert.match(html, /Grid import|Battery charge/);
+  }
 });

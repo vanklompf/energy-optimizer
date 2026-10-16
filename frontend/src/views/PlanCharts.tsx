@@ -16,15 +16,16 @@ const fields = [
   { name: "EV charge", label: "EV charge", field: "ev_charge_kw", sign: 1, color: "#AD407E", dark: "#EA98C6" },
 ] as const;
 
-export default function PlanCharts({ plan, prices, currentPrice, now, planError, priceError, loading }: {
+export default function PlanCharts({ plan, prices, currentPrice, now, planError, priceError, loading, evEnabled }: {
   plan: PlanResponse | null; prices: PricesResponse | null; currentPrice: PriceNow | null; now: number;
-  planError: string | null; priceError: string | null; loading: boolean;
+  planError: string | null; priceError: string | null; loading: boolean; evEnabled: boolean;
 }) {
   const dark = useDarkMode();
   const [range, setRange] = useState("24");
   const [selected, setSelected] = useState("");
   const [visible, setVisible] = useState<Record<string, boolean>>({});
   const steps = plan?.steps ?? [];
+  const powerFields = fields.filter(series => evEnabled || series.field !== "ev_charge_kw");
   const palette = dark ? { text: "#DCE7EF", muted: "#A4B5C6", line: "#344759", blue: "#82B5FF", teal: "#63CDBB", soc: "#EAC568", surface: "#203140" } : { text: "#172B3A", muted: "#54697B", line: "#DFE7ED", blue: "#245DC1", teal: "#087F78", soc: "#91600B", surface: "#FFFFFF" };
   const lastEnd = steps.length ? endTime(steps[steps.length - 1]) : now + 86400000;
   const min = range === "past" ? now - 12 * 3600000 : now;
@@ -64,7 +65,7 @@ export default function PlanCharts({ plan, prices, currentPrice, now, planError,
       { type: "value", name: "%", min: 0, max: 100, interval: 50, nameTextStyle: { color: palette.soc }, axisLabel: { color: palette.soc, fontSize: 11 }, splitLine: { show: false } },
     ],
     series: [
-      ...fields.map((series, index) => ({ name: series.name, type: "line" as const, step: "end" as const, showSymbol: false,
+      ...powerFields.map((series, index) => ({ name: series.name, type: "line" as const, step: "end" as const, showSymbol: false,
         data: intervalPoints(steps.map(step => ({ start: Date.parse(step.interval_start), end: endTime(step), value: step[series.field] * series.sign }))),
         itemStyle: { color: dark ? series.dark : series.color }, lineStyle: { width: 1.8 }, areaStyle: { opacity: 0.07 }, ...(index === 0 ? { markLine: marker } : {}),
       })),
@@ -87,7 +88,7 @@ export default function PlanCharts({ plan, prices, currentPrice, now, planError,
     {plan?.run && plan.run.status !== "ok" && <p className="inline-warning">{plan.run.status.replace(/_/g, " ")} plan; scheduled actions may not be applied.</p>}
     {steps.length > 0 ? <>
       <div className="series-controls" aria-label="Visible power series">
-        {[...fields.map(series => ({ name: series.name, label: series.label, color: dark ? series.dark : series.color })), { name: "Battery %", label: "Battery %", color: palette.soc }].map(series => (
+        {[...powerFields.map(series => ({ name: series.name, label: series.label, color: dark ? series.dark : series.color })), { name: "Battery %", label: "Battery %", color: palette.soc }].map(series => (
           <button key={series.name} aria-label={series.name} aria-pressed={visible[series.name] !== false} onClick={() => setVisible(current => ({ ...current, [series.name]: current[series.name] === false }))}>
             <span style={{ background: series.color }} />{series.label}
           </button>
@@ -100,7 +101,7 @@ export default function PlanCharts({ plan, prices, currentPrice, now, planError,
       })}</div>
       <div className="mode-key"><span className="key-self">Self-use</span><span className="key-charge">Grid charge</span><span className="key-export">Export</span></div>
       <p className="muted chart-note">Tap a chart to inspect. Below zero: export or battery discharge.</p>
-      <details className="interval-details"><summary>Inspect a plan interval</summary>{selectedStep ? <><label htmlFor="plan-interval">Interval</label><select id="plan-interval" value={selectedStep.interval_start} onChange={event => setSelected(event.target.value)}>{visibleSteps.map(step => <option key={step.interval_start} value={step.interval_start}>{labelDate(step.interval_start)}–{labelTime(endTime(step))}</option>)}</select><p><strong>{modeLabel(selectedStep.mode)}</strong> · Battery ends at {decimal(selectedStep.soc_pct_end, 0)}%</p><dl>{fields.map(series => <div key={series.field}><dt>{series.name}</dt><dd>{decimal(selectedStep[series.field])} kW</dd></div>)}</dl></> : <p className="muted">No plan intervals in this range.</p>}</details>
+      <details className="interval-details"><summary>Inspect a plan interval</summary>{selectedStep ? <><label htmlFor="plan-interval">Interval</label><select id="plan-interval" value={selectedStep.interval_start} onChange={event => setSelected(event.target.value)}>{visibleSteps.map(step => <option key={step.interval_start} value={step.interval_start}>{labelDate(step.interval_start)}–{labelTime(endTime(step))}</option>)}</select><p><strong>{modeLabel(selectedStep.mode)}</strong> · Battery ends at {decimal(selectedStep.soc_pct_end, 0)}%</p><dl>{powerFields.map(series => <div key={series.field}><dt>{series.name}</dt><dd>{decimal(selectedStep[series.field])} kW</dd></div>)}</dl></> : <p className="muted">No plan intervals in this range.</p>}</details>
     </> : <p className="empty-state">{loading ? "Loading plan…" : "No plan yet. Waiting for an optimizer run."}</p>}
   </section>;
 }

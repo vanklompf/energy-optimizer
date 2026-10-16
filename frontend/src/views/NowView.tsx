@@ -50,6 +50,7 @@ export default function NowView() {
   const bc = data?.battery_control;
   const ev = data?.ev;
   const ec = data?.ev_control;
+  const evEnabled = ec?.enabled === true;
   const run = data?.last_run;
   const now = data ? Date.parse(data.now) : Date.now();
   const steps = plan.data?.steps ?? [];
@@ -63,14 +64,15 @@ export default function NowView() {
   if (status.error) alerts.push(`Refresh failed: ${status.error}.${data ? " Showing the last snapshot." : " Use Refresh to try again."}`);
   if (data && !t) alerts.push("Power readings unavailable. Refresh after the next collection.");
   if (t && (t.stale || t.age_seconds > t.max_age_seconds)) alerts.push("Telemetry stale at capture. Power readings may be out of date.");
-  if (ev && (ev.stale || ev.age_seconds > ev.max_age_seconds)) alerts.push("Vehicle telemetry stale at capture.");
-  if (ev?.fault) alerts.push("EV charger protection fault.");
+  if (evEnabled && ev && (ev.stale || ev.age_seconds > ev.max_age_seconds)) alerts.push("Vehicle telemetry stale at capture.");
+  if (evEnabled && ev?.fault) alerts.push("EV charger protection fault.");
   if (ec?.enabled && /CRITICAL:|relay retry backoff|unavailable|not confirmed|not safe|no charging power/i.test(ec.reason)) alerts.push(`EV charging: ${ec.reason}`);
   if (bc?.lockout.active) alerts.push(`Battery control locked: ${readable(bc.lockout.reason)}.`);
   if (bc && ["RECOVERY_REQUIRED", "FALLBACK", "LOCKOUT"].includes(bc.effective_state)) alerts.push(`Battery control: ${readable(bc.effective_state)}.`);
   if (data?.control_enabled && bc && (!bc.watchdog_healthy || bc.watchdog_stale || bc.watchdog_age_seconds == null || bc.watchdog_age_seconds > bc.heartbeat_expiry_seconds)) alerts.push(`Watchdog unavailable: ${readable(bc.watchdog_reason)}.`);
   if (run && run.status !== "ok") alerts.push(`Plan ${readable(run.status).toLowerCase()}: ${run.reason ?? "See plan details."}`);
-  alerts.push(...(run?.safety?.warnings ?? []), ...(run?.safety?.blockers ?? []));
+  alerts.push(...[...(run?.safety?.warnings ?? []), ...(run?.safety?.blockers ?? [])]
+    .filter(alert => evEnabled || !/^EV\b/i.test(alert)));
   if (data?.control_enabled) alerts.push(...(data.capabilities.control_blockers ?? []));
   if (bc?.current_failure) alerts.push(`Current battery failure: ${readable(bc.current_failure.reason)}.`);
   for (const [operation, provider] of Object.entries(data?.providers ?? {})) {
@@ -78,7 +80,7 @@ export default function NowView() {
       `${readable(operation)} refresh failed${provider.last_attempt ? ` at ${dateTime(provider.last_attempt)}` : ""}: ${readable(provider.last_error)}.${provider.planning_coverage?.minimum_covered ? " Cached prices still cover the planning minimum." : ""}`
     );
   }
-  if (ec?.commitment && ec.commitment.shortfall_minutes > 0) alerts.push(`EV readiness target has a planned shortfall of ${Math.round(ec.commitment.shortfall_minutes)} minutes.`);
+  if (evEnabled && ec?.commitment && ec.commitment.shortfall_minutes > 0) alerts.push(`EV readiness target has a planned shortfall of ${Math.round(ec.commitment.shortfall_minutes)} minutes.`);
   const planMatches = Boolean(plan.data?.run && run && plan.data.run.run_id === run.run_id);
   const optimizerPaused = data?.control_enabled && (
     (run != null && run.status !== "ok") || bc?.lockout.active ||
@@ -142,7 +144,7 @@ export default function NowView() {
             </div>
           </section>
 
-          <section className="ev-panel" aria-labelledby="ev-title">
+          {evEnabled && <section className="ev-panel" aria-labelledby="ev-title">
             <div className="section-heading">
               <h2 id="ev-title"><Icon name="car" /> EV charging</h2>
               <strong>{fmt(ev?.soc_pct, 0)}<small>%</small></strong>
@@ -183,12 +185,12 @@ export default function NowView() {
                 </details>
               </>
             )}
-          </section>
+          </section>}
         </aside>
 
         <div className="planning">
           <PlanCharts plan={plan.data} prices={prices.data} currentPrice={data?.current_price ?? null}
-            now={now} planError={plan.error} priceError={prices.error} loading={busy} />
+            now={now} planError={plan.error} priceError={prices.error} loading={busy} evEnabled={evEnabled} />
           <section className="next-panel">
             <div className="section-heading">
               <h2>Next in the plan</h2>
@@ -205,7 +207,7 @@ export default function NowView() {
                   : "No upcoming schedule. Refresh after the next optimizer run."}
               </p>
             )}
-            {planMatches && nextEv && (
+            {evEnabled && planMatches && nextEv && (
               <p className="ev-next">
                 <Icon name="car" />
                 {Date.parse(nextEv.interval_start) <= now ? "EV charging scheduled now"
