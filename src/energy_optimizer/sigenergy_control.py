@@ -52,6 +52,7 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 _STABLE_GOOD_SAMPLES = 3
+_LOCAL_VERIFICATION_EVENT_LIMIT = 256
 _NUMBER_WRITE_SENT = frozenset(
     {
         AckStatus.ACKNOWLEDGED,
@@ -929,6 +930,11 @@ class SigenergyController:
             pending_read=None, last_read_phase=phase,
             read_duration_ms=(time.perf_counter() - started) * 1000,
         )
+        durations = self._last_verification_sample.get("read_durations_ms")
+        if isinstance(durations, dict):
+            self._last_verification_sample["read_durations_ms"] = {
+                **durations, phase: self._last_verification_sample["read_duration_ms"],
+            }
         return result
 
     def _power_predicate(
@@ -979,6 +985,10 @@ class SigenergyController:
             ):
                 return await self._poll_local_after_fallback(cancel_event=cancel_event)
         except TimeoutError:
+            self._last_verification_sample.update(
+                verification_elapsed_ms=(time.perf_counter() - started) * 1000,
+                deadline_remaining_seconds=0.0,
+            )
             self._event("local_power_timeout", read_deadline_expired=True,
                         samples=self._last_verification_sample.get("samples", 0),
                         last_sample=self._last_verification_sample)
@@ -992,20 +1002,64 @@ class SigenergyController:
         """Require Remote EMS off plus bounded battery activity after fallback."""
         band = self._settings.battery_control_standby_neutral_band_kw
         timeout = self._settings.battery_control_physical_verify_timeout_seconds
+        verification_started = time.perf_counter()
         deadline = self._monotonic() + timeout
         good = 0
         requested_at = dt.datetime.now(dt.UTC)
         previous_source: dt.datetime | None = None
+        previous_observation: tuple[object, ...] | None = None
+        events_emitted = events_suppressed = streak_resets = 0
+        first_physical_read = True
         self._event("local_power_start", timeout_seconds=timeout)
         self._last_verification_sample = {
             "requested_at": requested_at.isoformat(), "timeout_seconds": timeout,
             "band_kw": band, "samples": 0, "required_samples": _STABLE_GOOD_SAMPLES,
             "remote_ems": None, "work_mode": None, "battery_freshness": None,
             "grid_freshness": None, "last_counted_source_at": None,
+            "diagnostic_events_emitted": 0, "diagnostic_events_suppressed": 0,
+            "streak_resets": 0,
         }
+
+        def observe(samples_before: int, rejections: list[str]) -> None:
+            nonlocal previous_observation, events_emitted, events_suppressed, streak_resets
+            sample = self._last_verification_sample
+            elapsed = time.perf_counter() - verification_started
+            reset = samples_before > 0 and good == 0
+            if reset:
+                streak_resets += 1
+            sample.update(
+                samples_before=samples_before, sample_counted=good > samples_before,
+                streak_reset=reset, streak_resets=streak_resets,
+                verification_elapsed_ms=elapsed * 1000,
+                deadline_remaining_seconds=max(0.0, timeout - elapsed),
+            )
+            signature = tuple(sample.get(key) for key in (
+                "remote_ems", "work_mode", "source_at", "battery_kw",
+                "grid_source_at", "grid_import_kw", "samples",
+            )) + (tuple(rejections),)
+            if signature == previous_observation:
+                return
+            previous_observation = signature
+            phases = ["local_observation"]
+            if reset:
+                phases.append("local_streak_reset")
+            for phase in phases:
+                if events_emitted < _LOCAL_VERIFICATION_EVENT_LIMIT:
+                    events_emitted += 1
+                    sample["diagnostic_events_emitted"] = events_emitted
+                    self._event(phase, **sample)
+                else:
+                    events_suppressed += 1
+                    sample["diagnostic_events_suppressed"] = events_suppressed
+
         while self._monotonic() < deadline:
             if cancel_event is not None and cancel_event.is_set():
                 return False
+            samples_before = good
+            self._last_verification_sample.update(
+                read_durations_ms={}, power_observed_this_iteration=False,
+                samples_before=good, sample_counted=False, streak_reset=False,
+            )
             remote = await self._verification_read("remote_ems", self._ha.get_state(
                 self.remote_switch
             ))
@@ -1014,13 +1068,19 @@ class SigenergyController:
                 good = 0
                 self._last_verification_sample.update(
                     samples=0, rejection_reason="remote_ems_not_off",
+                    rejection_reasons=["remote_ems_not_off"], qualifying=False,
                     work_mode=None, battery_freshness=None, grid_freshness=None,
+                    battery_kw=None, grid_import_kw=None, source_at=None, age_seconds=None,
+                    grid_source_at=None, grid_age_seconds=None, charging=None, importing=None,
                 )
+                observe(samples_before, ["remote_ems_not_off"])
                 await self._sleep(0.2)
                 continue
             physical = await self._verification_read("physical", self._read_physical())
-            if "battery_kw" not in self._last_verification_sample:
+            self._last_verification_sample["power_observed_this_iteration"] = True
+            if first_physical_read:
                 self._event("local_first_read", **self._power_evidence(physical))
+                first_physical_read = False
             self._last_verification_sample.update(self._power_evidence(physical))
             work_mode = await self._verification_read(
                 "work_mode", self._ha.get_state(ENTITY_EMS_MODE)
@@ -1052,10 +1112,6 @@ class SigenergyController:
                 if physical.battery_power_updated_at != previous_source:
                     good += 1
                     previous_source = physical.battery_power_updated_at
-                if good >= _STABLE_GOOD_SAMPLES:
-                    self._event("local_power_verified", samples=good,
-                                **self._power_evidence(physical))
-                    return True
             else:
                 good = 0
             self._last_verification_sample.update(
@@ -1063,11 +1119,21 @@ class SigenergyController:
                 work_mode=work_mode.state if work_mode else None,
                 battery_freshness=battery, grid_freshness=grid,
                 charging=charging, importing=importing, rejection_reasons=rejections,
+                qualifying=not rejections,
                 rejection_reason=(rejections[0] if rejections else
-                                  "awaiting_distinct_samples"),
+                                  None if good >= _STABLE_GOOD_SAMPLES else
+                                   "awaiting_distinct_samples"),
                 last_counted_source_at=previous_source.isoformat() if previous_source else None,
             )
+            observe(samples_before, rejections)
+            if good >= _STABLE_GOOD_SAMPLES:
+                self._event("local_power_verified", **self._last_verification_sample)
+                return True
             await self._sleep(0.2)
+        self._last_verification_sample.update(
+            verification_elapsed_ms=(time.perf_counter() - verification_started) * 1000,
+            deadline_remaining_seconds=0.0,
+        )
         self._event("local_power_timeout", samples=good,
                     last_sample=self._last_verification_sample)
         return False
