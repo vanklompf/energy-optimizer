@@ -540,7 +540,7 @@ states.
 
 - Render the HA watchdog template using HpeNas values and compare the resulting restore
   commands with the current deployed contract.
-- Run `tests/test_pvopti_watchdog_contract.py` and the relevant Ansible role tests.
+- Run the relevant Ansible role tests in `ansible-nas`; inventory-repository tests have been removed.
 - Validate Home Assistant YAML before deployment.
 - Verify that the rendered watchdog contains no path that enables Remote EMS.
 - Verify that PvOpti and HA receive the same local restore values.

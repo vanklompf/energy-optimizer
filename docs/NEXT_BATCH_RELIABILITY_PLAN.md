@@ -369,14 +369,8 @@ make typecheck
 make fe-build
 ```
 
-From `AnsibleNasConfigs`, confirm the existing HA contract remains intact:
-
-```bash
-docker run --rm --network none \
-  -v "$PWD:/config:ro" \
-  energy-optimizer:dev \
-  pytest -q -p no:cacheprovider /config/tests/test_pvopti_watchdog_contract.py
-```
+Confirm the rendered HA watchdog preserves the existing OFF-only contract.
+AnsibleNasConfigs no longer contains a test suite.
 
 Review diffs separately in each repository. Do not deploy, commit, start a live
 Compose stack, or contact the inverter without a separate explicit request.

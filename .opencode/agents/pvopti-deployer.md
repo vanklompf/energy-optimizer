@@ -72,15 +72,6 @@ long-running Compose stack.
 
 ## 3. Verify HA and Ansible
 
-Run the HA watchdog contract in the already-built PvOpti development image:
-
-```bash
-docker run --rm \
-  -v "/mnt/nas/media/code/HomeLab/AnsibleNasConfigs:/work" \
-  -w /work energy-optimizer:dev \
-  pytest -q tests/test_pvopti_watchdog_contract.py
-```
-
 Run Ansible syntax validation from the ansible-nas repository:
 
 ```bash
@@ -90,7 +81,7 @@ Run Ansible syntax validation from the ansible-nas repository:
   --vault-password-file ../AnsibleNasConfigs/.vault_pass
 ```
 
-Stop without deploying if either command fails.
+Stop without deploying if syntax validation fails.
 
 ## 4. Build and deploy
 

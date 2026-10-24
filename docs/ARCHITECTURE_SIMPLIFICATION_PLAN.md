@@ -171,7 +171,7 @@ the live control path, HpeNas inventory, and existing tests.
    Do not add local 8.8/9.6 kW compares to `watchdog_ready`. Active commands
    replace those limits with bounded command kW
    (`sigenergy_control.py` charge/export writes). Ready must stay true during
-   authorized Remote EMS (`test_pvopti_watchdog_contract.py`).
+   authorized Remote EMS (formerly covered by the removed inventory watchdog test).
 2. **D4 — observational EV is the HpeNas mode.** `ev_control_enabled: false`
    means no Shelly writes, not “no EV work”. Shadow planning with the relay
    disabled is tested (`tests/test_service.py`). Keep telemetry, MILP EV
@@ -259,8 +259,8 @@ REST client. Mosquitto is no longer on the control path. MQTT can default off.
   true across a process restart.
 - Keep the fallback automation’s `time_pattern` silence detection; it already
   keys off the datetime helper, not MQTT.
-- Drop `FakeHaWatchdog` from `watchdog.py` if the YAML contract tests already
-  pin fallback order (`AnsibleNasConfigs/tests/test_pvopti_watchdog_contract.py`).
+- Drop `FakeHaWatchdog` from `watchdog.py` only if equivalent YAML contract
+  coverage pins fallback order; the inventory-repository tests have been removed.
 - Role: stop injecting `EO_MQTT_*` once `mqtt_enabled` is false in inventory.
   `.env.example` defaults `EO_MQTT_ENABLED=false`.
 
@@ -274,8 +274,7 @@ REST client. Mosquitto is no longer on the control path. MQTT can default off.
 
 - Killing the container still latches fallback within
   `battery_control_heartbeat_expiry_seconds`.
-- `test_pvopti_watchdog_contract.py` still forbids any path that turns Remote
-  EMS on.
+- The rendered watchdog still contains no path that turns Remote EMS on.
 - energy_optimizer container has no MQTT env in the live inventory.
 
 **Deploy:** energy_optimizer, then homeassistant if ingest YAML changed. Confirm
@@ -337,10 +336,9 @@ generic Settings. Inventory always supplies them for live deploys.
 2. Keep the **deployed** YAML on the HA host fully concrete (numbers in the
    rendered file) so fallback works if PvOpti is stopped. Do not leave
    `{{ }}` in `/config` unless HA itself is the renderer — it is not.
-3. Point `tests/test_pvopti_watchdog_contract.py` at the rendered output, or
-   render in the test from the same inventory values. Assert the OFF-only
-   contract on the rendered text. Keep the existing assertion that ready does
-   **not** require Remote EMS off.
+3. Verify the OFF-only contract on the rendered output using the same inventory
+   values. Ready must **not** require Remote EMS off. The former inventory
+   watchdog test has been removed.
 4. Template the ready-template **cut-off** compares (`100` / `15`) from the
    same inventory variables. Leave charge/discharge **kW** out of ready.
    Ingest unlatch already requires 8.8/9.6 because that path runs after
@@ -594,11 +592,8 @@ docker compose -f compose.dev.yml run --rm --no-deps \
   -v "$PWD/tools:/app/tools:ro" app pytest -q
 ```
 
-AnsibleNasConfigs watchdog tests after B2/C:
-
-```text
-pytest -q tests/test_pvopti_watchdog_contract.py
-```
+After B2/C, review the rendered HA watchdog against the OFF-only contract;
+AnsibleNasConfigs no longer contains a test suite.
 
 Deploy with the existing ansible-nas skill/script, host `HpeNas`, tags
 `energy_optimizer` and/or `homeassistant` as the step table says.
