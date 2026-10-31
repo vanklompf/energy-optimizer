@@ -41,6 +41,13 @@ def classify_next_action(
             else ""
         )
         reason = f"Grid-charge{detail}: cheap now vs later{later}"
+    elif step.mode is Mode.PV_EXPORT:
+        action = "pv_export"
+        energy = 0.0
+        reason = (
+            "Export actual PV surplus in native self-consumption: temporarily cap charging "
+            "at entry SoC; no forced battery discharge or fixed export-power target"
+        )
     elif step.mode is Mode.EXPORT:
         action = "export"
         energy = step.commanded_battery_kwh

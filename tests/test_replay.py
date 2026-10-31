@@ -108,7 +108,7 @@ def test_replay_and_milp_agree_with_shared_inverter() -> None:
     ]
     plan = optimise_modes(inputs, 5.0, p)
     assert plan.status == "optimal"
-    assert {step.mode for step in plan.steps} == set(Mode)
+    assert {step.mode for step in plan.steps} == {Mode.LOCAL_MSC, Mode.GRID_CHARGE, Mode.EXPORT}
     replay = evaluate_replay(
         [ReplayInterval(i.dt_hours, i.pv_energy_kwh, i.load_energy_kwh,
                         i.buy_price, i.sell_price) for i in inputs],

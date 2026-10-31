@@ -24,6 +24,7 @@ forecasts and plans are bounded operational state.
 Documentation:
 
 - [design](./docs/DESIGN.md) — architecture, data flows, optimiser, safety model
+- [native PV-surplus export](./docs/PV_SURPLUS_EXPORT.md) — charge-ceiling policy, recovery and production evidence
 - [roadmap to production](./docs/ROADMAP.md) — assumptions, simplification plan, staged go-live
 - [verified Sigenergy control contract](./docs/sigenergy-control-contract.md) — empirical inverter/HA behavior
 - [`.env.example`](./.env.example) — configuration reference

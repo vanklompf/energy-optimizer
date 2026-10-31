@@ -60,7 +60,7 @@ def start_notification_period(
             ):
                 break
             power = step.commanded_battery_kwh / step.dt_hours
-            if power <= settings.battery_control_deadband_kw:
+            if action.kind != "PV_EXPORT" and power <= settings.battery_control_deadband_kw:
                 break
             end += dt.timedelta(hours=step.dt_hours)
             # Match the displayed precision when collapsing identical settings.
@@ -75,11 +75,18 @@ def start_notification_period(
         period.action_id = action_id
         period.planned_end = end
         period.interval_end = action.interval_end
-        kind = "Grid import" if action.kind == "GRID_CHARGE" else "Battery export"
+        kind = ("PV surplus export" if action.kind == "PV_EXPORT" else
+                "Grid import" if action.kind == "GRID_CHARGE" else "Battery export")
 
     def clock(value: dt.datetime) -> str:
         return format_notification_until(value, now=now, tz=settings.tz)
 
+    if action.kind == "PV_EXPORT":
+        return (
+            f"PV surplus export: {clock(start)}–{clock(end)}. "
+            f"Native self-consumption, charge ceiling {action.cutoff_soc_pct:.1f}%; "
+            "export follows actual solar surplus, no forced battery discharge."
+        )
     return "\n".join([
         f"{kind} planned: {clock(start)}–{clock(end)}",
         *(f"- {clock(begin)}–{clock(finish)}: {power:.1f} kW"

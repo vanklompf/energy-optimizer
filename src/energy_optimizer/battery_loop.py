@@ -240,7 +240,7 @@ class BatteryMixin:
                 "interval_start": interval_start.isoformat(),
             }
 
-        kind = ActionKind.GRID_CHARGE if intent.grid_charge else ActionKind.EXPORT
+        kind = ActionKind(intent.kind)
         continuation_mode = None
         if continuation_from is not None:
             old = continuation_from
@@ -254,11 +254,14 @@ class BatteryMixin:
                 action is None or action.action_id != old.action_id
                 or old.status != ActionStatus.ACTIVE.value
                 or interval_start != _aware(old.interval_end)
-                or kind.value != old.kind or intent.cutoff_soc_pct != old.cutoff_soc_pct
-                or not continuation_mode
+                or kind.value != old.kind
+                or (not intent.pv_export and intent.cutoff_soc_pct != old.cutoff_soc_pct)
+                or (not intent.pv_export and not continuation_mode)
                 or (intent.grid_charge and intent.charge_mode != continuation_mode)
             ):
                 return {"result": "continuation_unavailable"}
+            if intent.pv_export:
+                continuation_mode = None
             if intent.export:
                 with self.store.session() as session:
                     telemetry = session.scalar(
@@ -324,9 +327,12 @@ class BatteryMixin:
                     record_outcome(
                         session, previous.action_id, phase="HANDOFF",
                         observed_state=(
+                            "LOCAL_PV_EXPORT" if intent.pv_export else
                             "REMOTE_GRID_CHARGE" if intent.grid_charge else "REMOTE_EXPORT"
                         ) if continued else "SUPERSEDED",
-                        physical={"verified": continued, "continued_remote": continued,
+                        physical={"verified": continued,
+                                  "continued_remote": continued and not intent.pv_export,
+                                  "continued_local_policy": continued and intent.pv_export,
                                   "local_restored": False, "successor_action_id": action.action_id},
                         reason="continued_to_next_slot",
                         error_code=None if continued else "continuation_failed",
@@ -440,7 +446,7 @@ class BatteryMixin:
                     session,
                     action_id,
                     intent={
-                        "kind": "GRID_CHARGE" if intent.grid_charge else "EXPORT",
+                        "kind": intent.kind,
                         "charge_mode": intent.charge_mode,
                         "requested_power_kw": intent.requested_power_kw,
                         "target_energy_kwh": target_energy_kwh,
@@ -511,7 +517,9 @@ class BatteryMixin:
                 ).total_seconds() / 3600
                 target_energy_kwh = successor.target_energy_kwh
                 record_outcome(
-                    session, old.action_id, phase="HANDOFF", observed_state="ENTERING_REMOTE",
+                    session, old.action_id, phase="HANDOFF",
+                    observed_state=("ENTERING_LOCAL_PV_EXPORT" if intent.pv_export
+                                    else "ENTERING_REMOTE"),
                     physical={"verified": False, "continuation_pending": True,
                               "local_restored": False, "successor_action_id": action_id},
                     reason="continued_to_next_slot",
@@ -520,7 +528,7 @@ class BatteryMixin:
                 session,
                 action_id,
                 intent={
-                    "kind": "GRID_CHARGE" if intent.grid_charge else "EXPORT",
+                    "kind": intent.kind,
                         "charge_mode": intent.charge_mode,
                     "requested_power_kw": intent.requested_power_kw,
                     "target_energy_kwh": target_energy_kwh,
@@ -535,7 +543,7 @@ class BatteryMixin:
                 blockers=[],
             )
             state = ensure_controller_state(session)
-            state.state = "ENTERING_REMOTE"
+            state.state = "ENTERING_LOCAL_PV_EXPORT" if intent.pv_export else "ENTERING_REMOTE"
             state.updated_at = now
         try:
             async with HaClient(
@@ -630,6 +638,14 @@ class BatteryMixin:
             )
         with self.store.session() as session:
             action = session.get(BatteryActionRow, action_id)
+            if action is not None and intent.pv_export:
+                ceiling = outcome.verification["charge_ceiling_pct"]
+                assert isinstance(ceiling, (int, float))
+                action.cutoff_soc_pct = ceiling
+                metadata = json.loads(action.intent_json or "{}")
+                metadata["cutoff_soc_pct"] = action.cutoff_soc_pct
+                metadata["policy"] = "native_msc_charge_ceiling"
+                action.intent_json = json.dumps(metadata)
             commanded_power = outcome.control.commanded_power_kw
             if action is not None and commanded_power is not None:
                 action.requested_power_kw = min(action.requested_power_kw, commanded_power)
@@ -651,14 +667,16 @@ class BatteryMixin:
             )
             state = ensure_controller_state(session)
             state.state = (
+                "LOCAL_PV_EXPORT" if intent.pv_export else
                 "REMOTE_GRID_CHARGE" if intent.grid_charge else "REMOTE_EXPORT"
             )
             state.updated_at = utcnow()
-        kind = "Grid import" if intent.grid_charge else "Battery export"
+        kind = ("PV surplus export" if intent.pv_export else
+                "Grid import" if intent.grid_charge else "Battery export")
         with self.store.session() as session:
             period = session.get(BatteryNotificationPeriod, "current")
         if period is not None and (
-            period.kind != ("GRID_CHARGE" if intent.grid_charge else "EXPORT")
+            period.kind != intent.kind
             or (
                 period.action_id != action_id
                 and _aware(period.interval_end) != intent.interval_start
@@ -701,6 +719,7 @@ class BatteryMixin:
                 verify_ssl=self.settings.ha_verify_ssl,
             ) as ha:
                 states = await ha.get_states(
+                    self._pv_export_entities() if kind is ActionKind.PV_EXPORT else
                     [
                         ENTITY_BATTERY_POWER,
                         *([ENTITY_CONSUMED_POWER] if kind is ActionKind.GRID_CHARGE else []),
@@ -727,6 +746,9 @@ class BatteryMixin:
             )
         if checked_at >= interval_end:
             return await self._finish_expired_action(action, checked_at, lease_lost)
+        if kind is ActionKind.PV_EXPORT:
+            return await self._monitor_pv_export(action, states, checked_at, lease_lost)
+
         batt = _float_state(states.get(ENTITY_BATTERY_POWER))
         grid_import = _float_state(states.get(ENTITY_GRID_IMPORT_POWER))
         grid_export = _float_state(states.get(ENTITY_GRID_EXPORT_POWER))
@@ -1118,7 +1140,9 @@ class BatteryMixin:
                     ha, self.settings, capabilities=self.effective_capabilities,
                     on_event=lambda event: self._control_diagnostic(action_id, event),
                 ).fallback(
-                    reason, command_id=action_id, cancel_event=lease_lost
+                    reason, command_id=action_id, cancel_event=lease_lost,
+                    **({"verify_charge_ceiling": True}
+                       if action.kind == ActionKind.PV_EXPORT.value else {}),
                 )
             verified = bool(outcome.control.physical_verified)
             physical = {
@@ -1225,6 +1249,47 @@ class BatteryMixin:
                 message=message, tags="battery,arrow_down",
             )
 
+    def _pv_export_entities(self) -> list[str]:
+        from .pv_export import observation_entities
+
+        return observation_entities(self.settings)
+
+    async def _monitor_pv_export(
+        self, action: BatteryActionRow, states, now: dt.datetime, lease_lost: asyncio.Event,
+    ) -> dict[str, object]:
+        from .pv_export import observe
+
+        reason, evidence = observe(
+            states, settings=self.settings, capabilities=self.effective_capabilities,
+            cutoff=action.cutoff_soc_pct, now=now,
+        )
+        if not self.settings.battery_actuation_live or not self.settings.battery_export_enabled:
+            reason = "pv_export_disabled"
+        elif self.capability_control_blockers:
+            reason = "pv_export_capability_changed"
+        with self.store.session() as session:
+            record_outcome(
+                session, action.action_id, phase="MONITOR", observed_state="LOCAL_PV_EXPORT",
+                physical={"snapshot": evidence, "policy": "native_msc_charge_ceiling",
+                          "no_fixed_export_target": True},
+                reason=reason or "pv_export_native_monitor_ok", error_code=reason,
+            )
+            if reason is None:
+                # No commanded battery energy is delivered by this policy. Grid
+                # observations remain in evidence; settlement remains Pstryk-only.
+                soc = evidence["soc_pct"]
+                assert isinstance(soc, (int, float))
+                record_sample(session, action.action_id, ActionSample(
+                    sampled_at=min(now, _aware(action.interval_end)),
+                    soc_pct=soc, power_kw=0.0,
+                ))
+        if reason:
+            logger.warning("PV surplus export restoring: %s; observation=%s", reason, evidence)
+            return await self._restore_action(
+                action.action_id, ActionStatus.FAILED, reason, lease_lost,
+            )
+        return {"result": "active", "action_id": action.action_id}
+
     def _intent_from_action(self, action: BatteryActionRow) -> BatteryControlIntent:
         kind = ActionKind(action.kind)
         # Corrupt or pre-strategy metadata grants no charge-mode authority. Resume
@@ -1241,7 +1306,8 @@ class BatteryMixin:
             source_run_id=action.source_run_id,
             interval_start=_aware(action.interval_start),
             direction=(
-                ControlDirection.CHARGE
+                ControlDirection.PV_EXPORT if kind is ActionKind.PV_EXPORT
+                else ControlDirection.CHARGE
                 if kind is ActionKind.GRID_CHARGE
                 else ControlDirection.DISCHARGE
             ),
@@ -1250,7 +1316,8 @@ class BatteryMixin:
             expiry=_aware(action.interval_end),
             grid_charge=kind is ActionKind.GRID_CHARGE,
             export=kind is ActionKind.EXPORT,
-            expected_grid_direction="import" if kind is ActionKind.GRID_CHARGE else "export",
+            expected_grid_direction=(None if kind is ActionKind.PV_EXPORT else
+                                     "import" if kind is ActionKind.GRID_CHARGE else "export"),
             expected_grid_kw_min=0.0,
             expected_grid_kw_max=(
                 self.effective_capabilities.grid_import_limit_kw
@@ -1259,6 +1326,7 @@ class BatteryMixin:
             ),
             expected_financial_value_pln=None,
             reason_codes=(
+                ("pv_surplus_export_charge_ceiling",) if kind is ActionKind.PV_EXPORT else
                 ("grid_charge_arbitrage",)
                 if kind is ActionKind.GRID_CHARGE
                 else ("battery_export_arbitrage",)
@@ -1685,7 +1753,7 @@ class BatteryMixin:
             blockers.append("current_price_unavailable")
         if intent.grid_charge and not s.battery_control_grid_charge_enabled:
             blockers.append("grid_charge_disabled")
-        if intent.export and not s.battery_export_enabled:
+        if (intent.export or intent.pv_export) and not s.battery_export_enabled:
             blockers.append("export_disabled")
         if not watchdog_healthy:
             blockers.append("watchdog_unhealthy")

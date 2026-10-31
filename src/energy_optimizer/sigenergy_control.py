@@ -169,12 +169,16 @@ class SigenergyController:
         self._service_calls = []
         self._ack_results = []
         self._phase_timings_ms = {}
+        self._command_verification: dict[str, object] = {}
         command_id = str(uuid.uuid4())
         t0 = time.perf_counter()
         prev = previous_direction if previous_direction is not None else self._last_direction
 
         if intent.direction == ControlDirection.FALLBACK:
             return await self.fallback("intent_fallback", command_id=command_id)
+
+        if intent.pv_export:
+            return await self._apply_pv_export(intent, command_id, t0, cancel_event)
 
         if intent.direction == ControlDirection.DISCHARGE and not intent.export:
             return self._fail(
@@ -589,20 +593,153 @@ class SigenergyController:
             phase_timings_ms=dict(self._phase_timings_ms),
         )
 
+    async def _apply_pv_export(
+        self, intent: BatteryControlIntent, command_id: str, t0: float,
+        cancel_event: asyncio.Event | None,
+    ) -> SigenergyControlResult:
+        from .pv_export import charge_ceiling_pct, observation_entities, observe, power_report_at
+
+        s = self._settings
+        if not s.battery_actuation_live or not s.battery_export_enabled:
+            return self._fail(command_id, ControllerState.ARMED_IDLE, "export_not_enabled", t0)
+        reason: str | None = "pv_export_verification_timeout"
+        try:
+            # OFF first, with no ON path. The ordinary fallback and independent
+            # watchdog restore this persistent global ceiling on loss of ownership.
+            async with asyncio.timeout(s.battery_control_command_timeout_seconds):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ValueError("pv_export_cancelled")
+                if dt.datetime.now(dt.UTC) >= intent.expiry:
+                    raise ValueError("pv_export_interval_expired")
+                ack = await self._tracked_switch(
+                    self.remote_switch, False, cancel_event=cancel_event,
+                )
+                if ack.status not in {AckStatus.ACKNOWLEDGED, AckStatus.IDEMPOTENT_NOOP}:
+                    raise ValueError("pv_export_off_unacknowledged")
+                states = await self._ha.get_states(observation_entities(s))
+                soc_state = states.get(ENTITY_SOC)
+                soc = soc_state.as_float() if soc_state else None
+                source = (soc_state.last_reported or soc_state.last_updated) if soc_state else None
+                report_at = power_report_at(states)
+                now = dt.datetime.now(dt.UTC)
+                if (soc is None or source is None or source > now or report_at is None
+                        or not 0 <= (now - report_at).total_seconds()
+                        <= s.battery_control_max_telemetry_age_seconds):
+                    raise ValueError("pv_export_soc_stale_or_missing")
+                cutoff = charge_ceiling_pct(soc, s)
+                self._event("pv_export_ceiling_selected", soc_pct=soc,
+                            cutoff_soc_pct=cutoff, expiry=intent.expiry.isoformat())
+                ack = await self._tracked_select(self.mode_select, SIGENERGY_MODE_STANDBY,
+                                                 cancel_event=cancel_event)
+                if ack.status not in {AckStatus.ACKNOWLEDGED, AckStatus.IDEMPOTENT_NOOP}:
+                    raise ValueError("pv_export_standby_unacknowledged")
+                for entity, value in self._local_restore_pairs():
+                    ack = await self._tracked_number(
+                        entity,
+                        cutoff if entity == s.battery_control_charge_cutoff_entity else value,
+                        cancel_event=cancel_event,
+                    )
+                    if ack.status not in _NUMBER_WRITE_SENT:
+                        raise ValueError("pv_export_configuration_write_failed")
+            requested_at = dt.datetime.now(dt.UTC)
+            previous_source = None
+            samples = 0
+            async with asyncio.timeout(s.battery_control_physical_verify_timeout_seconds):
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ValueError("pv_export_cancelled")
+                    now = dt.datetime.now(dt.UTC)
+                    if now >= intent.expiry:
+                        raise ValueError("pv_export_interval_expired")
+                    states = await self._ha.get_states(observation_entities(s))
+                    reason, evidence = observe(
+                        states, settings=s, capabilities=self._require_capabilities(),
+                        cutoff=cutoff,
+                        now=dt.datetime.now(dt.UTC), requested_at=requested_at,
+                    )
+                    source = power_report_at(states)
+                    if reason:
+                        samples = 0
+                    elif source is not None and (
+                        previous_source is None or source > previous_source
+                    ):
+                        samples += 1
+                    self._command_verification = {**evidence, "samples": samples,
+                                                  "rejection_reason": reason}
+                    if source != previous_source:
+                        self._event("pv_export_observation", **self._command_verification)
+                        previous_source = source
+                    if samples >= _STABLE_GOOD_SAMPLES:
+                        logger.info("PV surplus export active: ceiling=%.1f%%, behavior=%s",
+                                    cutoff, evidence.get("behavior"))
+                        return SigenergyControlResult(
+                            control=ControlResult(
+                                command_id=command_id,
+                                requested_state=ControllerState.LOCAL_PV_EXPORT,
+                                observed_state=ControllerState.LOCAL_PV_EXPORT,
+                                entity_readback={self.remote_switch: "off",
+                                                 s.battery_control_charge_cutoff_entity: cutoff},
+                                physical_verified=True, retries=0,
+                                latency_ms=(time.perf_counter() - t0) * 1000,
+                                failure_reason=None, lockout_reason=None,
+                            ),
+                            service_calls=list(self._service_calls),
+                            ack_results=list(self._ack_results),
+                            verification={"command_verified": True, "pv_export": evidence,
+                                          "charge_ceiling_pct": cutoff},
+                        )
+                    await self._sleep(s.battery_control_command_poll_seconds)
+        except (TimeoutError, ValueError) as exc:
+            if isinstance(exc, ValueError):
+                reason = str(exc)
+        return await self._failure_fallback(
+            command_id, reason or "pv_export_verification_timeout", t0, cancel_event,
+            verify_charge_ceiling=True,
+        )
+
     async def fallback(
         self,
         reason: str,
         *,
         command_id: str | None = None,
         cancel_event: asyncio.Event | None = None,
+        verify_charge_ceiling: bool = False,
     ) -> SigenergyControlResult:
         self._attempt_id = str(uuid.uuid4())
         self._attempt_started = time.perf_counter()
         self._timeline = []
         self._event("restore_start", reason=reason)
         started = time.perf_counter()
+        requested_at = dt.datetime.now(dt.UTC)
         try:
             result = await self._fallback(reason, command_id=command_id)
+            if verify_charge_ceiling and result.control.physical_verified:
+                # An idle battery cannot prove that a persistent charge ceiling was
+                # restored. Require the actual expected value alongside the fresh
+                # physical reports already verified above. HA suppresses updates
+                # for unchanged settings, including a successful idempotent retry.
+                s = self._settings
+                async with asyncio.timeout(s.battery_control_command_timeout_seconds):
+                    states = await self._ha.get_states([s.battery_control_charge_cutoff_entity])
+                state = states.get(s.battery_control_charge_cutoff_entity)
+                value = state.as_float() if state else None
+                source = (state.last_reported or state.last_updated) if state else None
+                expected = s.local_restore_values()[2]
+                verified = bool(value is not None and math.isfinite(value)
+                                and abs(value - expected) <= 0.05
+                                and source is not None
+                                and source <= dt.datetime.now(dt.UTC))
+                self._event("charge_ceiling_restore_readback", verified=verified,
+                            expected_pct=expected, observed_pct=value,
+                            requested_at=requested_at.isoformat(),
+                            read_at=dt.datetime.now(dt.UTC).isoformat(),
+                            fresh_local_power_verified=True,
+                            source_at=source.isoformat() if source else None)
+                if not verified:
+                    result = self._fallback_incomplete(
+                        command_id or str(uuid.uuid4()), reason,
+                        "fallback_charge_ceiling_unverified", started, {}, lockout=True,
+                    )
         except (Exception, asyncio.CancelledError) as exc:
             # A failed read/ack must not bypass OFF. This is independently bounded
             # even if an HA primitive has failed before installing its own timeout.
@@ -627,6 +764,7 @@ class SigenergyController:
             "configuration_verified": next((event["verified"] for event in self._timeline
                                              if event["phase"] == "configuration_readback"), None),
             "physical_verified": result.control.physical_verified,
+            "recovery_verified": result.control.physical_verified,
             "neutral_verified": (True if any(e["phase"] == "neutral_sample" for e in self._timeline)
                                  else False if any(e["phase"] == "neutral_timeout"
                                                    for e in self._timeline) else None),
@@ -1637,10 +1775,12 @@ class SigenergyController:
         reason: str,
         t0: float,
         cancel_event: asyncio.Event | None,
+        *, verify_charge_ceiling: bool = False,
     ) -> SigenergyControlResult:
         self._consecutive_failures += 1
         command_timings = dict(self._phase_timings_ms)
-        result = await self.fallback(reason, command_id=command_id, cancel_event=cancel_event)
+        result = await self.fallback(reason, command_id=command_id, cancel_event=cancel_event,
+                                     verify_charge_ceiling=verify_charge_ceiling)
         result.phase_timings_ms = {**command_timings, **result.phase_timings_ms}
         result.trigger_failure_reason = reason
         if self._consecutive_failures > self._settings.battery_control_retry_limit:

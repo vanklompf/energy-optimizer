@@ -84,7 +84,7 @@ meter::-webkit-meter-bar { background: var(--soft); border: 0; height: 8px; }met
 .series-controls button[aria-pressed="false"] { color: var(--muted); text-decoration: line-through; }.series-controls button[aria-pressed="false"] span { opacity: .3; }
 .mode-strip { height: 10px; position: relative; margin: 0 38px 0 42px; background: var(--soft); overflow: hidden; border-radius: 3px; }
 .mode-segment { position: absolute; top: 0; height: 100%; border-right: 1px solid var(--panel); }
-.mode-LOCAL_MSC { background: var(--muted); opacity: .35; }.mode-GRID_CHARGE { background: var(--teal); }.mode-EXPORT { background: var(--export); }
+.mode-LOCAL_MSC { background: var(--muted); opacity: .35; }.mode-GRID_CHARGE { background: var(--teal); }.mode-EXPORT, .mode-PV_EXPORT { background: var(--export); }
 .mode-key { display: flex; justify-content: center; gap: 14px; margin-top: 10px; color: var(--muted); font-size: 10px; }
 .mode-key span::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 2px; margin-right: 4px; background: var(--muted); }.mode-key .key-charge::before { background: var(--teal); }.mode-key .key-export::before { background: var(--export); }
 .interval-details { margin: 4px 10px; }

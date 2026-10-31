@@ -10,6 +10,7 @@ from enum import StrEnum
 class ActionKind(StrEnum):
     GRID_CHARGE = "GRID_CHARGE"
     EXPORT = "EXPORT"
+    PV_EXPORT = "PV_EXPORT"
 
 
 class ActionStatus(StrEnum):

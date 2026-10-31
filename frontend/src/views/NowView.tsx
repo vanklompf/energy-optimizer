@@ -243,7 +243,9 @@ export default function NowView() {
               <dd>{t ? `${dateTime(t.ts)} (${Math.floor(t.age_seconds)}s old at capture)` : "Unavailable"}</dd>
             </div>
             {bc.active_action && (
-              <div><dt>Active action</dt><dd>{readable(bc.active_action.kind)} · {fmt(bc.active_action.requested_power_kw)} kW</dd></div>
+              <div><dt>Active action</dt><dd>{readable(bc.active_action.kind)} · {bc.active_action.kind === "PV_EXPORT"
+                ? `charge ceiling ${fmt(bc.active_action.cutoff_soc_pct)}%; native power control`
+                : `${fmt(bc.active_action.requested_power_kw)} kW`}</dd></div>
             )}
             {bc.last_action && (
               <div>

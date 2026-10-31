@@ -70,7 +70,7 @@ def evaluate_replay(
             params=params,
         )
         # Live control accepts headroom-clamped commands if still actionable.
-        if planned is not None and decision.mode is not Mode.LOCAL_MSC:
+        if planned is not None and decision.mode in {Mode.GRID_CHARGE, Mode.EXPORT}:
             battery_energy = (
                 planned.battery_charge_kwh if decision.mode is Mode.GRID_CHARGE
                 else planned.battery_discharge_kwh

@@ -166,7 +166,7 @@ export interface BatteryControlAction {
 
 export interface ActiveBatteryAction {
   action_id: string;
-  kind: "GRID_CHARGE" | "EXPORT";
+  kind: "GRID_CHARGE" | "EXPORT" | "PV_EXPORT";
   status: string;
   source_run_id: string;
   interval_start: string;
@@ -289,7 +289,7 @@ export interface PricesResponse {
 export interface PlanStep {
   interval_start: string;
   dt_hours: number;
-  mode: "LOCAL_MSC" | "GRID_CHARGE" | "EXPORT";
+  mode: "LOCAL_MSC" | "GRID_CHARGE" | "EXPORT" | "PV_EXPORT";
   commanded_battery_kwh: number;
   battery_charge_kwh: number;
   battery_discharge_kwh: number;

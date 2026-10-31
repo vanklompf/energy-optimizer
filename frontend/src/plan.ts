@@ -1,6 +1,6 @@
 import type { PlanStep } from "./api";
 
-export const modeLabel = (mode: string) => ({ LOCAL_MSC: "Self-consumption", GRID_CHARGE: "Grid charge", EXPORT: "Export" }[mode] ?? mode);
+export const modeLabel = (mode: string) => ({ LOCAL_MSC: "Self-consumption", LOCAL_PV_EXPORT: "PV surplus export", PV_EXPORT: "PV surplus export", GRID_CHARGE: "Grid charge", EXPORT: "Battery export" }[mode] ?? mode);
 export const endTime = (step: PlanStep) => Date.parse(step.interval_start) + step.dt_hours * 3600000;
 
 export function planSessions(steps: PlanStep[], now: number) {

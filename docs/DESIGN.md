@@ -168,7 +168,7 @@ step coverage. Battery actions retain one identity per aligned slot, independent
 the model's partial start, so a replan cannot restart a terminal same-slot action.
 Successful publication checks current coverage, plan age and plant freshness. Run
 timestamps remain attempt-start timestamps; model/publication and source times are
-recorded separately. Each interval selects `LOCAL_MSC`, `GRID_CHARGE`, or `EXPORT`, plus an
+recorded separately. Each interval selects `LOCAL_MSC`, `PV_EXPORT`, `GRID_CHARGE`, or `EXPORT`, plus an
 exceptional battery-side command and optional EV slot. It predicts only aggregate
 battery and grid energy. A pure transition approximates native MSC by charging forecast
 surplus and serving forecast deficit down to the operating reserve.
@@ -211,10 +211,16 @@ cheapest real import visible in the horizon after discharge loss and degradation
 
 The model supports grid-import charging for price arbitrage, battery discharge
 to house, and battery export to grid. Local Maximum Self Consumption owns
-ordinary load following. PvOpti actuates only bounded `GRID_CHARGE` and
+ordinary load following. A bounded `PV_EXPORT` policy temporarily caps charging at
+entry SoC with Remote EMS OFF, letting native MSC export actual PV surplus.
+It has no fixed power target or minimum live-export requirement; clouds can still
+be served from the battery. See [PV-surplus export](PV_SURPLUS_EXPORT.md) for
+device semantics, restoration and production evidence.
+PvOpti also actuates bounded `GRID_CHARGE` and
 `EXPORT` exceptions. The same two flags decide both whether those modes may
 appear in a plan and whether they may be written:
-`battery_control_grid_charge_enabled` and `battery_export_enabled`. They do not
+`battery_control_grid_charge_enabled` and `battery_export_enabled` (including
+`PV_EXPORT`). They do not
 by themselves actuate the inverter; that still needs `EO_MODE=control` and
 `battery_control_enabled`.
 
@@ -286,7 +292,8 @@ old surplus-factor and house-battery-fill settings no longer gate production EV 
 ## Control: dry-run vs live
 
 `EO_MODE` selects whether bounded battery intents are written to the inverter.
-Direction flags select whether the optimiser may pick `GRID_CHARGE` / `EXPORT`.
+Direction flags select whether the optimiser may pick `GRID_CHARGE` or either
+export policy (`EXPORT` / `PV_EXPORT`).
 
 - **`dry_run` (checkout default)**: nothing is written to the inverter. Compose
   and image defaults stay here so a fresh checkout is inert. Direction flags
@@ -330,6 +337,10 @@ good state — not to act as a certified safety system.
   loop that retries service failures until local defaults read back. The fallback
   latch blocks economic reentry, not restoration retries; only a fresh heartbeat
   after restoration and with both guards idle can clear it.
+  Heartbeat loss also restores a reduced PV-export charge ceiling while Remote
+  EMS is already OFF. PV-export restoration requires the expected normal-ceiling
+  readback alongside fresh local power; idle battery power alone cannot prove
+  that recovery. Unchanged setting timestamps are not poll timestamps.
 - **Single-owner lease.** Only one controller instance may actuate at a time.
 - **Fail-closed on stale inputs.** Missing/stale telemetry, SoC, prices, or plan
   → no economic actuation (fallback only).
@@ -343,7 +354,7 @@ good state — not to act as a certified safety system.
   PvOpti is running are not an override and may be replaced by the next command.
 - **FSM discipline.** No direct charge↔discharge flip; transitions pass through
   idle/fallback.
-- **Bounded exceptions.** Every `GRID_CHARGE` or `EXPORT` action has an explicit
+- **Bounded exceptions.** Every `GRID_CHARGE`, `EXPORT` or `PV_EXPORT` action has an explicit
   lifecycle and returns to verified `LOCAL_MSC`; no indefinite Remote EMS
   setpoint is the steady state.
 

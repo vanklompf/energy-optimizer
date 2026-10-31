@@ -33,6 +33,7 @@ SOLVER_TIME_LIMIT_SECONDS = 60
 
 class Mode(StrEnum):
     LOCAL_MSC = "LOCAL_MSC"
+    PV_EXPORT = "PV_EXPORT"
     GRID_CHARGE = "GRID_CHARGE"
     EXPORT = "EXPORT"
 
@@ -186,7 +187,11 @@ def predict_transition(
     output_cap = min(output_cap, inverter_cap)
     discharge_headroom = max(0.0, output_cap - pv_energy_kwh) / params.eta_discharge
 
-    if mode is Mode.LOCAL_MSC:
+    if mode in {Mode.LOCAL_MSC, Mode.PV_EXPORT}:
+        if mode is Mode.PV_EXPORT:
+            # Native MSC with the charge ceiling frozen at entry SoC. A cloud/load
+            # deficit still gets native battery support, never forced grid export.
+            upper_soc = min(upper_soc, soc)
         # PV beyond the AC bridge can charge the DC battery even during site import.
         native_net = min(load, inverter_cap) - pv_energy_kwh
         if native_net < 0:
@@ -302,8 +307,10 @@ def optimise_modes(
     grid_export: list[pulp.LpVariable] = []
     grid_charge_mode: list[pulp.LpVariable] = []
     export_mode: list[pulp.LpVariable] = []
+    pv_export_mode: list[pulp.LpVariable] = []
     grid_charge_start: list[pulp.LpVariable] = []
     export_start: list[pulp.LpVariable] = []
+    pv_export_start: list[pulp.LpVariable] = []
     ev_minimum: list[pulp.LpVariable] = []
     ev_opportunistic: list[pulp.LpVariable] = []
     reserve_available: list[pulp.LpVariable | pulp.LpAffineExpression | float] = []
@@ -383,10 +390,17 @@ def optimise_modes(
             if can_export
             else _zero("export_mode", i)
         )
+        pv_export_mode.append(
+            problem.add_variable(f"pv_export_mode_{i}", cat="Binary")
+            if can_export and interval.sell_price > 0
+            and interval.pv_energy_kwh > interval.load_energy_kwh + 1e-6
+            else _zero("pv_export_mode", i)
+        )
         # Session starts are implied by adjacent binary modes. They can remain
         # continuous, avoiding two additional integer variables per interval.
         grid_charge_start.append(variable("grid_charge_start", i, 1.0))
         export_start.append(variable("export_start", i, 1.0))
+        pv_export_start.append(variable("pv_export_start", i, 1.0))
         if params.ev_joint:
             full = (
                 problem.add_variable(f"ev_full_{i}", cat="Binary")
@@ -455,7 +469,7 @@ def optimise_modes(
         dt_h = interval.dt_hours
         ev_energy = params.ev_charge_power_kw * dt_h
         ev_on = ev_minimum[i] + ev_opportunistic[i]
-        local_mode = 1 - grid_charge_mode[i] - export_mode[i]
+        local_mode = 1 - grid_charge_mode[i] - export_mode[i] - pv_export_mode[i]
         previous = soc_start_kwh if i == 0 else soc[i - 1]
         max_energy = max(
             params.battery_capacity_kwh,
@@ -467,7 +481,13 @@ def optimise_modes(
         big_m = 4.0 * max_energy + params.battery_capacity_kwh
         load = interval.load_energy_kwh + ev_energies[i]
 
-        problem += grid_charge_mode[i] + export_mode[i] <= 1, f"one_mode_{i}"
+        problem += (
+            grid_charge_mode[i] + export_mode[i] + pv_export_mode[i] <= 1
+        ), f"one_mode_{i}"
+        # This option suspends storage of a forecast PV surplus. No battery power
+        # setpoint and no minimum meter-export rate: the inverter follows reality.
+        problem += load <= interval.pv_energy_kwh + big_m * (1 - pv_export_mode[i])
+        problem += grid_import[i] <= params.site_import_limit_kw * dt_h * (1 - pv_export_mode[i])
         previous_grid_charge_mode = 0 if i == 0 else grid_charge_mode[i - 1]
         previous_export_mode = 0 if i == 0 else export_mode[i - 1]
         for mode_variable, previous_mode, session_start, name in (
@@ -478,6 +498,8 @@ def optimise_modes(
                 "grid_charge",
             ),
             (export_mode[i], previous_export_mode, export_start[i], "export"),
+            (pv_export_mode[i], 0 if i == 0 else pv_export_mode[i - 1],
+             pv_export_start[i], "pv_export"),
         ):
             problem += session_start >= mode_variable - previous_mode, f"{name}_start_lower_{i}"
             problem += session_start <= mode_variable, f"{name}_start_current_{i}"
@@ -620,7 +642,8 @@ def optimise_modes(
                 -grid_export[i] * interval.sell_price,
                 throughput * params.degradation_cost_pln_per_kwh,
                 (grid_charge[i] + export_discharge[i]) * params.activation_margin_pln_kwh,
-                (grid_charge_start[i] + export_start[i]) * params.fixed_activation_cost_pln,
+                (grid_charge_start[i] + export_start[i] + pv_export_start[i])
+                * params.fixed_activation_cost_pln,
                 grid_charge[i] * params.grid_charge_margin_pln_kwh,
                 export_discharge[i] * params.minimum_export_spread_pln_kwh,
                 (0 if params.ev_joint else ev_opportunistic[i])
@@ -830,10 +853,13 @@ def optimise_modes(
     for i, interval in enumerate(intervals):
         is_grid_charge = _value(grid_charge_mode[i]) > 0.5
         is_export = _value(export_mode[i]) > 0.5
+        is_pv_export = _value(pv_export_mode[i]) > 0.5
         is_session_start = (
             _value(grid_charge_start[i]) > 0.5 or _value(export_start[i]) > 0.5
+            or _value(pv_export_start[i]) > 0.5
         )
-        mode = Mode.GRID_CHARGE if is_grid_charge else Mode.EXPORT if is_export else Mode.LOCAL_MSC
+        mode = (Mode.GRID_CHARGE if is_grid_charge else Mode.EXPORT if is_export
+                else Mode.PV_EXPORT if is_pv_export else Mode.LOCAL_MSC)
         charge = _value(local_charge[i]) + _value(grid_charge[i])
         discharge = _value(local_discharge[i]) + _value(export_discharge[i])
         ev_minimum_kwh = (
@@ -870,6 +896,8 @@ def optimise_modes(
             codes.append("grid_charge_arbitrage")
         elif mode is Mode.EXPORT:
             codes.append("battery_export_arbitrage")
+        elif mode is Mode.PV_EXPORT:
+            codes.append("pv_surplus_export_charge_ceiling")
         elif charge > 1e-3 or discharge > 1e-3:
             codes.append("self_consumption")
         elif soc_end <= params.soc_min_kwh + 1e-3:

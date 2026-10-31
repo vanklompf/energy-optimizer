@@ -17,6 +17,7 @@ class ControlDirection(StrEnum):
     IDLE = "IDLE"
     CHARGE = "CHARGE"
     DISCHARGE = "DISCHARGE"
+    PV_EXPORT = "PV_EXPORT"
 
 
 class ControllerState(StrEnum):
@@ -25,6 +26,7 @@ class ControllerState(StrEnum):
     ARMED_IDLE = "ARMED_IDLE"
     ACTIVE_CHARGE = "ACTIVE_CHARGE"
     ACTIVE_DISCHARGE = "ACTIVE_DISCHARGE"
+    LOCAL_PV_EXPORT = "LOCAL_PV_EXPORT"
     FALLBACK = "FALLBACK"
     LOCKOUT = "LOCKOUT"
 
@@ -57,6 +59,14 @@ class BatteryControlIntent:
     expected_financial_value_pln: float | None
     reason_codes: tuple[str, ...]
     charge_mode: str | None = None
+
+    @property
+    def pv_export(self) -> bool:
+        return self.direction is ControlDirection.PV_EXPORT
+
+    @property
+    def kind(self) -> str:
+        return "PV_EXPORT" if self.pv_export else "GRID_CHARGE" if self.grid_charge else "EXPORT"
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,8 +125,21 @@ def intent_from_plan_mode(
 
     if step.mode is Mode.GRID_CHARGE and not settings.battery_control_grid_charge_enabled:
         raise ValueError("GRID_CHARGE requested but its physical control gate is false")
-    if step.mode is Mode.EXPORT and not settings.battery_export_enabled:
+    if step.mode in {Mode.EXPORT, Mode.PV_EXPORT} and not settings.battery_export_enabled:
         raise ValueError("EXPORT requested but its physical control gate is false")
+
+    if step.mode is Mode.PV_EXPORT:
+        # The adapter captures live SoC before writing the ceiling, and persists
+        # its actual value. Zero here is no battery power request, not a limit write.
+        return BatteryControlIntent(
+            source_run_id=source_run_id, interval_start=step.interval_start,
+            direction=ControlDirection.PV_EXPORT, requested_power_kw=0.0,
+            cutoff_soc_pct=cutoff, expiry=expiry, grid_charge=False, export=False,
+            expected_grid_direction=None, expected_grid_kw_min=None,
+            expected_grid_kw_max=capabilities.grid_export_limit_kw,
+            expected_financial_value_pln=expected_financial_value_pln,
+            reason_codes=reason_codes or ("pv_surplus_export_charge_ceiling",),
+        )
 
     meter_effect_too_small = (
         step.mode is Mode.GRID_CHARGE
