@@ -25,6 +25,10 @@ SIGENERGY_MODE_COMMAND_DISCHARGING_ESS_FIRST = "Command Discharging (ESS First)"
 SIGENERGY_MODE_V2G = "V2G"
 SIGENERGY_MODE_UNKNOWN = "Unknown"
 
+# Native/off-grid operation may use the battery down to displayed empty.
+# BMS protection is independent; this is not the operating or backup reserve.
+SIGENERGY_NATIVE_DISCHARGE_CUTOFF_PCT = 0.0
+
 SIGENERGY_KNOWN_MODES: frozenset[str] = frozenset(
     {
         SIGENERGY_MODE_PCS_REMOTE_CONTROL,
@@ -244,6 +248,9 @@ class Settings(BaseSettings):
     )
     battery_control_watchdog_health_entity: str = ""
     battery_control_watchdog_ack_entity: str = ""
+    # Optional on systems without a Gateway. When set, the planner reserve also
+    # owns grid-connected Backup SoC; native/off-grid discharge stays at 0%.
+    battery_control_backup_soc_entity: str = ""
 
     # Deliberate export asks the ESS to back the exported energy.
     battery_control_export_command_mode: str = SIGENERGY_MODE_COMMAND_DISCHARGING_ESS_FIRST
@@ -259,7 +266,6 @@ class Settings(BaseSettings):
     battery_control_local_charge_limit_kw: float | None = Field(default=None, gt=0)
     battery_control_local_discharge_limit_kw: float | None = Field(default=None, gt=0)
     battery_control_local_charge_cutoff_pct: float | None = Field(default=None, ge=0, le=100)
-    battery_control_local_discharge_cutoff_pct: float | None = Field(default=None, ge=0, le=100)
 
     battery_control_max_soc_pct: float = Field(default=100.0, ge=0, le=100)
     battery_control_charge_cutoff_margin_pct: float = Field(default=0.5, ge=0, le=100)
@@ -302,6 +308,11 @@ class Settings(BaseSettings):
 
     # --- Derived ---
     @property
+    def battery_control_min_command_kw(self) -> float:
+        """Admit executable commands 20 W above the monitoring floor."""
+        return math.ceil((self.battery_control_deadband_kw + 0.02) * 1000) / 1000
+
+    @property
     def eta_charge(self) -> float:
         """One-way charge efficiency: sqrt(round-trip)."""
         return math.sqrt(self.battery_round_trip_efficiency)
@@ -334,19 +345,17 @@ class Settings(BaseSettings):
         return self.mode == "control" and self.battery_control_enabled
 
     def local_restore_values(self) -> tuple[float, float, float, float]:
-        """Idle-restore kW and cut-offs. Control startup already required these."""
+        """Configured restore limits/charge cutoff and fixed native discharge cutoff."""
         charge_kw = self.battery_control_local_charge_limit_kw
         discharge_kw = self.battery_control_local_discharge_limit_kw
         charge_cutoff = self.battery_control_local_charge_cutoff_pct
-        discharge_cutoff = self.battery_control_local_discharge_cutoff_pct
         if (
             charge_kw is None
             or discharge_kw is None
             or charge_cutoff is None
-            or discharge_cutoff is None
         ):
             raise ValueError("local restore values are required for battery control")
-        return charge_kw, discharge_kw, charge_cutoff, discharge_cutoff
+        return charge_kw, discharge_kw, charge_cutoff, SIGENERGY_NATIVE_DISCHARGE_CUTOFF_PCT
 
     @field_validator("battery_round_trip_efficiency")
     @classmethod
@@ -367,6 +376,12 @@ class Settings(BaseSettings):
     def _validate_battery_control_settings(self) -> Self:
         self._validate_battery_control_mode_strings()
         self._validate_battery_control_limits_and_timings()
+        if self.battery_control_backup_soc_entity:
+            if not self.battery_control_backup_soc_entity.startswith("number."):
+                raise ValueError("battery_control_backup_soc_entity must be a number entity")
+            if not math.isclose(self.battery_soc_min_pct * 10,
+                                round(self.battery_soc_min_pct * 10), abs_tol=1e-8):
+                raise ValueError("managed Backup SoC requires a reserve in 0.1% increments")
         if self.mode == "control" or self.battery_control_enabled:
             self._validate_battery_control_entities()
         if self.mode == "control" and not self.battery_control_enabled:
@@ -466,7 +481,6 @@ class Settings(BaseSettings):
                     "battery_control_local_charge_limit_kw",
                     "battery_control_local_discharge_limit_kw",
                     "battery_control_local_charge_cutoff_pct",
-                    "battery_control_local_discharge_cutoff_pct",
                 )
                 if getattr(self, name) is None
             ]

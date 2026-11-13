@@ -65,7 +65,6 @@ def _settings(**overrides: object) -> Settings:
         "battery_control_local_charge_limit_kw": 8.8,
         "battery_control_local_discharge_limit_kw": 9.6,
         "battery_control_local_charge_cutoff_pct": 100.0,
-        "battery_control_local_discharge_cutoff_pct": 15.0,
     }
     values.update(overrides)
     return Settings(**values)  # type: ignore[arg-type]
@@ -608,6 +607,9 @@ async def test_heartbeat_stops_when_control_cycle_is_stale() -> None:
         ("wrong_ems_mode", ActionStatus.FAILED, "failed"),
         ("solar_now_sufficient", ActionStatus.CANCELLED, "cancelled"),
         ("pv_first_outside_verified_region", ActionStatus.CANCELLED, "cancelled"),
+        ("site_import_headroom_exhausted", ActionStatus.CANCELLED, "cancelled"),
+        ("live_grid_charge_below_actionable_meter_effect", ActionStatus.CANCELLED, "cancelled"),
+        ("live_export_below_actionable_meter_effect", ActionStatus.CANCELLED, "cancelled"),
         (
             "site_export_headroom_exhausted",
             ActionStatus.CANCELLED,
@@ -693,7 +695,9 @@ async def test_entry_fallback_uses_reason_appropriate_terminal_status(
     with service.store.session() as session:
         action = session.get(BatteryActionRow, action_id)
         assert action.status == expected_status.value
-        assert session.get(ControllerStateRow, "current").state == "LOCAL_MSC"
+        state = session.get(ControllerStateRow, "current")
+        assert state.state == "LOCAL_MSC"
+        assert (state.lockout_until is not None) == (expected_status is ActionStatus.FAILED)
 
 
 def test_soc_age_uses_fresh_reports_when_value_is_unchanged() -> None:
@@ -1366,6 +1370,7 @@ async def test_active_monitor_cancels_export_absorbed_by_site_load(monkeypatch) 
         async def get_states(self, entity_ids):
             values = {
                 ENTITY_BATTERY_POWER: "-2.0",
+                ENTITY_CONSUMED_POWER: "3.0",
                 ENTITY_GRID_IMPORT_POWER: "0.5",
                 ENTITY_GRID_EXPORT_POWER: "0",
                 ENTITY_PV_POWER: "1.0",
@@ -1450,6 +1455,7 @@ async def test_active_monitor_cancels_pv_saturation_without_lockout(
         async def get_states(self, entity_ids):
             values = {
                 ENTITY_BATTERY_POWER: "-0.1",
+                ENTITY_CONSUMED_POWER: str(house_load_kw),
                 ENTITY_GRID_IMPORT_POWER: "0",
                 ENTITY_GRID_EXPORT_POWER: str(saturated_export_kw),
                 ENTITY_PV_POWER: "6.5",
@@ -1507,6 +1513,9 @@ async def test_active_monitor_cancels_pv_saturation_without_lockout(
         assert sampled_at >= now
         assert evidence["snapshot"] == {
             "battery_power_kw": -0.1,
+            "requested_power_kw": 2.0,
+            "load_kw": house_load_kw,
+            "backup_soc_pct": None,
             "command_mode": settings.battery_control_export_pv_command_mode,
             "ems_mode": "Remote EMS",
             "grid_export_kw": saturated_export_kw,
@@ -1518,6 +1527,8 @@ async def test_active_monitor_cancels_pv_saturation_without_lockout(
         assert evidence["predicate"] == {
             "battery_effect_missing": True,
             "deadband_kw": settings.battery_control_deadband_kw,
+            "economic_exit": True,
+            "economic_grace_pending": False,
             "export_absorbed_by_load": False,
             "flow_invalid": True,
             "grid_telemetry_fresh": True,

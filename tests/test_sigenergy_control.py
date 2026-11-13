@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import math
 from dataclasses import dataclass, field, replace
 
 import pytest
@@ -210,7 +211,6 @@ def _settings(**overrides: object) -> Settings:
         "battery_control_local_charge_limit_kw": 8.8,
         "battery_control_local_discharge_limit_kw": 9.6,
         "battery_control_local_charge_cutoff_pct": 100.0,
-        "battery_control_local_discharge_cutoff_pct": 15.0,
     }
     base.update(overrides)
     return Settings(**base)  # type: ignore[arg-type]
@@ -509,17 +509,32 @@ async def test_export_uses_ess_first_mode_and_requires_physical_export(cutoff: f
     ) in result.service_calls
 
 
-async def test_neutral_timeout_preserves_failure_then_fresh_recovery() -> None:
+async def test_off_first_does_not_wait_through_anomalous_neutral_trajectory() -> None:
     settings = _settings()
     ha = FakeHa(number_register_ack_reliable=True)
     ha.states[settings.battery_control_remote_ems_switch_entity] = _state(
         settings.battery_control_remote_ems_switch_entity, "on"
     )
-    physical = FakePhysical([_phys(-4.0)])
+    physical = FakePhysical([
+        # Local discharge need not be neutral after OFF. These values echo R12,
+        # not a claim that its missing meter/load evidence has been recovered.
+        _phys(-4.795, load_kw=4.795), _phys(-6.930, load_kw=6.930),
+        _phys(-6.979, load_kw=6.979),
+        _phys(-0.3, load_kw=0.3), _phys(-0.3, load_kw=0.3), _phys(-0.3, load_kw=0.3),
+    ])
+    original_read = physical.read_physical
+
+    async def read_after_off():
+        assert ha.states[settings.battery_control_remote_ems_switch_entity].state == "off"
+        return await original_read()
+
+    physical.read_physical = read_after_off
     controller = _controller(ha, physical, settings)
     first = await controller.fallback("interval_expired")
-    assert first.control.failure_reason == "fallback_neutral_timeout"
-    assert not first.control.physical_verified
+    assert first.control.physical_verified
+    assert first.verification["neutral_verified"] is None
+    assert not any(e["phase"].startswith("neutral_") for e in first.verification["timeline"])
+    assert ha.calls[0][:2] == ("switch", "turn_off")
     assert ha.states[controller.remote_switch].state == "off"
     assert len([c for c in ha.calls if c[0] == "number"]) == 4
     physical.sequence = [_phys(-0.3)]
@@ -547,6 +562,38 @@ async def test_configuration_only_recovery_is_not_physically_verified() -> None:
     outcome = await controller.fallback("recovery")
     assert not outcome.control.physical_verified
     assert outcome.control.failure_reason == "fallback_local_behavior_unverified"
+
+
+async def test_off_readback_failure_cannot_allow_restore_writes_then_recovers():
+    settings = _settings()
+    ha = _armed_ha(settings, remote="on")
+    ha.switch_ack = AckStatus.UNAVAILABLE
+    controller = _controller(ha, FakePhysical([_phys(-0.3, load_kw=0.3)]), settings)
+    failed = await controller.fallback("test")
+    assert not failed.control.physical_verified
+    assert all(c[:2] == ("switch", "turn_off") for c in ha.calls)
+    ha.switch_ack = AckStatus.ACKNOWLEDGED
+    recovered = await controller.fallback("automatic_recovery")
+    assert recovered.control.physical_verified
+    assert recovered.verification["restore_sequence"] == "off_first"
+    assert len([c for c in ha.calls if c[0] == "number"]) == 4
+
+
+async def test_hanging_off_read_cannot_suppress_bounded_emergency_off(monkeypatch):
+    settings = _settings(battery_control_command_timeout_seconds=0.01)
+    ha = _armed_ha(settings, remote="on")
+
+    async def hang(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(ha, "turn_switch", hang)
+    result = await asyncio.wait_for(
+        _controller(ha, FakePhysical([_phys(0)]), settings).fallback("test"), 1,
+    )
+    assert not result.control.physical_verified
+    assert ha.calls == [("switch", "turn_off", {
+        "entity_id": settings.battery_control_remote_ems_switch_entity,
+    })]
 
 
 @pytest.mark.parametrize("method", [
@@ -606,8 +653,9 @@ async def test_export_discharge_limit_is_clamped_to_meter_headroom(
         and service == "set_value"
         and data["entity_id"] == settings.battery_control_discharge_limit_entity
     ]
-    assert writes[-1]["value"] == pytest.approx(expected_ac / settings.eta_discharge)
-    assert result.control.commanded_power_kw == pytest.approx(expected_ac / settings.eta_discharge)
+    expected_kw = math.floor(expected_ac / settings.eta_discharge * 1000) / 1000
+    assert writes[-1]["value"] == expected_kw
+    assert result.control.commanded_power_kw == expected_kw
 
 
 @pytest.mark.asyncio
@@ -644,7 +692,7 @@ async def test_daylight_export_shares_inverter_with_pv_despite_house_load() -> N
         and service == "set_value"
         and data["entity_id"] == settings.battery_control_discharge_limit_entity
     ]
-    assert writes[-1]["value"] == pytest.approx(4.0 / settings.eta_discharge)
+    assert writes[-1]["value"] == math.floor(4.0 / settings.eta_discharge * 1000) / 1000
 
 
 @pytest.mark.parametrize("house,pv,ac_bound", [(5.0, 0.0, 6.6), (12.0, 1.0, 2.0)])
@@ -668,8 +716,9 @@ async def test_final_charge_write_uses_independent_live_bounds(
         replace(_intent(power=8.8), charge_mode="Command Charging (PV First)"),
         "test", 0.0, cancel_event=None,
     )
-    assert result.control.commanded_power_kw == pytest.approx(ac_bound * settings.eta_charge)
-    assert ha.calls[0][2]["value"] == pytest.approx(ac_bound * settings.eta_charge)
+    expected_kw = math.floor(ac_bound * settings.eta_charge * 1000) / 1000
+    assert result.control.commanded_power_kw == expected_kw
+    assert ha.calls[0][2]["value"] == expected_kw
 
 
 @pytest.mark.parametrize("export", [False, True])
@@ -877,16 +926,18 @@ async def test_unverified_discharge_falls_back_to_local_control() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("direction", [ControlDirection.CHARGE])
-async def test_zero_power_command_never_writes_a_limit(direction) -> None:
-    settings = _discharge_settings()
+@pytest.mark.parametrize("direction", [ControlDirection.CHARGE, ControlDirection.DISCHARGE])
+@pytest.mark.parametrize("power", [0.0, 0.120000562, 0.1399])
+async def test_below_minimum_command_never_writes_a_limit(direction, power) -> None:
+    settings = _discharge_settings(battery_export_enabled=True)
     ha = _armed_ha(settings)
     physical = FakePhysical([_phys(-0.05, ems_mode="Standby")])
     controller = _stepping_controller(ha, physical, settings)
     intent = _intent(
         direction=direction,
-        power=0.0,
+        power=power,
         grid_charge=direction is ControlDirection.CHARGE,
+        export=direction is ControlDirection.DISCHARGE,
         cutoff=15.0 if direction is ControlDirection.DISCHARGE else 98.0,
     )
     result = await controller.apply_intent(intent)
@@ -1053,9 +1104,9 @@ async def test_characterized_charge_order_when_ack_reliable() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cutoff", [0.0, 10.0, 15.0])
-async def test_fallback_turns_remote_ems_off(cutoff: float) -> None:
-    settings = _settings(battery_control_local_discharge_cutoff_pct=cutoff)
+@pytest.mark.parametrize("reserve", [0.0, 10.0, 15.0])
+async def test_fallback_turns_remote_ems_off(reserve: float) -> None:
+    settings = _settings(battery_soc_min_pct=reserve)
     ha = FakeHa(
         states={
             settings.battery_control_remote_ems_switch_entity: _state(
@@ -1097,14 +1148,15 @@ async def test_fallback_turns_remote_ems_off(cutoff: float) -> None:
     assert result.control.observed_state.value == "DISARMED"
     assert (
         "number", "set_value",
-        {"entity_id": settings.battery_control_discharge_cutoff_entity, "value": cutoff},
+        {"entity_id": settings.battery_control_discharge_cutoff_entity, "value": 0.0},
     ) in result.service_calls
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "off_status",
-    [AckStatus.ACKNOWLEDGED, AckStatus.UNACKNOWLEDGED, AckStatus.TRANSPORT_FAILURE],
+    [AckStatus.ACKNOWLEDGED, AckStatus.UNACKNOWLEDGED, AckStatus.TRANSPORT_FAILURE,
+     AckStatus.UNAVAILABLE],
 )
 async def test_fallback_standby_ack_failure_attempts_off_but_remains_unverified(
     off_status: AckStatus,
@@ -1119,22 +1171,20 @@ async def test_fallback_standby_ack_failure_attempts_off_but_remains_unverified(
 
     result = await controller.fallback("test", cancel_event=cancelled)
 
-    assert result.service_calls == ha.calls == [
-        (
-            "select",
-            "select_option",
-            {"entity_id": settings.battery_control_mode_select_entity, "option": "Standby"},
-        ),
-        ("switch", "turn_off", {"entity_id": settings.battery_control_remote_ems_switch_entity}),
-    ]
-    assert [ack.status for ack in result.ack_results] == [
-        AckStatus.UNACKNOWLEDGED,
-        off_status,
-    ]
+    assert result.service_calls == ha.calls
+    assert ha.calls[0][:2] == ("switch", "turn_off")
+    if off_status is AckStatus.ACKNOWLEDGED:
+        assert ha.calls[1][0] == "select"
+        assert len([call for call in ha.calls if call[0] == "number"]) == 4
+    else:
+        assert all(call[:2] == ("switch", "turn_off") for call in ha.calls)
     assert result.control.entity_readback["remote_off_ack"] == off_status.value
     assert result.control.entity_readback["fallback_verified"] == "false"
     assert result.control.physical_verified is False
-    assert result.control.failure_reason == "fallback_standby_unacknowledged"
+    assert result.control.failure_reason == (
+        "fallback_standby_unacknowledged" if off_status is AckStatus.ACKNOWLEDGED
+        else "fallback_remote_off_failed"
+    )
     assert result.control.observed_state == ControllerState.LOCKOUT
     assert result.control.retries == 1
     assert result.lockout is True
@@ -1392,8 +1442,8 @@ def test_fast_signals_still_must_be_post_command() -> None:
     assert _stale(controller, sample, started) == "stale_pre_command:battery_power"
 
 
-def test_battery_power_timestamp_just_before_command_started_is_not_stale() -> None:
-    """Stable commanded power does not re-emit; HA last_updated can lead command_started."""
+def test_pre_write_power_cannot_verify_a_new_setpoint_even_within_old_skew() -> None:
+    """Native report time now advances for unchanged power too (R4 correction)."""
     started = dt.datetime(2026, 8, 17, 23, 17, 24, tzinfo=dt.UTC)
     controller = SigenergyController(FakeHa(), _settings())  # type: ignore[arg-type]
     sample = _stale_probe(
@@ -1405,7 +1455,7 @@ def test_battery_power_timestamp_just_before_command_started_is_not_stale() -> N
     sample.grid_import_kw = 1.17
     sample.grid_import_updated_at = started - dt.timedelta(milliseconds=2)
 
-    assert _stale(controller, sample, started) is None
+    assert _stale(controller, sample, started) == "stale_pre_command:battery_power"
 
 
 def test_pinned_zero_grid_export_may_predate_a_charge_command() -> None:
@@ -1545,9 +1595,8 @@ async def test_fallback_skips_neutral_wait_when_remote_ems_is_already_off() -> N
 
     assert result.control.physical_verified is True
     assert result.lockout is False
-    assert ("select", "select_option") not in [
-        (domain, service) for domain, service, _ in result.service_calls
-    ]
+    assert result.service_calls[0][:2] == ("switch", "turn_off")
+    assert not any(e["phase"].startswith("neutral_") for e in result.verification["timeline"])
 
 
 @pytest.mark.asyncio

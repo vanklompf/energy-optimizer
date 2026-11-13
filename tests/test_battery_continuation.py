@@ -207,11 +207,14 @@ async def test_unsuitable_successor_restores_local(continuation_site, stop):
         if stop == "blocked":
             session.scalar(select(Telemetry)).stale = True
     if stop == "cutoff":
-        service.settings.battery_control_local_discharge_cutoff_pct = 20
+        service.settings.battery_soc_min_pct = 20
     service._planning_in_progress = stop == "planning"
+    if stop == "planning":
+        clock[0] = boundary + dt.timedelta(seconds=11)
     result = await service.control_battery(clock[0])
     assert result["result"] == "completed"
     assert result["verified_local"] is True
+    assert sum(call[:2] == ("switch", "turn_off") for call in ha.calls) == 1
     assert any(domain == "switch" and call == "turn_off" for domain, call, _ in ha.calls)
     with service.store.session() as session:
         assert get_in_flight(session) is None
@@ -227,7 +230,15 @@ async def test_failed_continuation_recovers_successor_locally(continuation_site)
     result = await service.control_battery(clock[0])
     assert result["result"] == "failed"
     assert result["verified_local"] is True
+    assert sum(call[:2] == ("switch", "turn_off") for call in ha.calls) == 1
     with service.store.session() as session:
+        entry = session.scalar(select(BatteryCommandEvent).where(
+            BatteryCommandEvent.phase == "ENTRY",
+        ))
+        evidence = json.loads(entry.physical_json)
+        assert evidence["verified"] is False
+        assert evidence["command_verified"] is False
+        assert evidence["recovery_verified"] is True
         old = session.get(BatteryActionRow, old_id)
         assert json.loads(old.physical_json)["continued_remote"] is False
         assert get_in_flight(session) is None
@@ -303,3 +314,113 @@ async def test_interrupted_successor_uses_existing_startup_restore(continuation_
     assert result["verified_local"] is True
     with service.store.session() as session:
         assert get_in_flight(session) is None
+
+
+@pytest.mark.parametrize("kind", [ActionKind.EXPORT, ActionKind.GRID_CHARGE])
+@pytest.mark.parametrize("replacement", ["compatible", "failed", "local"])
+async def test_boundary_waits_for_replacement_then_reauthorizes(
+    continuation_site, monkeypatch, kind, replacement,
+):
+    service, ha, old_id, boundary, clock = continuation_site(kind)
+    service._planning_in_progress = True
+    with service.store.session() as session:
+        session.get(Run, "run-1").status = "blocked"
+    waiting = asyncio.Event()
+    original = service._continuation_diagnostic
+
+    def diagnostic(*args):
+        original(*args)
+        waiting.set()
+
+    monkeypatch.setattr(service, "_continuation_diagnostic", diagnostic)
+
+    async def publish():
+        await waiting.wait()
+        with service.store.session() as session:
+            run = session.get(Run, "run-1")
+            run.status = "blocked" if replacement == "failed" else "ok"
+            run.safety = json.dumps({"plan_timing": {"published_at": clock[0].isoformat()}})
+            if replacement == "local":
+                session.scalar(select(PlanStep)).planner_mode = "LOCAL_MSC"
+        service._planning_in_progress = False
+
+    task = asyncio.create_task(publish())
+    result = await asyncio.wait_for(service.control_battery(clock[0]), 2)
+    await task
+    if replacement == "compatible":
+        assert result["result"] == "active"
+        assert not any(call[0] == "switch" for call in ha.calls)
+        with service.store.session() as session:
+            old = session.get(BatteryActionRow, old_id)
+            new = session.get(BatteryActionRow, result["action_id"])
+            assert old.status == "COMPLETED"
+            assert old.last_sample_at.replace(tzinfo=dt.UTC) == boundary
+            assert old.delivered_energy_kwh == pytest.approx(0.5)
+            assert new.delivered_energy_kwh > 0
+    else:
+        assert result["verified_local"] is True
+        assert ha.calls[0][:2] == ("switch", "turn_off")
+        with service.store.session() as session:
+            events = [json.loads(e.physical_json) for e in session.scalars(
+                select(BatteryCommandEvent).where(BatteryCommandEvent.phase == "DIAGNOSTIC"),
+            )]
+        rejected = next(e for e in events if e["phase"] == "continuation_rejected")
+        assert rejected["latest_run_status"] == ("blocked" if replacement == "failed" else "ok")
+        assert rejected["published_at"] is not None
+
+
+@pytest.mark.parametrize("failure", ["deadline", "blocked_read", "watchdog", "hard_limit"])
+async def test_boundary_grace_is_bounded_and_keeps_monitoring(
+    continuation_site, monkeypatch, failure,
+):
+    service, ha, old_id, boundary, clock = continuation_site(ActionKind.EXPORT)
+    # The fixture starts four seconds after the boundary: only 0.1 s remain.
+    monkeypatch.setattr("energy_optimizer.battery_loop.BOUNDARY_PLAN_GRACE_SECONDS", 4.1)
+    service._planning_in_progress = True
+    if failure == "watchdog":
+        async def unhealthy(now):
+            return False, "heartbeat_expired"
+        monkeypatch.setattr(service, "_watchdog_health", unhealthy)
+    original = ha.get_states
+
+    async def failed_read(entity_ids):
+        if (ha.states[service.settings.battery_control_remote_ems_switch_entity].state == "on"
+                and ENTITY_BATTERY_POWER in entity_ids):
+            if failure == "blocked_read":
+                await asyncio.Event().wait()
+            if failure == "hard_limit":
+                states = await original(entity_ids)
+                states[ENTITY_GRID_EXPORT_POWER] = replace(
+                    states[ENTITY_GRID_EXPORT_POWER], state="7.0",
+                )
+                return states
+        return await original(entity_ids)
+
+    monkeypatch.setattr(ha, "get_states", failed_read)
+    result = await asyncio.wait_for(service.control_battery(clock[0]), 2)
+    assert result["verified_local"] is True
+    assert ha.calls[0][:2] == ("switch", "turn_off")
+    with service.store.session() as session:
+        assert get_in_flight(session) is None
+        assert len(list(session.scalars(select(BatteryActionRow)))) == 1
+
+
+async def test_charge_guard_retains_offending_power_and_source_report(continuation_site):
+    service, ha, old_id, boundary, clock = continuation_site(ActionKind.GRID_CHARGE)
+    # Monitor the old higher power against the new 0.474 kW action limit.
+    with service.store.session() as session:
+        action = session.get(BatteryActionRow, old_id)
+        action.requested_power_kw = 0.47434
+        action.interval_end = boundary + dt.timedelta(minutes=15)
+        action.target_energy_kwh = 10
+    result = await service.control_battery(clock[0])
+    assert result["reason"] == "charge_power_outside_bound"
+    assert result["verified_local"] is True
+    with service.store.session() as session:
+        event = session.scalar(select(BatteryCommandEvent).where(
+            BatteryCommandEvent.phase == "MONITOR",
+        ))
+    snapshot = json.loads(event.physical_json)["snapshot"]
+    assert snapshot["battery_power_kw"] == 2
+    assert snapshot["requested_power_kw"] == 0.47434
+    assert snapshot["entities"][ENTITY_BATTERY_POWER]["last_reported"] is not None

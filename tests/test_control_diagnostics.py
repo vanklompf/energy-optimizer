@@ -22,7 +22,7 @@ def remote_ha(settings):
     )}, number_register_ack_reliable=True)
 
 
-async def test_delayed_neutral_is_verified_before_deadline_with_source_evidence(store):
+async def test_off_first_recovery_retains_full_source_evidence(store):
     settings = _settings()
     ha = remote_ha(settings)
     controller = _controller(ha, FakePhysical([_phys(-4), _phys(-2), _phys(0)]), settings)
@@ -34,16 +34,19 @@ async def test_delayed_neutral_is_verified_before_deadline_with_source_evidence(
     controller._on_event = persist
     outcome = await controller.fallback("interval_expired", command_id="action")
     assert outcome.control.physical_verified
-    assert outcome.verification["neutral_verified"] is True
+    assert outcome.verification["neutral_verified"] is None
     with store.session() as session:
         events = list(session.scalars(select(BatteryCommandEvent)))
     timeline = [json.loads(event.physical_json) for event in events]
-    first = next(event for event in timeline if event["phase"] == "neutral_first_read")
-    neutral = next(event for event in timeline if event["phase"] == "neutral_sample")
+    first = next(event for event in timeline if event["phase"] == "local_first_read")
+    neutral = next(event for event in timeline if event["phase"] == "local_power_verified")
     assert first["battery_kw"] == -4
     assert neutral["battery_kw"] == 0
     assert neutral["source_at"] >= first["source_at"]
     assert neutral["age_seconds"] >= 0
+    assert {"grid_export_kw", "load_kw", "pv_kw", "soc_pct", "command_mode", "source_times"} <= (
+        first.keys()
+    )
     assert [event["sequence"] for event in timeline] == list(range(len(timeline)))
 
 
@@ -98,7 +101,7 @@ async def test_blocked_read_is_bounded_and_cleanup_runs():
     ha = remote_ha(settings)
     controller = SigenergyController(ha, settings, physical=BlockedPhysical([_phys(0)]))
     result = await asyncio.wait_for(controller.fallback("test"), timeout=1)
-    assert result.control.failure_reason == "fallback_neutral_timeout"
+    assert result.control.failure_reason == "fallback_local_behavior_unverified"
     assert not result.control.physical_verified
     assert ha.states[controller.remote_switch].state == "off"
 

@@ -46,7 +46,6 @@ def _settings(**overrides) -> Settings:
         battery_control_local_charge_limit_kw=8.8,
         battery_control_local_discharge_limit_kw=9.6,
         battery_control_local_charge_cutoff_pct=100.0,
-        battery_control_local_discharge_cutoff_pct=15.0,
     )
     data.update(overrides)
     return Settings.model_construct(**data)
@@ -328,7 +327,7 @@ def test_heartbeat_expiry_triggers_watchdog_fallback_sequence() -> None:
     assert decision.should_fallback is True
     assert ("switch", "turn_on") not in [(d, a) for d, a, _ in watchdog.service_calls]
     values = [c[2]["value"] for c in watchdog.service_calls if c[0] == "number"]
-    assert values == [8.8, 9.6, 100.0, 15.0]
+    assert values == [8.8, 9.6, 100.0, 0.0]
 
 
 @pytest.mark.asyncio

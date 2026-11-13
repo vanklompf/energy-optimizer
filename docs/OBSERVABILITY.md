@@ -2,6 +2,57 @@
 
 ## Recovery verification
 
+### Current transition behavior
+
+Recovery is **OFF-first**: acknowledge Remote EMS OFF, select dormant Standby,
+restore the explicit local limits/cutoffs, then verify local behavior from three
+distinct fresh battery reports and fresh import evidence. There is no recovery
+neutral wait. Unacknowledged OFF still receives a bounded best-effort OFF, but no
+mode or limit writes follow until OFF is acknowledged on a later attempt. Entry
+and direction reversal still require Standby-neutral. The historical R4 transport
+and diagnostic implementation records below predate this ordering change.
+
+Command entry/update evidence uses `command_verified`; fallback uses
+`recovery_verified`. A failed `ENTRY` has `verified=false` even when its embedded
+recovery succeeds. Its `verification.command` retains the final response predicate,
+commanded/minimum power, sample count, values and source timestamps. `RESTORE` can
+reuse this verified recovery; the attempt ID links both outcomes without a second
+OFF/limit-write/physical-verification cycle.
+
+`command_observation` records distinct source reports or changed predicates, capped
+at 256 observations per command. Three qualifying **increasing** battery source
+timestamps are required. A repeated source is counted once; pre-write, future,
+missing and stale power times do not prove response. Settling is bounded by the
+existing physical verification deadline, including a pending HA read. Charge entry
+uses the monitor's `charge_observation_reason` in both charging strategies.
+An unchanged zero on the unused grid direction may predate the telemetry age
+limit; its source timestamp must still be present and not in the future. Battery
+power and nonzero grid flow retain strict age and post-command checks.
+
+Command timeout evidence retains `last_sample_rejection` and `deadline_phase`.
+An observation-loop deadline preserves the last physical rejection; only an
+outstanding HA physical read receives `command_read_deadline_expired`.
+`export_command_response_lost` distinguishes lost battery command tracking from
+maintained discharge absorbed by household load. Both still restore locally;
+physical response loss retains failure/backoff semantics.
+
+With a managed Gateway reserve, `backup_reserve_readback` retains expected/observed
+SoC and native source time; a write acknowledgement or idle battery is insufficient.
+`/api/status` exposes `battery_control.reserve_policy`, recalculating observed
+reserve freshness at response time. See [Backup reserve](BACKUP_RESERVE.md).
+
+Power observations include grid export, load, PV, SoC, command mode, displayed
+limits/cutoffs and all available physical source times. `MONITOR` guards that reject
+before the ordinary flow predicate retain a rejection snapshot and each entity's
+native report/update times before cleanup. Missing evidence remains missing.
+
+At a planning/slot-boundary overlap, `continuation_wait` and
+`continuation_rejected` retain the boundary, original/latest run IDs, latest status,
+start/publication times, planning flag and rejection reason. The existing action
+may be physically monitored for at most ten seconds beyond its original expiry;
+there is no unbounded waiting or reuse of failed-plan authorization. See
+[the transition contract and regression coverage](CONTROL_TRANSITIONS.md).
+
 `physical_verified` requires power reports newer than the verification request.
 Neutral verification requires an in-band battery reading; restored local behaviour
 requires three distinct battery source reports, fresh import power, Remote EMS OFF,
@@ -61,8 +112,9 @@ that order. Separate read-only live requests exercised the exact corrected clien
 against HA; no controller/service was started for that validation.
 
 Correct configuration alone does not complete action recovery. Normal LOCAL_MSC
-ticks retain their no-write steady-state path. A neutral timeout still restores
-limits and attempts OFF, records an unverified attempt, and enters existing recovery.
+ticks retain their no-write steady-state path. An entry/reversal neutral timeout
+uses OFF-first fallback, records the failed command, and enters existing recovery
+if fresh local verification cannot complete.
 Later fresh local behaviour can complete recovery without rewriting the original
 timeout. Read/ack exceptions also trigger a separately bounded best-effort OFF.
 
@@ -156,6 +208,11 @@ Scheduler records distinguish max-instance skips from misfires. Skip evidence
 contains all scheduled times, overlapping run start/elapsed time and current
 control action/phase. Recovery records include run end/duration. The 30-second
 control cadence, independent heartbeat, and single-writer locks are unchanged.
+Collection, price/meter refresh, EV control, battery control and optimisation
+explicitly coalesce with a **two-second dispatch grace** and one instance each.
+Older missed work is discarded, not replayed. Submissions delayed by at least one
+second retain lightweight `scheduler_dispatch_delay` evidence; normal dispatches
+do not add events.
 
 ## Provider health and PV cache
 
@@ -166,16 +223,32 @@ or credential is included. Current interval coverage is reported independently o
 fetch age; a settlement feed normally ends before the current hour.
 
 Forecast.Solar normalized per-plane points are cached in SQLite, keyed by a hash of
-geometry and configured timezone. Refresh is at most once per 30 minutes per plane;
-429 `Retry-After` can extend that interval. Cached data expires after one hour, even
-if a longer provider backoff is still active. Replanning reuses this cache without
-slowing any telemetry/control job. Provider health distinguishes fresh/cached/stale
-data and coverage. This is data availability, not control authorization.
+geometry and configured timezone. Successful refreshes schedule the second planning
+boundary ahead (normally 30 minutes); transient failures retry at the next quarter
+hour instead. Deadlines discard request-start fractional jitter. A 429 respects
+`Retry-After` (seconds or HTTP date), with the ordinary refresh interval as its
+minimum; replans and process restarts cannot bypass that backoff.
+
+Cache is normal-confidence through **one hour**, and usable with **reduced economic
+confidence through six hours** only when every plane and required planning interval
+is covered. Requests use Forecast.Solar's `full=1&time=utc` to obtain explicit night
+zeros and unambiguous timestamps, rather than filling missing data locally. Older
+daylight-only cache may remain non-actionable until its normal refresh; existing
+rate-limit deadlines remain in force. Older points are tagged `cached`; the run
+records this confidence and an explicit warning while remaining actionable if all
+other checks pass. Cache over
+six hours, missing planes/coverage and malformed provider responses without valid
+cache are not actionable forecasts. Provider health uses the same expiry and exposes
+`next_fetch`, `retry_reason`, `cache_max_age_seconds`, age, confidence and coverage.
+This relaxation changes forecast economics only: stale telemetry, prices, SoC or
+plans, ownership, watchdog and command verification are never waived.
 
 Missing planes or inconsistent plane coverage yield low confidence. Local provider
 timestamps use response timezone metadata, falling back to the configured site
 timezone; ambiguous/nonexistent offset-free DST hours are rejected. Forecast errors
 log sanitized provider identifiers and error codes rather than coordinate URLs.
+The existing period-key/hour-start energy mapping is unchanged; its possible
+alignment issue is recorded separately in [the reliability follow-up](CONTROL_TRANSITIONS.md).
 
 ## Solver diagnostics and offline replay
 

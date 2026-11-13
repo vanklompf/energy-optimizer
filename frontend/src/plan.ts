@@ -1,6 +1,12 @@
 import type { PlanStep } from "./api";
 
 export const modeLabel = (mode: string) => ({ LOCAL_MSC: "Self-consumption", LOCAL_PV_EXPORT: "PV surplus export", PV_EXPORT: "PV surplus export", GRID_CHARGE: "Grid charge", EXPORT: "Battery export" }[mode] ?? mode);
+export const modeDescription = (mode: string) => ({
+  LOCAL_MSC: "Solar powers the home first, then charges the battery. The battery supports the home when needed; remaining solar surplus goes to the grid.",
+  PV_EXPORT: "Sell surplus solar instead of charging the battery. The battery can still support the home; it is not forced to export.",
+  GRID_CHARGE: "Charge the battery with grid electricity for use or sale later.",
+  EXPORT: "Discharge stored battery energy to supply the home and sell the surplus, while preserving the battery reserve.",
+}[mode === "LOCAL_PV_EXPORT" ? "PV_EXPORT" : mode] ?? "");
 export const endTime = (step: PlanStep) => Date.parse(step.interval_start) + step.dt_hours * 3600000;
 
 export function planSessions(steps: PlanStep[], now: number) {

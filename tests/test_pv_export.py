@@ -88,7 +88,7 @@ def states(s, now, *, battery=0, pv=0.3, load=0.1, export=0.2, soc=50, ceiling=5
         s.battery_control_remote_ems_switch_entity: "off",
         s.battery_control_mode_select_entity: "Standby",
         s.battery_control_charge_cutoff_entity: ceiling,
-        s.battery_control_discharge_cutoff_entity: 15,
+        s.battery_control_discharge_cutoff_entity: 0,
         s.battery_control_charge_limit_entity: 8.8,
         s.battery_control_discharge_limit_entity: 9.6,
     }
@@ -204,7 +204,12 @@ async def test_ceiling_entry_and_restoration_without_remote_on(honors, static_re
         assert result.verification["recovery_verified"]
     assert ha.states[service.settings.battery_control_charge_cutoff_entity].as_float() == 100
     assert not any(domain == "switch" and method == "turn_on" for domain, method, _ in ha.calls)
-    assert not any(domain == "number" and data["value"] == 0 for domain, _, data in ha.calls)
+    assert ha.states[service.settings.battery_control_discharge_cutoff_entity].as_float() == 0
+    assert not any(
+        domain == "number" and data["value"] == 0
+        and data["entity_id"] != service.settings.battery_control_discharge_cutoff_entity
+        for domain, _, data in ha.calls
+    )
 
 
 @pytest.mark.parametrize("blocked", ["dry_run", "battery_disabled", "export_disabled"])

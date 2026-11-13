@@ -43,9 +43,9 @@ def test_export_margin_reserves_meter_headroom_without_moving_hard_guard():
     assert export_command_limit_kw(
         9.6, caps, house_demand_kw=0.2, pv_power_kw=1.0,
         eta_discharge=0.9, meter_limit_kw=4.0,
-    ) == pytest.approx(3.08 / 0.9)
+    ) == 3.422  # Round down to the executable 1-W register step.
     # An already-margined intent is not margined a second time.
     assert export_command_limit_kw(
         9.6, caps, house_demand_kw=0.2, pv_power_kw=1.0,
         eta_discharge=0.9, meter_limit_kw=3.88,
-    ) == pytest.approx(3.08 / 0.9)
+    ) == 3.422

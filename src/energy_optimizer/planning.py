@@ -166,15 +166,19 @@ class PlanningMixin:
             return {}, None, correction_ratio
         if not points:
             return {}, None, correction_ratio
-        hourly = {_aware(p.interval_start): p.energy_kwh for p in points}
-        conf = "ok" if all(p.confidence == "ok" for p in points) else "low_confidence"
+        hourly = {_aware(p.interval_start): p for p in points}
+        confidence: set[str] = set()
         # Distribute each hour's energy across its sub-hour steps proportionally to dt.
         out: dict[dt.datetime, float] = {}
         for start, dt_hours in grid:
             hour = start.replace(minute=0, second=0, microsecond=0)
-            energy = hourly.get(hour)
-            if energy is not None:
-                out[start] = energy * dt_hours
+            point = hourly.get(hour)
+            if point is not None:
+                out[start] = point.energy_kwh * dt_hours
+                confidence.add(point.confidence)
+        # Judge only required intervals, but never relax a missing hour into zero PV.
+        conf = ("low_confidence" if len(out) != len(grid) or confidence - {"ok", "cached"}
+                else "cached" if "cached" in confidence else "ok")
         return out, conf, correction_ratio
 
     def _pv_correction_ratio(self, now: dt.datetime) -> float:

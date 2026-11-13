@@ -162,19 +162,21 @@ async def test_verified_local_fast_path_issues_no_writes() -> None:
         battery_control_local_charge_limit_kw=8.8,
         battery_control_local_discharge_limit_kw=9.6,
         battery_control_local_charge_cutoff_pct=100.0,
-        battery_control_local_discharge_cutoff_pct=15.0,
     )
     states = {
         settings.battery_control_remote_ems_switch_entity: ha_state(
             settings.battery_control_remote_ems_switch_entity, "off"
         ),
         ENTITY_EMS_MODE: ha_state(ENTITY_EMS_MODE, "Maximum Self Consumption"),
+        settings.battery_control_mode_select_entity: ha_state(
+            settings.battery_control_mode_select_entity, "Standby",
+        ),
     }
     for entity_id, value in (
         (settings.battery_control_charge_limit_entity, 8.8),
         (settings.battery_control_discharge_limit_entity, 9.6),
         (settings.battery_control_charge_cutoff_entity, 100.0),
-        (settings.battery_control_discharge_cutoff_entity, 15.0),
+        (settings.battery_control_discharge_cutoff_entity, 0.0),
     ):
         states[entity_id] = ha_state(entity_id, str(value))
     ha = EmulatedHa(states=states, number_register_ack_reliable=True)

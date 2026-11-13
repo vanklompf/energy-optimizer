@@ -3,7 +3,7 @@ import ReactECharts from "echarts-for-react";
 import type { EChartsOption } from "echarts";
 import type { PlanResponse, PricesResponse, PriceNow } from "../api";
 import { useDarkMode } from "../hooks";
-import { endTime, intervalPoints, modeLabel, planSessions, socPoints } from "../plan";
+import { endTime, intervalPoints, modeDescription, modeLabel, planSessions, socPoints } from "../plan";
 
 const labelTime = (value: number | string) => new Date(value).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 const labelDate = (value: number | string) => new Date(value).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
@@ -99,9 +99,10 @@ export default function PlanCharts({ plan, prices, currentPrice, now, planError,
         const start = Math.max(session.start, min); const end = Math.min(session.end, max);
         return <span key={session.start} className={`mode-segment mode-${session.mode}`} style={{ left: `${100 * (start - min) / (max - min)}%`, width: `${100 * (end - start) / (max - min)}%` }} title={`${modeLabel(session.mode)}: ${labelDate(start)}–${labelDate(end)}`} />;
       })}</div>
-      <div className="mode-key"><span className="key-self">Self-use</span><span className="key-charge">Grid charge</span><span className="key-export">Export</span></div>
+      <div className="mode-key"><span className="key-self">Self-consumption</span><span className="key-pv-export">PV surplus export</span><span className="key-charge">Grid charge</span><span className="key-export">Battery export</span></div>
+      <details className="interval-details"><summary>What the modes mean</summary><dl className="mode-guide">{["LOCAL_MSC", "PV_EXPORT", "GRID_CHARGE", "EXPORT"].map(mode => <div key={mode}><dt>{modeLabel(mode)}</dt><dd>{modeDescription(mode)}</dd></div>)}</dl></details>
       <p className="muted chart-note">Tap a chart to inspect. Below zero: export or battery discharge.</p>
-      <details className="interval-details"><summary>Inspect a plan interval</summary>{selectedStep ? <><label htmlFor="plan-interval">Interval</label><select id="plan-interval" value={selectedStep.interval_start} onChange={event => setSelected(event.target.value)}>{visibleSteps.map(step => <option key={step.interval_start} value={step.interval_start}>{labelDate(step.interval_start)}–{labelTime(endTime(step))}</option>)}</select><p><strong>{modeLabel(selectedStep.mode)}</strong> · Battery ends at {decimal(selectedStep.soc_pct_end, 0)}%</p><dl>{powerFields.map(series => <div key={series.field}><dt>{series.name}</dt><dd>{decimal(selectedStep[series.field])} kW</dd></div>)}</dl></> : <p className="muted">No plan intervals in this range.</p>}</details>
+      <details className="interval-details"><summary>Inspect a plan interval</summary>{selectedStep ? <><label htmlFor="plan-interval">Interval</label><select id="plan-interval" value={selectedStep.interval_start} onChange={event => setSelected(event.target.value)}>{visibleSteps.map(step => <option key={step.interval_start} value={step.interval_start}>{labelDate(step.interval_start)}–{labelTime(endTime(step))}</option>)}</select><p><strong>{modeLabel(selectedStep.mode)}</strong> · Battery ends at {decimal(selectedStep.soc_pct_end, 0)}%</p><p className="muted">{modeDescription(selectedStep.mode)}</p><dl>{powerFields.map(series => <div key={series.field}><dt>{series.name}</dt><dd>{decimal(selectedStep[series.field])} kW</dd></div>)}</dl></> : <p className="muted">No plan intervals in this range.</p>}</details>
     </> : <p className="empty-state">{loading ? "Loading plan…" : "No plan yet. Waiting for an optimizer run."}</p>}
   </section>;
 }

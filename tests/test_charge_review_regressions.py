@@ -62,6 +62,7 @@ def _plant(monkeypatch, settings, now):
 
 def _restore_calls(s):
     return [
+        ("switch", "turn_off", {"entity_id": s.battery_control_remote_ems_switch_entity}),
         ("select", "select_option", {
             "entity_id": s.battery_control_mode_select_entity, "option": "Standby",
         }),
@@ -69,9 +70,8 @@ def _restore_calls(s):
             (s.battery_control_charge_limit_entity, 8.8),
             (s.battery_control_discharge_limit_entity, 9.6),
             (s.battery_control_charge_cutoff_entity, 100.0),
-            (s.battery_control_discharge_cutoff_entity, 15.0),
+            (s.battery_control_discharge_cutoff_entity, 0.0),
         )],
-        ("switch", "turn_off", {"entity_id": s.battery_control_remote_ems_switch_entity}),
     ]
 
 

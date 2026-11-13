@@ -25,6 +25,9 @@ Documentation:
 
 - [design](./docs/DESIGN.md) — architecture, data flows, optimiser, safety model
 - [native PV-surplus export](./docs/PV_SURPLUS_EXPORT.md) — charge-ceiling policy, recovery and production evidence
+- [backup reserve](./docs/BACKUP_RESERVE.md) — grid-connected reserve synchronization and native/off-grid cutoff
+- [current control transitions](./docs/CONTROL_TRANSITIONS.md) — OFF-first recovery,
+  bounded boundary grace and source-distinct command verification
 - [roadmap to production](./docs/ROADMAP.md) — assumptions, simplification plan, staged go-live
 - [verified Sigenergy control contract](./docs/sigenergy-control-contract.md) — empirical inverter/HA behavior
 - [`.env.example`](./.env.example) — configuration reference

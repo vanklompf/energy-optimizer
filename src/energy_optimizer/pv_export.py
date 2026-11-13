@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import math
 
+from .battery_reserve import reserve_observation
 from .capabilities import EffectiveCapabilities
 from .config import Settings
 from .ha_client import (
@@ -49,6 +50,8 @@ def observation_entities(settings: Settings) -> list[str]:
         settings.battery_control_remote_ems_switch_entity,
         settings.battery_control_mode_select_entity,
         settings.battery_control_charge_cutoff_entity,
+        *([settings.battery_control_backup_soc_entity]
+          if settings.battery_control_backup_soc_entity else []),
     ]
 
 
@@ -83,6 +86,13 @@ def observe(
             for entity, state in states.items()
         },
     }
+    if settings.battery_control_backup_soc_entity:
+        reserve = reserve_observation(
+            states.get(settings.battery_control_backup_soc_entity), settings, now,
+        )
+        evidence["backup_soc"] = reserve
+        if not reserve["verified"]:
+            return str(reserve["reason"]), evidence
     numbers: dict[str, float] = {}
     for name, entity in fields.items():
         value = values[name]

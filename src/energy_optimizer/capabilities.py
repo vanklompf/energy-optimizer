@@ -215,7 +215,7 @@ def charge_command_limit_kw(
     eta_charge: float,
 ) -> float:
     """Bound battery-side charge by independent hybrid AC and whole-site limits."""
-    return max(
+    return quantize_power_kw(max(
         0.0,
         min(
             requested_kw,
@@ -225,7 +225,7 @@ def charge_command_limit_kw(
             capabilities.inverter_ac_limit_kw * eta_charge,
             (capabilities.site_import_limit_kw - house_demand_kw) * eta_charge,
         ),
-    )
+    ))
 
 
 def export_command_limit_kw(
@@ -241,7 +241,7 @@ def export_command_limit_kw(
     headroom_kw = (
         min(capabilities.export_operating_limit_kw, meter_limit_kw) + house_demand_kw - pv_power_kw
     )
-    return max(
+    return quantize_power_kw(max(
         0.0,
         min(
             requested_kw,
@@ -249,7 +249,13 @@ def export_command_limit_kw(
             (capabilities.inverter_ac_limit_kw - pv_power_kw) / eta_discharge,
             headroom_kw / eta_discharge,
         ),
-    )
+    ))
+
+
+def quantize_power_kw(power_kw: float) -> float:
+    """Sigen power registers resolve 1 W; never round above an admitted bound."""
+    # Ignore sub-nanowatt float noise so quantization remains idempotent.
+    return math.floor(max(0.0, power_kw) * 1000 + 1e-9) / 1000
 
 
 def _positive(value: float | None) -> bool:

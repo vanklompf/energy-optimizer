@@ -197,6 +197,57 @@ test("refresh failures keep snapshot and source-stale warnings visible", () => {
   assert.match(html, /No reading/);
 });
 
+test("Power now shows the actual controller mode rather than native EMS or the plan", () => {
+  for (const [state, label] of [
+    ["LOCAL_MSC", "Self-consumption"],
+    ["LOCAL_PV_EXPORT", "PV surplus export"],
+    ["REMOTE_GRID_CHARGE", "Grid charge"],
+    ["REMOTE_EXPORT", "Battery export"],
+    ["ENTERING_REMOTE", "Entering remote"],
+    ["RESTORING_LOCAL", "Restoring local"],
+    ["RECOVERY_REQUIRED", "Recovery required"],
+    ["LOCKOUT", "Lockout"],
+  ]) {
+    const html = renderDashboard({ battery_control: {
+      effective_state: state, lockout: {}, watchdog_healthy: true,
+      watchdog_age_seconds: 0, heartbeat_expiry_seconds: 120,
+      active_action: { kind: "EXPORT", status: "STARTING" },
+    } });
+    assert.ok(html.includes(`title="Operating mode at snapshot; not the planned mode">Active now: ${label}</span>`), state);
+    assert.match(html, /<dt>Inverter EMS mode<\/dt><dd>Self-consumption<\/dd>/);
+  }
+});
+
+test("Power now uses observed EMS mode in preview or without controller status", () => {
+  for (const battery_control of [null, { effective_state: "DRY_RUN", lockout: {},
+    active_action: { kind: "EXPORT", status: "SHADOW" } }]) {
+    const html = renderDashboard({ mode: "dry_run", control_enabled: false, battery_control });
+    assert.match(html, /title="Operating mode at snapshot; not the planned mode">Active now: Self-consumption<\/span>/);
+    assert.match(html, /Plan preview/);
+  }
+});
+
+test("Planned next excludes the current window and includes a return to self-consumption", () => {
+  const run = { run_id: "mode-plan", status: "ok", ts: "2026-09-12T11:59:00Z" };
+  const steps = [
+    ["12:00", "EXPORT"], ["12:15", "LOCAL_MSC"], ["12:30", "GRID_CHARGE"],
+  ].map(([hour, mode]) => ({ interval_start: `2026-09-12T${hour}:00Z`, dt_hours: .25, mode, soc_pct_end: 60 }));
+  const html = renderDashboard({ last_run: run }, null, { run, steps });
+  assert.match(html, /Active now: Self-consumption/);
+  assert.match(html, /<h2>Planned next<\/h2>/);
+  assert.match(html, /<h3>Self-consumption /);
+  assert.doesNotMatch(html, /<h3>Battery export /);
+  const noChange = renderDashboard({ last_run: run }, null, { run, steps: steps.slice(0, 1) });
+  assert.match(noChange, /No further mode changes in this plan/);
+  assert.doesNotMatch(noChange, /Self-consumption throughout/);
+});
+
+test("mode descriptions distinguish solar surplus from stored battery export", () => {
+  assert.match(planHelpers.modeDescription("PV_EXPORT"), /not forced to export/);
+  assert.match(planHelpers.modeDescription("EXPORT"), /stored battery energy/);
+  assert.equal(planHelpers.modeDescription("LOCAL_PV_EXPORT"), planHelpers.modeDescription("PV_EXPORT"));
+});
+
 test("blocked plans and relay recovery surface warnings instead of an active optimizer badge", () => {
   const html = renderDashboard({
     last_run: { status: "blocked", ts: "2026-09-12T12:00:00Z", reason: "Forecast unavailable" },
@@ -271,5 +322,9 @@ test("disabled EV control removes chart series, toggle and interval row", () => 
     assert.equal(html.includes("EV charge"), evEnabled);
     assert.equal(options.at(-1).series.some(series => series.name === "EV charge"), evEnabled);
     assert.match(html, /Grid import|Battery charge/);
+    assert.match(html, /class="key-pv-export">PV surplus export/);
+    assert.match(html, /class="key-export">Battery export/);
+    assert.match(html, /What the modes mean/);
+    assert.match(html, /not forced to export/);
   }
 });

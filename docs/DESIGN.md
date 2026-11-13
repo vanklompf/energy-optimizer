@@ -148,6 +148,9 @@ sensors retain the last accepted snapshot and explicit ceilings, so an HA blip i
 boot gate. Drift blocks economic inverter writes while the optimiser continues producing
 normal plans from last-good limits. Live house demand is not a capability; the command
 path subtracts it from site import headroom immediately before a charge write.
+Failed discovery retries after fresh ordinary HA telemetry collection; successful
+recovery clears the current error, retaining its dated history. Invalid/unavailable
+reads cannot clear a previously detected valid drift.
 Authorization and final writes share efficiency-aware battery-side clamps against
 both site meter headroom and shared inverter headroom, using fresh load/PV evidence.
 PV offsets converter input during charging and consumes converter output during
@@ -156,6 +159,16 @@ still blocks entry. The final command and reduced remaining-energy target are
 persisted without creating a second action for the interval. Forecasts remain
 interval averages, not instantaneous command limits; live headroom is checked at
 entry even in the first planning slot.
+
+Economic power commands are rounded down to the Sigen register's **0.001 kW**
+resolution after every clamp. Planner and entry admission require **20 W above**
+the configured battery monitoring deadband (normally **0.140 vs 0.120 kW**).
+Monitoring tolerates one marginal report (within 20 W of the battery floor or
+50 W of the meter-effect floor), waiting for a second distinct source report for
+at most 60 seconds. Persistent marginal loss ends the slot without fault cooldown;
+missing response, stale/invalid data, wrong direction and hard-limit violations
+retain immediate fault recovery. Every economic exit still requires verified local
+restoration and cannot re-enter the same slot.
 
 ## Optimisation model
 
@@ -188,12 +201,58 @@ Sampled energy is partitioned at the boundary; continuous delivery during comman
 verification is retained in the successor's budget. These remain telemetry
 estimates, not authoritative settlement energy.
 
+If replacement planning is still running, a healthy existing action may continue
+for at most **10 seconds past the original boundary**. The same serialized owner
+keeps checking physical power, mode, cutoffs, direction gates, lease and watchdog;
+reads are bounded by the remaining grace. This deadline never slides. Slot energy
+is partitioned at the original boundary, including delivery during the grace. A
+published successor still needs full live authorization. A failed/local/incompatible
+replacement, unhealthy observation, lost authority or expired grace restores locally.
+Decision-time plan identity and rejection reasons are retained in the event ledger.
+
 Displayed usable-empty and the control minimum are fixed at 0%; neither is an
 `EO_*` setting. The BMS owns the physical protection reserve.
 `EO_BATTERY_SOC_MIN_PCT` is the only configurable minimum-SoC policy and remains
 the planner operating reserve, including for EV load. Action-specific discharge
-cutoffs and their verification margins still apply. Local restoration uses the
-explicit commissioned discharge cutoff, independently of the planner reserve.
+cutoffs and their verification margins still apply. Local restoration uses a
+fixed 0% discharge cutoff, independently of the planner reserve.
+
+### Operating reserve, backup reserve and device discharge cutoff
+
+These are separate concepts, even when their numeric values coincide:
+
+| Setting | Owner and effect |
+|---|---|
+| `EO_BATTERY_SOC_MIN_PCT` — **operating reserve** | Ordinary planned battery use preserves this SoC. With `EO_BATTERY_CONTROL_BACKUP_SOC_ENTITY` configured, it also supplies the device Backup SoC; there is no second reserve value to drift. |
+| **Device backup reserve** (Sigen Backup SoC, register `40046`) | Gateway policy retaining energy for an outage while grid-connected. A configured entity is reconciled with Remote EMS OFF at startup/restoration and before entry, with actual fresh value readback required. |
+| **Native/outage discharge cutoff: fixed 0%** | PvOpti and the HA watchdog restore Sigen register `40048` to displayed empty for native operation. This is an internal constant, not a configuration or API setting. The BMS retains its independent protection. |
+
+The first two can express the same intended reserve at different layers, but
+must be explicitly reconciled. A 10% planner reserve alone does not override a
+15% device backup reserve. For retaining 10% for outages while allowing outage
+use down to displayed empty, the intended values are 10% operating reserve,
+10% Backup SoC and 0% device discharge cutoff. BMS protection remains independent;
+displayed 0% is not electrochemical empty. Exact backup/Remote EMS behavior still
+needs confirmation on the installed gateway and firmware.
+
+There is no user-facing native/outage-cutoff setting. Removed local/device
+discharge-cutoff environment variables are ignored, and Settings serialization
+and schema do not expose them. Backup SoC management is optional for installations
+without a Gateway; enable the corresponding HA number entity before configuring it.
+Managed reserves must use the device's 0.1% precision. Missing, invalid, stale or
+mismatched readback cannot authorize entry/continuation; active remote and native
+PV-export monitoring restores locally on drift, and restoration retries
+reconciliation automatically.
+The API exposes the intended reserve and independently aged observed Backup SoC.
+During an economic Remote EMS action, PvOpti still temporarily writes the
+action-specific cutoff and enforces its software margin. Every local restoration
+and the independent OFF-only watchdog restore 0%; this does not claim that register
+`40048` stays at 0% during active Remote EMS or that outage behavior has been tested.
+Physical readback diagnostics continue to record the actual register value.
+The HpeNas independent watchdog treats loss of confirmed `On Grid` status as an
+OFF/local-restoration condition even with a healthy heartbeat, restoring the 0%
+cutoff and blocking economic readiness until grid return. Backup SoC remains 10%:
+the Gateway, not a software reserve toggle, owns its off-grid semantics.
 
 Signed inverter AC output is usable PV minus battery charge divided by charge
 efficiency plus battery discharge times discharge efficiency. Site meter exchange
@@ -326,11 +385,18 @@ good state — not to act as a certified safety system.
 - **Ordered Remote-EMS transactions with restore-to-known-limits.** Commands are
   applied in the verified order from the control contract, and on
   fallback/shutdown the inverter is returned to explicit local limits
-  (8.8 kW / 9.6 kW, 100% / 10% cutoffs in current HpeNas inventory) and local self-consumption — never to
+  (8.8 kW / 9.6 kW, 100% / 0% native cutoffs; 10% Backup SoC on HpeNas) and local self-consumption — never to
   whatever HA happened to report.
+  Restoration now starts with **Remote EMS OFF**, before selecting dormant Standby
+  and restoring limits. It does not wait in remotely controlled Standby for zero
+  power. OFF failure remains unverified and retries; entry/reversal neutral checks
+  remain. See the [current transition contract](CONTROL_TRANSITIONS.md).
 - **Physical read-back verification.** The Sigen HA integration has a known
   read-back defect, so success requires observing the actual power/mode response,
   not an HTTP 200 or a displayed `0.0`.
+  Command entry/updates require three distinct post-write battery reports, not
+  three polls of one report. Charge entry and monitoring share the same power/source
+  bounds so a downward setpoint change must settle before entry succeeds.
 - **Independent OFF-only watchdog.** A heartbeat-driven HA fallback can force the
   inverter back to local control if the app stops; it can only turn Remote EMS
   *off*, never on. Ordinary fallback and HA startup share an OFF-first restore
@@ -411,6 +477,10 @@ the existing command-event ledger. Settling observations persist distinct source
 reports rather than every poll; neutral requires one qualifying report while local
 recovery requires three distinct consecutive good battery reports. Diagnostic failure
 cannot interrupt cleanup, and thresholds remain those of the commissioned behavior.
+Neutral verification is only for entry/reversal, not OFF-first restoration. Failed
+entry and verified cleanup have separate evidence flags; the lifecycle reuses a
+successful embedded cleanup instead of issuing another restore transaction. Early
+monitor rejection guards retain their offending values and source timestamps.
 
 The pinned HA Sigen overlay exposes a recognized Remote EMS mode-register readback
 even while Remote EMS is OFF, allowing OFF-first Standby restoration to complete.

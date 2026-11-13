@@ -20,7 +20,12 @@ import datetime as dt
 import logging
 import time
 
-from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_MAX_INSTANCES, EVENT_JOB_MISSED
+from apscheduler.events import (
+    EVENT_JOB_ERROR,
+    EVENT_JOB_MAX_INSTANCES,
+    EVENT_JOB_MISSED,
+    EVENT_JOB_SUBMITTED,
+)
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
@@ -190,6 +195,8 @@ def build_scheduler(service: Service) -> AsyncIOScheduler:
         IntervalTrigger(minutes=1),
         id="collect",
         max_instances=1,
+        coalesce=True,
+        misfire_grace_time=2,
     )
     scheduler.add_job(
         _instrument("ev_control", _ev_control),
@@ -197,6 +204,7 @@ def build_scheduler(service: Service) -> AsyncIOScheduler:
         id="ev_control",
         max_instances=1,
         coalesce=True,
+        misfire_grace_time=2,
     )
     scheduler.add_job(
         _instrument("battery_heartbeat", _battery_heartbeat),
@@ -211,6 +219,8 @@ def build_scheduler(service: Service) -> AsyncIOScheduler:
         IntervalTrigger(minutes=15),
         id="prices",
         max_instances=1,
+        coalesce=True,
+        misfire_grace_time=2,
     )
     scheduler.add_job(
         _instrument("optimise", _optimise),
@@ -218,6 +228,7 @@ def build_scheduler(service: Service) -> AsyncIOScheduler:
         id="optimise",
         max_instances=1,
         coalesce=True,
+        misfire_grace_time=2,
     )
     scheduler.add_job(
         _instrument("battery_control", _battery_control),
@@ -225,6 +236,7 @@ def build_scheduler(service: Service) -> AsyncIOScheduler:
         id="battery_control",
         max_instances=1,
         coalesce=True,
+        misfire_grace_time=2,
     )
     async def _cleanup_history() -> None:
         try:
@@ -240,6 +252,15 @@ def build_scheduler(service: Service) -> AsyncIOScheduler:
     )
 
     def _scheduler_event(event) -> None:
+        if event.code == EVENT_JOB_SUBMITTED:
+            delay = max((dt.datetime.now(dt.UTC) - at).total_seconds()
+                        for at in event.scheduled_run_times)
+            if delay >= 1:
+                record_event(service.store, "scheduler_dispatch_delay", {
+                    "job_id": event.job_id, "delay_seconds": delay,
+                    "scheduled_run_times": [at.isoformat() for at in event.scheduled_run_times],
+                })
+            return
         if event.code == EVENT_JOB_MISSED:
             event_name = "missed"
         elif event.code == EVENT_JOB_MAX_INSTANCES:
@@ -269,6 +290,7 @@ def build_scheduler(service: Service) -> AsyncIOScheduler:
         record_event(service.store, "scheduler_event", value)
 
     scheduler.add_listener(
-        _scheduler_event, EVENT_JOB_ERROR | EVENT_JOB_MISSED | EVENT_JOB_MAX_INSTANCES
+        _scheduler_event,
+        EVENT_JOB_ERROR | EVENT_JOB_MISSED | EVENT_JOB_MAX_INSTANCES | EVENT_JOB_SUBMITTED,
     )
     return scheduler

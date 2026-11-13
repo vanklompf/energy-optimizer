@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from dataclasses import replace
 
 import pytest
 
@@ -9,6 +10,7 @@ from energy_optimizer.capabilities import (
     EquipmentCapabilities,
     charge_command_limit_kw,
     export_command_limit_kw,
+    quantize_power_kw,
     resolve_capabilities,
 )
 from energy_optimizer.config import Settings
@@ -16,6 +18,7 @@ from energy_optimizer.ha_client import (
     ENTITY_RATED_CAPACITY,
     ENTITY_RATED_CHARGE,
     ENTITY_RATED_DISCHARGE,
+    TelemetrySnapshot,
 )
 from energy_optimizer.service import Service
 from energy_optimizer.sigen_adapter import SigenHaAdapter
@@ -109,9 +112,9 @@ def test_charge_command_keeps_house_demand_outside_inverter_headroom() -> None:
 
 
 @pytest.mark.parametrize("pv_kw,load_kw,expected", [
-    (5.349, 0.225, 0.651 / 0.9),
+    (5.349, 0.225, 0.723),
     (6.5, 0.225, 0.0),
-    (0.0, 3.0, 6.0 / 0.9),
+    (0.0, 3.0, 6.666),
 ])
 def test_export_command_uses_battery_side_headroom(pv_kw, load_kw, expected) -> None:
     store = Store(":memory:")
@@ -140,10 +143,10 @@ def test_charge_independent_site_and_hybrid_bounds(house, pv, expected) -> None:
 
 
 @pytest.mark.parametrize("house,pv,meter,expected", [
-    (3.0, 5.6, 6.6, 1.0 / 0.9),
+    (3.0, 5.6, 6.6, 1.111),
     (3.0, 6.6, 6.6, 0.0),
-    (0.5, 2.0, 3.0, 1.5 / 0.9),
-    (3.0, 0.0, 3.0, 6.0 / 0.9),
+    (0.5, 2.0, 3.0, 1.666),
+    (3.0, 0.0, 3.0, 6.666),
     (0.0, 4.0, 3.0, 0.0),
 ])
 def test_export_independent_site_and_hybrid_bounds(house, pv, meter, expected) -> None:
@@ -183,6 +186,12 @@ async def test_sigen_discovery_validates_dedicated_ratings_without_writes() -> N
     assert result.battery_capacity_kwh == 18.08
     assert result.fingerprint is not None
     assert ha.calls == []
+
+
+@pytest.mark.parametrize("power,expected", [(0.120000562, 0.12), (1.001, 1.001), (5.94, 5.94)])
+def test_power_quantization_rounds_down_and_is_idempotent(power, expected):
+    assert quantize_power_kw(power) == expected
+    assert quantize_power_kw(quantize_power_kw(power)) == expected
 
 
 @pytest.mark.asyncio
@@ -237,3 +246,62 @@ def test_accepted_snapshot_is_cache_and_valid_change_is_drift(tmp_path) -> None:
 
     assert restarted.capability_control_blockers == ["capability_drift"]
     assert restarted.effective_capabilities.battery_max_charge_kw == 8.8
+
+
+async def test_failed_discovery_retries_after_fresh_collection_and_retains_drift(monkeypatch):
+    store = Store(":memory:")
+    store.create_all()
+    service = Service(_settings().model_copy(update={"ha_token": "dummy"}), store)
+    now = dt.datetime(2026, 9, 26, 12, tzinfo=dt.UTC)
+    monkeypatch.setattr("energy_optimizer.service.utcnow", lambda: now)
+    snapshot = TelemetrySnapshot(now, 50, 0, 0, 0, 1, 1, 0, "Maximum Self Consumption", False, [])
+    results = [ConnectionError("offline"), _equipment(), _equipment(charge_kw=8.0),
+               replace(_equipment(), valid=False, validation_errors=("unavailable",)),
+               ConnectionError("offline"), _equipment()]
+    calls = []
+
+    class Ha:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def snapshot(self): return snapshot
+
+    class Adapter:
+        def __init__(self, *args, **kwargs): pass
+        async def discover_capabilities(self):
+            calls.append(True)
+            result = results.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+    async def watchdog(*args): return True, "ok"
+
+    monkeypatch.setattr("energy_optimizer.service.HaClient", Ha)
+    monkeypatch.setattr("energy_optimizer.service.SigenHaAdapter", Adapter)
+    monkeypatch.setattr(service, "_watchdog_health", watchdog)
+    assert (await service.reconcile_capabilities())["state"] == "fallback"
+    snapshot.stale = True
+    await service.collect_telemetry()
+    assert len(calls) == 1
+    snapshot.stale = False
+    snapshot.ts = now - dt.timedelta(seconds=121)
+    await service.collect_telemetry()
+    assert len(calls) == 1
+    snapshot.ts = now
+    await service.collect_telemetry()
+    assert len(calls) == 2
+    assert service.capability_status()["state"] == "ok"
+    assert service.capability_discovery_error is None
+    assert service.capability_status()["last_discovery_error"] is not None
+    accepted = service.accepted_capabilities.fingerprint
+    await service.collect_telemetry()
+    assert len(calls) == 2  # Healthy collection does not poll ratings needlessly.
+    assert (await service.reconcile_capabilities())["state"] == "drift"
+    assert (await service.reconcile_capabilities())["state"] == "drift"  # Invalid is not recovery.
+    await service.collect_telemetry()  # An outage also cannot clear real drift.
+    assert service.capability_control_blockers == ["capability_drift"]
+    assert service.accepted_capabilities.fingerprint == accepted
+    await service.collect_telemetry()
+    assert service.capability_status()["state"] == "ok"
+    assert service.capability_control_blockers == []

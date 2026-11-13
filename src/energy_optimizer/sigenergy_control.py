@@ -24,6 +24,7 @@ from .battery_control import (
     ControlResult,
     require_neutral_before_reversal,
 )
+from .battery_reserve import reserve_observation
 from .capabilities import (
     EffectiveCapabilities,
     charge_command_limit_kw,
@@ -83,6 +84,7 @@ class PhysicalSnapshot:
     discharge_limit_kw: float | None = None
     charge_cutoff_pct: float | None = None
     discharge_cutoff_pct: float | None = None
+    ems_mode_updated_at: dt.datetime | None = None
 
 
 class PhysicalReader(Protocol):
@@ -136,6 +138,7 @@ class SigenergyController:
         self._attempt_id: str | None = None
         self._attempt_started = time.perf_counter()
         self._last_verification_sample: dict[str, object] = {}
+        self._command_verification: dict[str, object] = {}
 
     def _event(self, phase: str, **values: object) -> None:
         event = {"attempt_id": self._attempt_id, "phase": phase,
@@ -169,7 +172,10 @@ class SigenergyController:
         self._service_calls = []
         self._ack_results = []
         self._phase_timings_ms = {}
-        self._command_verification: dict[str, object] = {}
+        self._command_verification = {}
+        self._attempt_id = str(uuid.uuid4())
+        self._attempt_started = time.perf_counter()
+        self._timeline = []
         command_id = str(uuid.uuid4())
         t0 = time.perf_counter()
         prev = previous_direction if previous_direction is not None else self._last_direction
@@ -218,7 +224,7 @@ class SigenergyController:
 
         if (
             intent.direction in {ControlDirection.CHARGE, ControlDirection.DISCHARGE}
-            and intent.requested_power_kw < self._settings.battery_control_deadband_kw
+            and intent.requested_power_kw < self._settings.battery_control_min_command_kw
         ):
             # Writing a 0.0 power limit physically disables local charge/discharge
             # (see docs/sigenergy-control-contract.md), so never command one.
@@ -318,6 +324,13 @@ class SigenergyController:
                     command_id, "standby_after_enable_failed", t0, cancel_event
                 )
 
+        # Recheck before every entry/update, including same-mode continuation.
+        # A changed reserve restores locally and is reconciled with Remote EMS OFF.
+        if not await self._backup_reserve_verified():
+            return await self._failure_fallback(
+                command_id, "backup_reserve_unverified", t0, cancel_event,
+            )
+
         # First enable and charge↔discharge reversals must pass through Standby
         # idle. A same-direction ramp while Remote EMS is already on must not:
         # waiting for |P|≤0.12 kW aborts a live 0.8–2 kW charge every 30 s
@@ -383,7 +396,7 @@ class SigenergyController:
             blocker = "charge_strategy_missing_or_changed"
         if blocker:
             return await self._failure_fallback(command_id, blocker, t0, cancel_event)
-        if charge_limit < self._settings.battery_control_deadband_kw:
+        if charge_limit < self._settings.battery_control_min_command_kw:
             return await self._failure_fallback(
                 command_id, "site_import_headroom_exhausted", t0, cancel_event
             )
@@ -506,7 +519,7 @@ class SigenergyController:
             eta_discharge=s.eta_discharge,
             meter_limit_kw=meter_limit_kw,
         )
-        if discharge_limit < s.battery_control_deadband_kw:
+        if discharge_limit < s.battery_control_min_command_kw:
             return await self._failure_fallback(
                 command_id, "site_export_headroom_exhausted", t0, cancel_event
             )
@@ -591,6 +604,9 @@ class SigenergyController:
             service_calls=list(self._service_calls),
             ack_results=list(self._ack_results),
             phase_timings_ms=dict(self._phase_timings_ms),
+            verification={"command_verified": True, "recovery_verified": False,
+                          "attempt_id": self._attempt_id,
+                          "command": dict(self._command_verification)},
         )
 
     async def _apply_pv_export(
@@ -641,6 +657,8 @@ class SigenergyController:
                     )
                     if ack.status not in _NUMBER_WRITE_SENT:
                         raise ValueError("pv_export_configuration_write_failed")
+            if not await self._reconcile_backup_reserve(cancel_event=cancel_event):
+                raise ValueError("backup_reserve_unverified")
             requested_at = dt.datetime.now(dt.UTC)
             previous_source = None
             samples = 0
@@ -765,6 +783,7 @@ class SigenergyController:
                                              if event["phase"] == "configuration_readback"), None),
             "physical_verified": result.control.physical_verified,
             "recovery_verified": result.control.physical_verified,
+            "restore_sequence": "off_first",
             "neutral_verified": (True if any(e["phase"] == "neutral_sample" for e in self._timeline)
                                  else False if any(e["phase"] == "neutral_timeout"
                                                    for e in self._timeline) else None),
@@ -788,11 +807,11 @@ class SigenergyController:
         command_id: str | None = None,
         cancel_event: asyncio.Event | None = None,
     ) -> SigenergyControlResult:
-        """Plan-independent fallback: Standby → restore local limits → Remote EMS off.
+        """OFF first, then dormant Standby, explicit limits and fresh local behavior.
 
-        ``physical_verified=True`` requires Standby ack, bounded neutral, local-limit
-        writes (HA number display is not trusted), Remote EMS off ack, and observed
-        local behavior. Remote-off alone never counts as verified safe.
+        Never wait for neutral or increase limits while remote control still owns
+        the inverter. OFF alone does not complete recovery. Entry/reversal still
+        requires physical Standby-neutral verification.
         """
         self._service_calls = []
         self._ack_results = []
@@ -803,6 +822,21 @@ class SigenergyController:
         command_id = command_id or str(uuid.uuid4())
         t0 = time.perf_counter()
         evidence: dict[str, object] = {"attempted": True, "reason": reason}
+
+        async with asyncio.timeout(self._settings.battery_control_command_timeout_seconds):
+            off = await self._tracked_switch(self.remote_switch, False, cancel_event=None)
+        evidence["remote_off_ack"] = off.status.value
+        if off.status not in {AckStatus.ACKNOWLEDGED, AckStatus.IDEMPOTENT_NOOP}:
+            # Even an unavailable readback must not suppress a best-effort OFF.
+            # No limit/mode writes follow until a later attempt acknowledges OFF.
+            self._event("emergency_off_request")
+            async with asyncio.timeout(self._settings.battery_control_command_timeout_seconds):
+                await self._ha.call_service("switch", "turn_off", {"entity_id": self.remote_switch})
+            self._service_calls.append(("switch", "turn_off", {"entity_id": self.remote_switch}))
+            self._event("emergency_off", sent=True)
+            return self._fallback_incomplete(
+                command_id, reason, "fallback_remote_off_failed", t0, evidence, lockout=True,
+            )
 
         if await self._local_configuration_correct():
             evidence["already_local"] = True
@@ -816,65 +850,26 @@ class SigenergyController:
                 lockout=True,
             )
 
-        remote = await self._ha.get_state(self.remote_switch)
-        remote_already_off = remote is not None and remote.state == "off"
-        evidence["remote_already_off"] = remote_already_off
-        if not remote_already_off:
-            standby = await self._tracked_select(
-                self.mode_select,
-                SIGENERGY_MODE_STANDBY,
-                cancel_event=cancel_event,
-            )
-            evidence["standby_ack"] = standby.status.value
-            if standby.status not in {AckStatus.ACKNOWLEDGED, AckStatus.IDEMPOTENT_NOOP}:
-                # Stop remote actuation even when Standby cannot be verified.
-                off = await self._tracked_switch(
-                    self.remote_switch, False, cancel_event=cancel_event
-                )
-                evidence["remote_off_ack"] = off.status.value
-                return self._fallback_incomplete(
-                    command_id,
-                    reason,
-                    "fallback_standby_unacknowledged",
-                    t0,
-                    evidence,
-                    lockout=True,
-                )
-
-            neutral_started = time.perf_counter()
-            neutral_ok = await self._wait_neutral(cancel_event=cancel_event)
-            self._phase_timings_ms["fallback_neutral_verification"] = (
-                time.perf_counter() - neutral_started
-            ) * 1000.0
-            evidence["neutral_ok"] = neutral_ok
-            if not neutral_ok:
-                # Still attempt cleanup, but never claim verified.
-                await self._restore_local_limits(cancel_event=cancel_event)
-                await self._tracked_switch(self.remote_switch, False, cancel_event=cancel_event)
-                return self._fallback_incomplete(
-                    command_id, reason, "fallback_neutral_timeout", t0, evidence, lockout=True
-                )
+        standby = await self._tracked_select(
+            self.mode_select, SIGENERGY_MODE_STANDBY, cancel_event=None,
+        )
+        evidence["standby_ack"] = standby.status.value
 
         restore_failure = await self._restore_local_limits_verified(cancel_event=cancel_event)
         evidence["restore_failure"] = restore_failure
-        if restore_failure is not None:
-            await self._tracked_switch(self.remote_switch, False, cancel_event=cancel_event)
+        if restore_failure is not None or standby.status not in {
+            AckStatus.ACKNOWLEDGED, AckStatus.IDEMPOTENT_NOOP,
+        }:
             return self._fallback_incomplete(
                 command_id,
                 reason,
-                f"fallback_restore_failed:{restore_failure}",
+                f"fallback_restore_failed:{restore_failure}" if restore_failure
+                else "fallback_standby_unacknowledged",
                 t0,
                 evidence,
                 lockout=True,
             )
-        restores_verified = True
-
-        off = await self._tracked_switch(self.remote_switch, False, cancel_event=cancel_event)
-        evidence["remote_off_ack"] = off.status.value
-        if off.status not in {AckStatus.ACKNOWLEDGED, AckStatus.IDEMPOTENT_NOOP}:
-            return self._fallback_incomplete(
-                command_id, reason, "fallback_remote_off_failed", t0, evidence, lockout=True
-            )
+        self._event("configuration_restore", writes_sent=True, standby_ack=standby.status.value)
 
         local_started = time.perf_counter()
         local_ok = await self._wait_local_after_fallback(cancel_event=cancel_event)
@@ -882,15 +877,11 @@ class SigenergyController:
             time.perf_counter() - local_started
         ) * 1000.0
         evidence["local_behavior_ok"] = local_ok
-        if not local_ok or not restores_verified:
+        if not local_ok:
             return self._fallback_incomplete(
                 command_id,
                 reason,
-                (
-                    "fallback_local_behavior_unverified"
-                    if not local_ok
-                    else "fallback_restores_unverified"
-                ),
+                "fallback_local_behavior_unverified",
                 t0,
                 evidence,
                 lockout=True,
@@ -939,12 +930,58 @@ class SigenergyController:
             return False
         if work_mode is None or work_mode.state != "Maximum Self Consumption":
             return False
+        mode = await self._ha.get_state(self.mode_select)
+        if mode is None or mode.state != SIGENERGY_MODE_STANDBY:
+            return False
         for entity_id, expected in self._local_restore_pairs():
             state = states.get(entity_id)
             value = state.as_float() if state else None
             if value is None or abs(value - expected) > 0.05:
                 return False
-        return True
+        return await self._backup_reserve_verified()
+
+    async def _backup_reserve_verified(self) -> bool:
+        entity = self._settings.battery_control_backup_soc_entity
+        if not entity:
+            return True
+        async with asyncio.timeout(self._settings.battery_control_command_timeout_seconds):
+            states = await self._ha.get_states([entity])
+        state = states.get(entity)
+        evidence = reserve_observation(state, self._settings, dt.datetime.now(dt.UTC))
+        self._event("backup_reserve_readback", **evidence)
+        return bool(evidence["verified"])
+
+    async def _reconcile_backup_reserve(self, *, cancel_event: asyncio.Event | None) -> bool:
+        """Write only with Remote EMS OFF, then require actual fresh value readback.
+
+        Idle power cannot prove a reserve setting. A number write acknowledgement
+        (including the integration's UNACKNOWLEDGED display defect) is not enough.
+        """
+        s = self._settings
+        if not s.battery_control_backup_soc_entity or await self._backup_reserve_verified():
+            return True
+        async with asyncio.timeout(s.battery_control_command_timeout_seconds):
+            remote = await self._ha.get_state(self.remote_switch)
+        if remote is None or remote.state != "off":
+            return False
+        ack = await self._tracked_number(
+            s.battery_control_backup_soc_entity, s.battery_soc_min_pct,
+            cancel_event=cancel_event,
+        )
+        if ack.status not in _NUMBER_WRITE_SENT:
+            return False
+        deadline = self._monotonic() + s.battery_control_command_timeout_seconds
+        try:
+            async with asyncio.timeout(s.battery_control_command_timeout_seconds):
+                while self._monotonic() < deadline:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return False
+                    if await self._backup_reserve_verified():
+                        return True
+                    await self._sleep(s.battery_control_command_poll_seconds)
+        except TimeoutError:
+            pass
+        return False
 
     async def _write_configured_limits(
         self, *, cancel_event: asyncio.Event | None
@@ -976,34 +1013,25 @@ class SigenergyController:
                     service_calls=list(self._service_calls),
                     ack_results=list(self._ack_results),
                 )
+        if not await self._reconcile_backup_reserve(cancel_event=cancel_event):
+            return self._fail(
+                str(uuid.uuid4()), ControllerState.DISARMED, "backup_reserve_unverified",
+                time.perf_counter(), lockout=True,
+            )
         return None
-
-    async def _restore_local_limits(self, *, cancel_event: asyncio.Event | None) -> None:
-        # Best-effort cleanup; acknowledgement may be unavailable. Never marks verified.
-        for entity_id, value in self._local_restore_pairs():
-            try:
-                self._event("best_effort_limit_request", entity_id=entity_id, value=value)
-                await self._ha.call_service(
-                    "number", "set_value", {"entity_id": entity_id, "value": value}
-                )
-                self._service_calls.append(
-                    ("number", "set_value", {"entity_id": entity_id, "value": value})
-                )
-            except Exception as exc:  # noqa: BLE001 — fallback must continue
-                self._event("best_effort_limit_failure", entity_id=entity_id,
-                            error=type(exc).__name__)
-                logger.warning("local limit restore failed for %s: %s",
-                               entity_id, type(exc).__name__)
 
     async def _restore_local_limits_verified(
         self, *, cancel_event: asyncio.Event | None
     ) -> str | None:
-        """Return entity_id on first failed restore ack, else None."""
+        """Attempt every explicit restore even if an earlier acknowledgement fails."""
+        failure = None
         for entity_id, value in self._local_restore_pairs():
             ack = await self._tracked_number(entity_id, value, cancel_event=cancel_event)
-            if ack.status not in _NUMBER_WRITE_SENT:
-                return entity_id
-        return None
+            if ack.status not in _NUMBER_WRITE_SENT and failure is None:
+                failure = entity_id
+        if not await self._reconcile_backup_reserve(cancel_event=cancel_event):
+            failure = failure or "backup_reserve_unverified"
+        return failure
 
     def _local_restore_pairs(self) -> tuple[tuple[str, float], ...]:
         s = self._settings
@@ -1131,6 +1159,27 @@ class SigenergyController:
         return {
             "battery_kw": finite(physical.battery_power_kw),
             "grid_import_kw": finite(physical.grid_import_kw),
+            "grid_export_kw": finite(physical.grid_export_kw),
+            "load_kw": finite(physical.load_power_kw),
+            "pv_kw": finite(physical.pv_power_kw),
+            "soc_pct": finite(physical.soc_pct),
+            "command_mode": physical.ems_mode,
+            "charge_limit_kw": finite(physical.charge_limit_kw),
+            "discharge_limit_kw": finite(physical.discharge_limit_kw),
+            "charge_cutoff_pct": finite(physical.charge_cutoff_pct),
+            "discharge_cutoff_pct": finite(physical.discharge_cutoff_pct),
+            "source_times": {
+                channel: source.isoformat() if source else None
+                for channel, source in (
+                    ("battery", physical.battery_power_updated_at),
+                    ("grid_import", physical.grid_import_updated_at),
+                    ("grid_export", physical.grid_export_updated_at),
+                    ("load", physical.load_power_updated_at),
+                    ("pv", physical.pv_power_updated_at),
+                    ("soc", physical.soc_updated_at),
+                    ("command_mode", physical.ems_mode_updated_at),
+                )
+            },
             "source_at": (physical.battery_power_updated_at.isoformat()
                           if physical.battery_power_updated_at else None),
             "age_seconds": ((now - physical.battery_power_updated_at).total_seconds()
@@ -1313,30 +1362,86 @@ class SigenergyController:
         command_started_at: dt.datetime,
         cancel_event: asyncio.Event | None,
     ) -> tuple[bool, str | None]:
-        timeout = self._settings.battery_control_physical_verify_timeout_seconds
-        deadline = self._monotonic() + timeout
-        good = 0
-        last_reason: str | None = "no_physical_charge_response"
-        while self._monotonic() < deadline:
-            if cancel_event is not None and cancel_event.is_set():
-                return False, "cancelled"
-            physical = await self._read_physical()
-            reason = self._reject_charge_sample(
+        return await self._verify_command_response(
+            lambda physical: self._reject_charge_sample(
                 physical,
                 intent,
                 min_kw=min_kw,
                 commanded_mode=commanded_mode,
                 commanded_charge_limit_kw=commanded_charge_limit_kw,
                 command_started_at=command_started_at,
-            )
-            if reason is None:
-                good += 1
-                if good >= _STABLE_GOOD_SAMPLES:
-                    return True, None
-            else:
-                good = 0
-                last_reason = reason
-            await self._sleep(0.2)
+            ),
+            requested_at=command_started_at, cancel_event=cancel_event,
+            commanded_kw=commanded_charge_limit_kw, min_kw=min_kw,
+        )
+
+    async def _verify_command_response(
+        self, reject: Callable[[PhysicalSnapshot], str | None], *,
+        requested_at: dt.datetime, cancel_event: asyncio.Event | None,
+        commanded_kw: float, min_kw: float,
+    ) -> tuple[bool, str | None]:
+        """Bound settling and require three distinct post-write battery reports."""
+        timeout = self._settings.battery_control_physical_verify_timeout_seconds
+        deadline = self._monotonic() + timeout
+        good = 0
+        previous_source: dt.datetime | None = None
+        previous_observation: tuple[object, ...] | None = None
+        emitted = 0
+        last_reason: str | None = "no_physical_response"
+        pending_read = False
+        self._command_verification = {
+            "attempt_id": self._attempt_id,
+            "requested_at": requested_at.isoformat(), "commanded_kw": commanded_kw,
+            "min_kw": max(min_kw, self._settings.battery_control_deadband_kw),
+            "required_samples": _STABLE_GOOD_SAMPLES, "samples": 0, "verified": False,
+        }
+        self._event("command_verification_start", **self._command_verification)
+        try:
+            async with asyncio.timeout(timeout):
+                while self._monotonic() < deadline:
+                    if cancel_event is not None and cancel_event.is_set():
+                        last_reason = "cancelled"
+                        break
+                    pending_read = True
+                    physical = await self._read_physical()
+                    pending_read = False
+                    reason = reject(physical)
+                    source = physical.battery_power_updated_at
+                    counted = reason is None and source is not None and (
+                        previous_source is None or source > previous_source
+                    )
+                    if reason is not None:
+                        good = 0
+                    elif counted:
+                        good += 1
+                        previous_source = source
+                    last_reason = reason or (
+                        None if good >= _STABLE_GOOD_SAMPLES else "awaiting_distinct_samples"
+                    )
+                    self._command_verification.update(
+                        self._power_evidence(physical), samples=good, sample_counted=counted,
+                        rejection_reason=last_reason, last_sample_rejection=reason,
+                        verified=good >= _STABLE_GOOD_SAMPLES,
+                    )
+                    signature = (source, physical.ems_mode, reason, good)
+                    if signature != previous_observation and emitted < 256:
+                        self._event("command_observation", **self._command_verification)
+                        emitted += 1
+                        previous_observation = signature
+                    if good >= _STABLE_GOOD_SAMPLES:
+                        self._event("command_power_verified", **self._command_verification)
+                        return True, None
+                    await self._sleep(0.2)
+        except TimeoutError:
+            # A deadline during observation sleep is not a failed HA read. Retain
+            # the physical rejection and identify the phase that exhausted time.
+            if pending_read:
+                last_reason = "command_read_deadline_expired"
+        self._command_verification.update(
+            rejection_reason=last_reason,
+            deadline_phase="read" if pending_read else "observation",
+        )
+        self._event("command_power_timeout", **self._command_verification)
         return False, last_reason
 
     def _reject_charge_sample(
@@ -1361,6 +1466,12 @@ class SigenergyController:
         if physical.ems_mode is None:
             return "ems_mode_missing"
 
+        if any(not math.isfinite(value) for value in (
+            physical.battery_power_kw, physical.grid_import_kw,
+            physical.grid_export_kw, physical.soc_pct,
+        )):
+            return "command_telemetry_invalid"
+
         charge_cutoff = intent.cutoff_soc_pct - s.battery_control_charge_cutoff_margin_pct
         stale = self._reject_stale_sample(
             physical,
@@ -1372,28 +1483,27 @@ class SigenergyController:
 
         if physical.ems_mode != commanded_mode:
             return "wrong_ems_mode"
-        if physical.battery_power_kw < min_kw:
+        if physical.battery_power_kw < max(min_kw, deadband):
             return "battery_charge_below_min"
         if physical.grid_export_kw > deadband:
             return "charge_with_export_contradiction"
-        source_reason = None
-        if s.battery_control_charge_strategy == "pv_first":
-            from .charge_strategy import charge_observation_reason
+        from .charge_strategy import charge_observation_reason
 
-            if not self._headroom_telemetry_fresh(physical):
-                return "charge_sources_stale_or_missing"
-            assert physical.load_power_kw is not None and physical.pv_power_kw is not None
-            source_reason = charge_observation_reason(
-                settings=s, requested_kw=commanded_charge_limit_kw,
-                battery_kw=physical.battery_power_kw, load_kw=physical.load_power_kw,
-                pv_kw=physical.pv_power_kw, grid_import_kw=physical.grid_import_kw,
-                grid_export_kw=physical.grid_export_kw,
-                site_limit_kw=self._require_capabilities().grid_import_limit_kw,
-            )
-            if source_reason not in {None, "solar_now_sufficient"}:
-                return source_reason
+        if not self._headroom_telemetry_fresh(physical):
+            return "charge_sources_stale_or_missing"
+        assert physical.load_power_kw is not None and physical.pv_power_kw is not None
+        source_reason = charge_observation_reason(
+            settings=s, requested_kw=commanded_charge_limit_kw,
+            battery_kw=physical.battery_power_kw, load_kw=physical.load_power_kw,
+            pv_kw=physical.pv_power_kw, grid_import_kw=physical.grid_import_kw,
+            grid_export_kw=physical.grid_export_kw,
+            site_limit_kw=self._require_capabilities().grid_import_limit_kw,
+        )
+        if source_reason not in {None, "solar_now_sufficient"}:
+            return source_reason
         if intent.expected_grid_direction == "import" and source_reason != "solar_now_sufficient":
-            if physical.grid_import_kw < deadband and intent.grid_charge:
+            if (physical.grid_import_kw < s.battery_control_min_actionable_meter_effect_kw
+                    and intent.grid_charge):
                 return "expected_import_missing"
             if (
                 intent.expected_grid_kw_min is not None
@@ -1435,15 +1545,8 @@ class SigenergyController:
         command_started_at: dt.datetime,
         cancel_event: asyncio.Event | None,
     ) -> tuple[bool, str | None]:
-        timeout = self._settings.battery_control_physical_verify_timeout_seconds
-        deadline = self._monotonic() + timeout
-        good = 0
-        last_reason: str | None = "no_physical_discharge_response"
-        while self._monotonic() < deadline:
-            if cancel_event is not None and cancel_event.is_set():
-                return False, "cancelled"
-            physical = await self._read_physical()
-            reason = self._reject_discharge_sample(
+        return await self._verify_command_response(
+            lambda physical: self._reject_discharge_sample(
                 physical,
                 intent,
                 min_kw=min_kw,
@@ -1451,16 +1554,10 @@ class SigenergyController:
                 commanded_discharge_limit_kw=commanded_discharge_limit_kw,
                 soc_floor_pct=soc_floor_pct,
                 command_started_at=command_started_at,
-            )
-            if reason is None:
-                good += 1
-                if good >= _STABLE_GOOD_SAMPLES:
-                    return True, None
-            else:
-                good = 0
-                last_reason = reason
-            await self._sleep(0.2)
-        return False, last_reason
+            ),
+            requested_at=command_started_at, cancel_event=cancel_event,
+            commanded_kw=commanded_discharge_limit_kw, min_kw=min_kw,
+        )
 
     def _reject_discharge_sample(
         self,
@@ -1485,6 +1582,12 @@ class SigenergyController:
         if physical.ems_mode is None:
             return "ems_mode_missing"
 
+        if any(not math.isfinite(value) for value in (
+            physical.battery_power_kw, physical.grid_import_kw,
+            physical.grid_export_kw, physical.soc_pct,
+        )):
+            return "command_telemetry_invalid"
+
         discharge_floor = soc_floor_pct + s.battery_control_discharge_cutoff_margin_pct
         stale = self._reject_stale_sample(
             physical,
@@ -1497,7 +1600,7 @@ class SigenergyController:
         if physical.ems_mode != commanded_mode:
             return "wrong_ems_mode"
         # Sigenergy reports battery power negative while discharging.
-        if -physical.battery_power_kw < min_kw:
+        if -physical.battery_power_kw < max(min_kw, deadband):
             return "battery_discharge_below_min"
         if physical.soc_pct <= discharge_floor:
             return "soc_floor_breached"
@@ -1541,10 +1644,9 @@ class SigenergyController:
         soc_headroom_pct: float,
     ) -> str | None:
         deadband = self._settings.battery_control_deadband_kw
-        # HA last_updated can precede command_started by a few hundred ms (observed
-        # 2026-08-17 1b: charge held at 0.813 kW with last_updated 2 ms earlier). A
-        # true pre-command sample is older than this skew.
-        skew = dt.timedelta(seconds=2.0)
+        # Native last_reported advances even for unchanged values. Pre-write battery
+        # power cannot prove a new setpoint took effect (especially a step down).
+        reference = physical.sampled_at or dt.datetime.now(dt.UTC)
         for label, updated in (
             ("battery_power", physical.battery_power_updated_at),
             ("grid_import", physical.grid_import_updated_at),
@@ -1552,24 +1654,24 @@ class SigenergyController:
         ):
             if updated is None:
                 return f"stale_timestamp_missing:{label}"
-            if updated < command_started_at - skew:
-                # Grid export (and import) sit at 0.000 for long stretches and HA does
-                # not emit. Requiring a post-command tick then rejects a passing charge
-                # whose export stayed 0 — observed 2026-08-17 1b. A pinned *zero* on the
-                # unused grid direction is evidence, not staleness. Battery power and the
-                # expected grid direction still have to move.
-                if (
-                    label == "grid_export"
-                    and physical.grid_export_kw is not None
-                    and physical.grid_export_kw <= deadband
-                ):
-                    continue
-                if (
-                    label == "grid_import"
-                    and physical.grid_import_kw is not None
-                    and physical.grid_import_kw <= deadband
-                ):
-                    continue
+            age = (reference - updated).total_seconds()
+            if age < 0:
+                return f"source_timestamp_future:{label}"
+            # An unchanged zero on the unused grid direction may stop reporting.
+            # Battery power and nonzero grid flow still need fresh post-write evidence.
+            if (
+                label == "grid_export"
+                and physical.grid_export_kw is not None
+                and physical.grid_export_kw <= deadband
+            ) or (
+                label == "grid_import"
+                and physical.grid_import_kw is not None
+                and physical.grid_import_kw <= deadband
+            ):
+                continue
+            if age > self._settings.battery_control_max_telemetry_age_seconds:
+                return f"stale_source:{label}"
+            if updated < command_started_at:
                 return f"stale_pre_command:{label}"
 
         # SoC only emits on a 0.1% change, which is far slower than the verification
@@ -1644,6 +1746,7 @@ class SigenergyController:
             discharge_limit_kw=discharge_lim.as_float() if discharge_lim else None,
             charge_cutoff_pct=charge_cut.as_float() if charge_cut else None,
             discharge_cutoff_pct=discharge_cut.as_float() if discharge_cut else None,
+            ems_mode_updated_at=(mode.last_reported or mode.last_updated) if mode else None,
         )
 
     def _headroom_telemetry_fresh(self, physical: PhysicalSnapshot) -> bool:
@@ -1779,10 +1882,15 @@ class SigenergyController:
     ) -> SigenergyControlResult:
         self._consecutive_failures += 1
         command_timings = dict(self._phase_timings_ms)
+        command_verification = dict(self._command_verification)
         result = await self.fallback(reason, command_id=command_id, cancel_event=cancel_event,
                                      verify_charge_ceiling=verify_charge_ceiling)
         result.phase_timings_ms = {**command_timings, **result.phase_timings_ms}
         result.trigger_failure_reason = reason
+        result.verification.update(
+            command_verified=False, command=command_verification,
+            recovery_verified=result.control.physical_verified,
+        )
         if self._consecutive_failures > self._settings.battery_control_retry_limit:
             result.lockout = True
             result.control = ControlResult(

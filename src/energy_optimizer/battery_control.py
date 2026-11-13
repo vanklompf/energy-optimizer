@@ -6,7 +6,7 @@ import datetime as dt
 from dataclasses import dataclass
 from enum import StrEnum
 
-from .capabilities import EffectiveCapabilities
+from .capabilities import EffectiveCapabilities, quantize_power_kw
 from .charge_strategy import charge_mode
 from .config import Settings
 from .mode_optimiser import Mode
@@ -109,13 +109,13 @@ def intent_from_plan_mode(
     if step.dt_hours <= 0:
         raise ValueError("plan interval dt_hours must be positive")
 
-    min_action_kw = settings.battery_control_deadband_kw
-    command_kw = step.commanded_battery_kwh / step.dt_hours
+    min_action_kw = settings.battery_control_min_command_kw
+    command_kw = quantize_power_kw(step.commanded_battery_kwh / step.dt_hours)
     planned_import_kw = step.grid_import_kwh / step.dt_hours
     planned_export_kw = step.grid_export_kwh / step.dt_hours
     if (
-        step.grid_import_kwh >= min_action_kw * step.dt_hours
-        and step.grid_export_kwh >= min_action_kw * step.dt_hours
+        step.grid_import_kwh >= settings.battery_control_deadband_kw * step.dt_hours
+        and step.grid_export_kwh >= settings.battery_control_deadband_kw * step.dt_hours
     ):
         raise ValueError("contradictory simultaneous import and export plan")
 
@@ -150,7 +150,7 @@ def intent_from_plan_mode(
         and planned_export_kw + 1e-5
         < settings.battery_control_min_actionable_meter_effect_kw
     )
-    if step.mode is Mode.LOCAL_MSC or command_kw <= min_action_kw or meter_effect_too_small:
+    if step.mode is Mode.LOCAL_MSC or command_kw < min_action_kw or meter_effect_too_small:
         return BatteryControlIntent(
             source_run_id=source_run_id,
             interval_start=step.interval_start,
@@ -189,7 +189,6 @@ def intent_from_plan_mode(
         raise ValueError(f"unsupported planner mode: {step.mode}")
     export_cutoff = max(
         settings.battery_soc_min_pct,
-        settings.battery_control_local_discharge_cutoff_pct or 0.0,
         cutoff_soc_pct or 0.0,
     )
     return BatteryControlIntent(

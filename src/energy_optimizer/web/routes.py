@@ -9,6 +9,7 @@ import json
 from fastapi import APIRouter, HTTPException, Request
 from sqlalchemy import func, select
 
+from ..battery_reserve import reserve_observation
 from ..config import Settings
 from ..control_store import (
     DEFAULT_SITE_KEY,
@@ -151,6 +152,14 @@ async def _battery_control_status(request: Request, now: dt.datetime) -> dict:
         "charge_strategy": settings.battery_control_charge_strategy,
         "pv_first_verified": settings.battery_control_pv_first_verified,
         "pv_first_night_verified": settings.battery_control_pv_first_night_verified,
+        "reserve_policy": {
+            "operating_reserve_pct": settings.battery_soc_min_pct,
+            "native_discharge_cutoff_pct": 0.0,
+            "backup_soc_entity": settings.battery_control_backup_soc_entity or None,
+            "backup_soc": reserve_observation(
+                getattr(service, "_backup_reserve_state", None), settings, now,
+            ) if settings.battery_control_backup_soc_entity else None,
+        },
         "effective_state": effective,
         "controller_state": state.state,
         "current_failure": (

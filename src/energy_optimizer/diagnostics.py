@@ -95,9 +95,22 @@ def provider_health(
             "unknown" if not success else "cached" if state["consecutive_failures"] else "fresh"
         )
         is_pv = row.key.startswith("provider:forecast_solar:")
-        expired = is_pv and (
-            state["age_seconds"] is None or not 0 <= state["age_seconds"] <= 3600
-        )
+        expired = False
+        if is_pv:
+            from .forecast.pv import FRESH_CACHE_SECONDS, MAX_CACHE_SECONDS
+
+            cache = read_state(store, row.key.replace("provider:forecast_solar:", "pv_cache:"))
+            state.update(next_fetch=cache.get("next_fetch"), retry_reason=cache.get("retry_reason"),
+                         cache_max_age_seconds=MAX_CACHE_SECONDS)
+            expired = (
+                state["age_seconds"] is None or not 0 <= state["age_seconds"] <= MAX_CACHE_SECONDS
+            )
+            state["confidence"] = (
+                "low_confidence" if expired else "cached"
+                if state["age_seconds"] > FRESH_CACHE_SECONDS else "ok"
+            )
+            if state["confidence"] == "cached":
+                state["data_state"] = "cached"
         if expired:
             state["data_state"] = "stale" if success else "unknown"
         state["current_data_usable"] = bool(hour in coverage and not expired)

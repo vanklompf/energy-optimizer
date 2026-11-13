@@ -27,7 +27,6 @@ def _settings() -> Settings:
         battery_control_local_charge_limit_kw=8.8,
         battery_control_local_discharge_limit_kw=9.6,
         battery_control_local_charge_cutoff_pct=100.0,
-        battery_control_local_discharge_cutoff_pct=15.0,
         battery_control_heartbeat_expiry_seconds=60.0,
         battery_soc_min_pct=15.0,
         battery_soc_max_pct=100.0,
@@ -54,12 +53,12 @@ def test_expired_and_retained_heartbeats_are_unhealthy() -> None:
     assert heartbeat_is_healthy(None, now=now, expiry_seconds=60) is False
 
 
-@pytest.mark.parametrize("cutoff", [0.0, 10.0, 15.0])
+@pytest.mark.parametrize("reserve", [0.0, 10.0, 15.0])
 def test_fake_watchdog_fallback_on_heartbeat_expiry_uses_configured_restores(
-    cutoff: float,
+    reserve: float,
 ) -> None:
     settings = _settings()
-    settings.battery_control_local_discharge_cutoff_pct = cutoff
+    settings.battery_soc_min_pct = reserve
     watchdog = FakeHaWatchdog(
         settings,
         displayed_number_values={
@@ -80,7 +79,7 @@ def test_fake_watchdog_fallback_on_heartbeat_expiry_uses_configured_restores(
         for call in watchdog.service_calls
         if call[0] == "number" and call[1] == "set_value"
     ]
-    assert values == [8.8, 9.6, 100.0, cutoff]
+    assert values == [8.8, 9.6, 100.0, 0.0]
     assert (
         "switch",
         "turn_off",

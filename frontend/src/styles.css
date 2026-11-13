@@ -50,6 +50,7 @@ small { font-size: 12px; font-weight: 450; }
 .badge-ok { color: var(--teal); background: var(--teal-soft); }
 .badge-warn { color: var(--warn); background: var(--warn-bg); }
 .badge-neutral { color: var(--muted); }
+.active-mode { margin: -6px 0 18px; }
 .power-grid { display: grid; grid-template-columns: 1fr 1fr; }
 .power-node { padding: 14px 12px; min-width: 0; }
 .power-node:nth-child(odd) { border-right: 1px solid var(--line); padding-left: 0; }
@@ -84,9 +85,12 @@ meter::-webkit-meter-bar { background: var(--soft); border: 0; height: 8px; }met
 .series-controls button[aria-pressed="false"] { color: var(--muted); text-decoration: line-through; }.series-controls button[aria-pressed="false"] span { opacity: .3; }
 .mode-strip { height: 10px; position: relative; margin: 0 38px 0 42px; background: var(--soft); overflow: hidden; border-radius: 3px; }
 .mode-segment { position: absolute; top: 0; height: 100%; border-right: 1px solid var(--panel); }
-.mode-LOCAL_MSC { background: var(--muted); opacity: .35; }.mode-GRID_CHARGE { background: var(--teal); }.mode-EXPORT, .mode-PV_EXPORT { background: var(--export); }
-.mode-key { display: flex; justify-content: center; gap: 14px; margin-top: 10px; color: var(--muted); font-size: 10px; }
-.mode-key span::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 2px; margin-right: 4px; background: var(--muted); }.mode-key .key-charge::before { background: var(--teal); }.mode-key .key-export::before { background: var(--export); }
+.mode-LOCAL_MSC { background: var(--muted); opacity: .35; }.mode-GRID_CHARGE { background: var(--teal); }.mode-EXPORT { background: var(--export); }.mode-PV_EXPORT { background: var(--solar); }
+.mode-key { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px 14px; margin: 10px; color: var(--muted); font-size: 11px; }
+.mode-key span::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 2px; margin-right: 4px; background: var(--muted); }.mode-key .key-charge::before { background: var(--teal); }.mode-key .key-export::before { background: var(--export); }.mode-key .key-pv-export::before { background: var(--solar); }
+.mode-guide > div { display: block; }
+.mode-guide dt { color: var(--text); font-weight: 600; margin-bottom: 4px; }
+.mode-guide dd { text-align: left; line-height: 1.5; }
 .interval-details { margin: 4px 10px; }
 .interval-details label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0; }
 select { display: block; width: 100%; min-height: 44px; color: var(--text); background: var(--soft); border: 1px solid var(--line); border-radius: 8px; padding: 10px; font-size: 12px; }

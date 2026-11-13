@@ -9,6 +9,7 @@ import logging
 import math
 import time
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 from sqlalchemy import select
 
@@ -64,9 +65,16 @@ from .store import (
 )
 from .watchdog import watchdog_health_from_ha
 
+if TYPE_CHECKING:
+    from .sigenergy_control import SigenergyControlResult
+
 WatchdogHealth = tuple[bool, str]
 
 logger = logging.getLogger(__name__)
+
+# A replacement solve normally publishes a few seconds after the slot boundary.
+# This is an absolute extension of the old slot, never a sliding timeout.
+BOUNDARY_PLAN_GRACE_SECONDS = 10.0
 
 
 class BatteryMixin:
@@ -79,6 +87,7 @@ class BatteryMixin:
     _ev_control_lock: asyncio.Lock
     _battery_lease_healthy: bool
     _last_battery_cycle_at: dt.datetime | None
+    _battery_economic_shortfall: tuple[str, dt.datetime, dt.datetime] | None
     _mqtt: MqttPublisher | None
     _planning_in_progress: bool
     _watchdog_observation: tuple[dt.datetime, WatchdogHealth] | None = None
@@ -219,7 +228,8 @@ class BatteryMixin:
             return await self._resume_action(action.action_id, now, lease_lost)
         if controller_state == "RECOVERY_REQUIRED":
             if continuation_from is not None:
-                return {"result": "continuation_unavailable"}
+                return {"result": "continuation_unavailable",
+                        "reason": "controller_recovery_required"}
             return await self._restore_unowned_local("automatic_recovery", lease_lost)
 
         try:
@@ -229,7 +239,8 @@ class BatteryMixin:
             # the inverter is not a reason to issue restorative writes.
             return {"result": "local_steady", "reason": str(exc)}
         if intent.direction is ControlDirection.IDLE:
-            return {"result": "local_steady", "interval_start": interval_start.isoformat()}
+            return {"result": "local_steady", "reason": "successor_local_or_subminimum",
+                    "interval_start": interval_start.isoformat()}
 
         if not self.settings.battery_actuation_live:
             return {
@@ -250,32 +261,36 @@ class BatteryMixin:
                     self.settings.battery_control_mode_select_entity,
                 )
             )
-            if (
-                action is None or action.action_id != old.action_id
-                or old.status != ActionStatus.ACTIVE.value
-                or interval_start != _aware(old.interval_end)
-                or kind.value != old.kind
-                or (not intent.pv_export and intent.cutoff_soc_pct != old.cutoff_soc_pct)
-                or (not intent.pv_export and not continuation_mode)
-                or (intent.grid_charge and intent.charge_mode != continuation_mode)
-            ):
-                return {"result": "continuation_unavailable"}
+            rejection = (
+                "predecessor_owner_changed" if action is None or action.action_id != old.action_id
+                else "predecessor_not_active" if old.status != ActionStatus.ACTIVE.value
+                else "nonadjacent_successor" if interval_start != _aware(old.interval_end)
+                else "direction_changed" if kind.value != old.kind
+                else "cutoff_changed" if not intent.pv_export
+                and intent.cutoff_soc_pct != old.cutoff_soc_pct
+                else "command_mode_missing" if not intent.pv_export and not continuation_mode
+                else "command_mode_changed"
+                if intent.grid_charge and intent.charge_mode != continuation_mode
+                else None
+            )
+            if rejection is not None:
+                return {"result": "continuation_unavailable", "reason": rejection}
             if intent.pv_export:
-                continuation_mode = None
+                continuation_mode = None  # Local policy, never a remote command handoff.
             if intent.export:
                 with self.store.session() as session:
                     telemetry = session.scalar(
                         select(Telemetry).order_by(Telemetry.ts.desc()).limit(1),
                     )
                 if telemetry is None or telemetry.pv_kw is None:
-                    return {"result": "continuation_unavailable"}
+                    return {"result": "continuation_unavailable", "reason": "pv_evidence_missing"}
                 expected_mode = (
                     self.settings.battery_control_export_pv_command_mode
                     if telemetry.pv_kw > self.settings.battery_control_export_pv_threshold_kw
                     else self.settings.battery_control_export_command_mode
                 )
                 if expected_mode != continuation_mode:
-                    return {"result": "continuation_unavailable"}
+                    return {"result": "continuation_unavailable", "reason": "command_mode_changed"}
         capabilities = self.effective_capabilities
         power_limit = (
             capabilities.battery_max_charge_kw
@@ -301,7 +316,7 @@ class BatteryMixin:
             action, created = create_for_interval(session, spec)
         if not created:
             if continuation_from is not None:
-                return {"result": "continuation_unavailable"}
+                return {"result": "continuation_unavailable", "reason": "successor_already_claimed"}
             # A terminal row means this interval has already spent its one action.
             if ActionStatus(action.status) in {
                 ActionStatus.COMPLETED,
@@ -342,7 +357,45 @@ class BatteryMixin:
     async def _finish_expired_action(
         self, action: BatteryActionRow, now: dt.datetime, lease_lost: asyncio.Event,
     ) -> dict[str, object]:
-        if self.settings.battery_actuation_live and not lease_lost.is_set():
+        started = time.monotonic()
+        deadline = started + max(0.0, (
+            _aware(action.interval_end) + dt.timedelta(seconds=BOUNDARY_PLAN_GRACE_SECONDS) - now
+        ).total_seconds())
+        waited = self._planning_in_progress and self.settings.battery_actuation_live
+        wait_blocker = None
+        if waited:
+            self._continuation_diagnostic(action, "continuation_wait", "planning_in_progress")
+            while self._planning_in_progress and time.monotonic() < deadline:
+                direction_enabled = (
+                    self.settings.battery_control_grid_charge_enabled
+                    if action.kind == ActionKind.GRID_CHARGE.value
+                    else self.settings.battery_export_enabled
+                )
+                if (not self.settings.battery_actuation_live or lease_lost.is_set()
+                        or self.capability_control_blockers or not direction_enabled):
+                    wait_blocker = "continuation_authority_lost"
+                    break
+                checked_at = now + dt.timedelta(seconds=time.monotonic() - started)
+                try:
+                    async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
+                        watchdog_ok, _ = await self._watchdog_health(checked_at)
+                except TimeoutError:
+                    break
+                if not watchdog_ok:
+                    wait_blocker = "watchdog_unhealthy"
+                    break
+                result = await self._monitor_action(
+                    action.action_id, checked_at, lease_lost, boundary_deadline=deadline,
+                )
+                if result.get("result") != "active":
+                    return result
+                if self._planning_in_progress:
+                    await asyncio.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
+        now += dt.timedelta(seconds=time.monotonic() - started)
+        if waited and time.monotonic() >= deadline:
+            wait_blocker = "boundary_plan_grace_expired"
+        if (self.settings.battery_actuation_live and not lease_lost.is_set()
+                and not self._planning_in_progress and wait_blocker is None):
             result = await self._drive_battery_action(
                 now, lease_lost, continuation_from=action,
             )
@@ -350,9 +403,36 @@ class BatteryMixin:
                 previous = session.get(BatteryActionRow, action.action_id)
                 if previous is not None and previous.status != ActionStatus.ACTIVE.value:
                     return result
+            reason = str(result.get("reason", result["result"]))
+        else:
+            reason = wait_blocker or (
+                "boundary_plan_grace_expired" if self._planning_in_progress else "lease_lost"
+            )
+        self._continuation_diagnostic(action, "continuation_rejected", reason)
         return await self._restore_action(
             action.action_id, ActionStatus.COMPLETED, "interval_expired", lease_lost,
         )
+
+    def _continuation_diagnostic(self, action: BatteryActionRow, phase: str, reason: str) -> None:
+        """Retain the decision-time plan, not just adjacent final action rows."""
+        try:
+            with self.store.session() as session:
+                latest = session.scalar(select(Run).order_by(Run.ts.desc()).limit(1))
+                timing = json.loads(latest.safety or "{}").get("plan_timing", {}) if latest else {}
+                event = {
+                    "phase": phase, "at": utcnow().isoformat(), "reason": reason,
+                    "boundary": _aware(action.interval_end).isoformat(),
+                    "source_run_id": action.source_run_id,
+                    "latest_run_id": latest.run_id if latest else None,
+                    "latest_run_status": latest.status if latest else None,
+                    "latest_run_started_at": _aware(latest.ts).isoformat() if latest else None,
+                    "published_at": timing.get("published_at"),
+                    "planning_in_progress": self._planning_in_progress,
+                    "grace_seconds": BOUNDARY_PLAN_GRACE_SECONDS,
+                }
+            self._control_diagnostic(action.action_id, event)
+        except Exception:
+            logger.exception("continuation diagnostic failed")
 
     async def _resume_action(
         self, action_id: str, now: dt.datetime, lease_lost: asyncio.Event
@@ -589,14 +669,20 @@ class BatteryMixin:
                     else None
                 ),
                 physical={
-                    "verified": outcome.control.physical_verified,
+                    "verified": outcome.control.physical_verified
+                    and outcome.trigger_failure_reason is None
+                    and outcome.control.failure_reason is None,
+                    "command_verified": outcome.control.physical_verified
+                    and outcome.trigger_failure_reason is None
+                    and outcome.control.failure_reason is None,
+                    "recovery_verified": outcome.verification.get("recovery_verified", False),
                     "entity_readback": outcome.control.entity_readback,
                     "commanded_power_kw": outcome.control.commanded_power_kw,
                     "verification": outcome.verification,
                     "phase_timings_ms": outcome.phase_timings_ms,
                 },
                 reason=outcome.trigger_failure_reason,
-                error_code=outcome.control.failure_reason,
+                error_code=outcome.trigger_failure_reason or outcome.control.failure_reason,
                 latency_ms=outcome.control.latency_ms,
             )
         if outcome.trigger_failure_reason is not None:
@@ -606,6 +692,9 @@ class BatteryMixin:
                         "site_export_headroom_exhausted", "solar_now_sufficient",
                         "pv_first_outside_verified_region", "solar_possible_legacy_blocked",
                         "continuation_mode_changed",
+                        "site_import_headroom_exhausted",
+                        "live_grid_charge_below_actionable_meter_effect",
+                        "live_export_below_actionable_meter_effect",
                 }
                 else ActionStatus.FAILED
             )
@@ -614,6 +703,7 @@ class BatteryMixin:
                 terminal,
                 outcome.trigger_failure_reason,
                 asyncio.Event(),
+                recovery=outcome if outcome.verification.get("recovery_verified") is True else None,
             )
         if outcome.control.failure_reason is not None:
             terminal = (
@@ -697,7 +787,8 @@ class BatteryMixin:
         return {"result": "active", "action_id": action_id}
 
     async def _monitor_action(
-        self, action_id: str, now: dt.datetime, lease_lost: asyncio.Event
+        self, action_id: str, now: dt.datetime, lease_lost: asyncio.Event,
+        *, boundary_deadline: float | None = None,
     ) -> dict[str, object]:
         with self.store.session() as session:
             action = session.get(BatteryActionRow, action_id)
@@ -709,7 +800,7 @@ class BatteryMixin:
             return await self._restore_action(
                 action_id, ActionStatus.FAILED, "lease_lost_during_monitor", asyncio.Event()
             )
-        if now >= interval_end:
+        if now >= interval_end and boundary_deadline is None:
             return await self._finish_expired_action(action, now, lease_lost)
         started = time.monotonic()
         try:
@@ -718,20 +809,37 @@ class BatteryMixin:
                 self.settings.ha_token,
                 verify_ssl=self.settings.ha_verify_ssl,
             ) as ha:
-                states = await ha.get_states(
-                    self._pv_export_entities() if kind is ActionKind.PV_EXPORT else
-                    [
-                        ENTITY_BATTERY_POWER,
-                        *([ENTITY_CONSUMED_POWER] if kind is ActionKind.GRID_CHARGE else []),
-                        ENTITY_GRID_IMPORT_POWER,
-                        ENTITY_GRID_EXPORT_POWER,
-                        ENTITY_PV_POWER,
-                        ENTITY_SOC,
-                        ENTITY_EMS_MODE,
-                        self.settings.battery_control_remote_ems_switch_entity,
-                        self.settings.battery_control_mode_select_entity,
-                    ]
+                async with asyncio.timeout(
+                    max(0.0, boundary_deadline - time.monotonic())
+                    if boundary_deadline is not None else None
+                ):
+                    states = await ha.get_states(
+                        self._pv_export_entities() if kind is ActionKind.PV_EXPORT else
+                        [
+                            ENTITY_BATTERY_POWER,
+                            ENTITY_CONSUMED_POWER,
+                            ENTITY_GRID_IMPORT_POWER,
+                            ENTITY_GRID_EXPORT_POWER,
+                            ENTITY_PV_POWER,
+                            ENTITY_SOC,
+                            ENTITY_EMS_MODE,
+                            self.settings.battery_control_remote_ems_switch_entity,
+                            self.settings.battery_control_mode_select_entity,
+                            *([self.settings.battery_control_backup_soc_entity]
+                              if self.settings.battery_control_backup_soc_entity else []),
+                        ]
+                    )
+        except TimeoutError:
+            if boundary_deadline is not None:
+                self._continuation_diagnostic(
+                    action, "continuation_rejected", "boundary_plan_grace_expired",
                 )
+                return await self._restore_action(
+                    action_id, ActionStatus.COMPLETED, "interval_expired", lease_lost,
+                )
+            return await self._restore_action(
+                action_id, ActionStatus.FAILED, "monitor_unavailable:TimeoutError", lease_lost,
+            )
         except Exception as exc:  # noqa: BLE001
             return await self._restore_action(
                 action_id,
@@ -744,11 +852,46 @@ class BatteryMixin:
             return await self._restore_action(
                 action_id, ActionStatus.FAILED, "lease_lost_during_monitor", asyncio.Event()
             )
-        if checked_at >= interval_end:
+        if checked_at >= interval_end and boundary_deadline is None:
             return await self._finish_expired_action(action, checked_at, lease_lost)
+
         if kind is ActionKind.PV_EXPORT:
             return await self._monitor_pv_export(action, states, checked_at, lease_lost)
 
+        requested_power_kw = action.requested_power_kw
+        cutoff_soc_pct = action.cutoff_soc_pct
+
+        async def reject(reason: str, terminal: ActionStatus = ActionStatus.FAILED):
+            # Early guards used to return before the ordinary MONITOR record.
+            # Diagnostic failure must never interrupt restoration.
+            try:
+                with self.store.diagnostic_session() as session:
+                    record_outcome(
+                        session, action_id, phase="MONITOR", observed_state="REJECTED",
+                        physical={"snapshot": {
+                            "sampled_at": checked_at.isoformat(),
+                            "requested_power_kw": requested_power_kw,
+                            "cutoff_soc_pct": cutoff_soc_pct,
+                            "battery_power_kw": _float_state(states.get(ENTITY_BATTERY_POWER)),
+                            "grid_import_kw": _float_state(states.get(ENTITY_GRID_IMPORT_POWER)),
+                            "grid_export_kw": _float_state(states.get(ENTITY_GRID_EXPORT_POWER)),
+                            "load_kw": _float_state(states.get(ENTITY_CONSUMED_POWER)),
+                            "pv_power_kw": _float_state(states.get(ENTITY_PV_POWER)),
+                            "soc_pct": _float_state(states.get(ENTITY_SOC)),
+                            "entities": {
+                                entity: {"state": state.state if state else None,
+                                         "last_reported": state.last_reported.isoformat()
+                                         if state and state.last_reported else None,
+                                         "last_updated": state.last_updated.isoformat()
+                                         if state and state.last_updated else None}
+                                for entity, state in states.items()
+                            },
+                        }}, reason=reason,
+                        error_code=reason if terminal is ActionStatus.FAILED else None,
+                    )
+            except Exception:
+                logger.exception("monitor rejection diagnostic failed")
+            return await self._restore_action(action_id, terminal, reason, lease_lost)
         batt = _float_state(states.get(ENTITY_BATTERY_POWER))
         grid_import = _float_state(states.get(ENTITY_GRID_IMPORT_POWER))
         grid_export = _float_state(states.get(ENTITY_GRID_EXPORT_POWER))
@@ -775,22 +918,25 @@ class BatteryMixin:
             mode,
         ]
         if any(state is None for state in required_states):
-            return await self._restore_action(
-                action_id, ActionStatus.FAILED, "monitor_telemetry_missing", lease_lost
-            )
+            return await reject("monitor_telemetry_missing")
         if batt is None or grid_import is None or grid_export is None or soc is None:
-            return await self._restore_action(
-                action_id, ActionStatus.FAILED, "monitor_telemetry_invalid", lease_lost
+            return await reject("monitor_telemetry_invalid")
+        if self.settings.battery_control_backup_soc_entity:
+            from .battery_reserve import reserve_observation
+
+            reserve = reserve_observation(
+                states.get(self.settings.battery_control_backup_soc_entity),
+                self.settings, checked_at,
             )
+            if not reserve["verified"]:
+                return await reject(str(reserve["reason"]))
         battery_state = states.get(ENTITY_BATTERY_POWER)
         grid_export_state = states.get(ENTITY_GRID_EXPORT_POWER)
         pv_state = states.get(ENTITY_PV_POWER)
         if battery_state is not None and _state_age_seconds(
-            battery_state, checked_at
+            battery_state, checked_at, use_last_reported=True
         ) > self.settings.battery_control_max_telemetry_age_seconds:
-            return await self._restore_action(
-                action_id, ActionStatus.FAILED, "monitor_telemetry_stale", lease_lost
-            )
+            return await reject("monitor_telemetry_stale")
         soc_state = states.get(ENTITY_SOC)
         soc_margin = (
             action.cutoff_soc_pct
@@ -807,9 +953,7 @@ class BatteryMixin:
             > self.settings.battery_control_max_soc_age_seconds
             and soc_margin < self.settings.battery_control_stale_soc_headroom_pct
         ):
-            return await self._restore_action(
-                action_id, ActionStatus.FAILED, "monitor_soc_stale", lease_lost
-            )
+            return await reject("monitor_soc_stale")
         if (
             remote is None
             or remote.state != "on"
@@ -818,9 +962,7 @@ class BatteryMixin:
             or mode is None
             or mode.state not in expected_modes
         ):
-            return await self._restore_action(
-                action_id, ActionStatus.FAILED, "controller_state_changed", lease_lost
-            )
+            return await reject("controller_state_changed")
         relevant_power = max(0.0, batt if kind is ActionKind.GRID_CHARGE else -batt)
         charge_done = kind is ActionKind.GRID_CHARGE and soc >= (
             action.cutoff_soc_pct - self.settings.battery_control_charge_cutoff_margin_pct
@@ -831,7 +973,8 @@ class BatteryMixin:
         if (
             charge_done
             or export_done
-            or action.delivered_energy_kwh + 1e-6 >= action.target_energy_kwh
+            or (boundary_deadline is None
+                and action.delivered_energy_kwh + 1e-6 >= action.target_energy_kwh)
         ):
             reason = (
                 "charge_soc_cutoff"
@@ -873,12 +1016,13 @@ class BatteryMixin:
             # HA may not update an unchanged zero on the unused grid direction.
             and (
                 grid_import <= deadband
-                or _state_age_seconds(states[ENTITY_GRID_IMPORT_POWER], checked_at)
+                or _state_age_seconds(states[ENTITY_GRID_IMPORT_POWER], checked_at,
+                                      use_last_reported=True)
                 <= self.settings.battery_control_max_telemetry_age_seconds
             )
             and (
                 grid_export <= deadband
-                or _state_age_seconds(grid_export_state, checked_at)
+                or _state_age_seconds(grid_export_state, checked_at, use_last_reported=True)
                 <= self.settings.battery_control_max_telemetry_age_seconds
             )
         )
@@ -910,9 +1054,7 @@ class BatteryMixin:
                 )
             )
             if not fresh_sources or load is None or pv is None:
-                return await self._restore_action(
-                    action_id, ActionStatus.FAILED, "charge_sources_stale_or_missing", lease_lost
-                )
+                return await reject("charge_sources_stale_or_missing")
             charge_reason = charge_observation_reason(
                 settings=self.settings, requested_kw=action.requested_power_kw,
                 battery_kw=batt, load_kw=load, pv_kw=pv, grid_import_kw=grid_import,
@@ -928,16 +1070,15 @@ class BatteryMixin:
                     "solar_now_sufficient", "pv_first_outside_verified_region",
                     "solar_possible_legacy_blocked",
                 }
-                return await self._restore_action(
-                    action_id, ActionStatus.CANCELLED if economic_exit else ActionStatus.FAILED,
-                    charge_reason, lease_lost,
+                return await reject(
+                    charge_reason, ActionStatus.CANCELLED if economic_exit else ActionStatus.FAILED,
                 )
         saturation_telemetry_fresh = (
             grid_export_state is not None
             and pv_state is not None
-            and _state_age_seconds(grid_export_state, checked_at)
+            and _state_age_seconds(grid_export_state, checked_at, use_last_reported=True)
             <= self.settings.battery_control_max_telemetry_age_seconds
-            and _state_age_seconds(pv_state, checked_at)
+            and _state_age_seconds(pv_state, checked_at, use_last_reported=True)
             <= self.settings.battery_control_max_telemetry_age_seconds
         )
         pv_saturation = (
@@ -953,13 +1094,24 @@ class BatteryMixin:
                 or capabilities.inverter_ac_limit_kw - pv <= deadband
             )
         )
+        export_response_lost = (
+            kind is ActionKind.EXPORT
+            and relevant_power < max(deadband, requested_power_kw * 0.5)
+            and (meter_effect_missing or opposite_grid_flow)
+            and not pv_saturation
+            and not site_limit_exceeded
+        )
+        if export_response_lost and grid_telemetry_fresh:
+            return await reject("export_command_response_lost")
         export_absorbed_by_load = (
             kind is ActionKind.EXPORT
+            and not export_response_lost
             and not battery_effect_missing
             and meter_effect_missing
             and grid_telemetry_fresh
             and not site_limit_exceeded
             and grid_import <= capabilities.grid_import_limit_kw
+            and (not pv_export_mode or saturation_telemetry_fresh)
         )
         flow_invalid = (
             not grid_telemetry_fresh
@@ -969,11 +1121,50 @@ class BatteryMixin:
             or opposite_grid_flow
             or site_limit_exceeded
         )
+        marginal_battery_effect = (
+            relevant_power > 0 and relevant_power >= deadband - 0.02
+        )
+        economic_exit = pv_saturation or export_absorbed_by_load or (
+            flow_invalid and grid_telemetry_fresh
+            and (not pv_export_mode or saturation_telemetry_fresh)
+            and not opposite_grid_flow and not site_limit_exceeded
+            and (not battery_effect_missing or marginal_battery_effect)
+        )
+        marginal_effect = (
+            economic_exit and not pv_saturation and not opposite_grid_flow
+            and marginal_battery_effect
+            and (grid_import if kind is ActionKind.GRID_CHARGE else grid_export)
+            >= meter_effect - 0.05
+        )
+        economic_grace_pending = False
+        if marginal_effect:
+            source = states[ENTITY_BATTERY_POWER if battery_effect_missing else (
+                ENTITY_GRID_IMPORT_POWER if kind is ActionKind.GRID_CHARGE
+                else ENTITY_GRID_EXPORT_POWER
+            )]
+            assert source is not None
+            timestamp = source.last_reported or source.last_updated
+            assert timestamp is not None  # Freshness was established above.
+            source_at = _aware(timestamp)
+            previous = self._battery_economic_shortfall
+            if previous is None or previous[0] != action_id:
+                previous = (action_id, source_at, checked_at)
+                self._battery_economic_shortfall = previous
+            # Two distinct reports, or at most 60 s waiting for the second one.
+            economic_grace_pending = (
+                source_at <= previous[1] and (checked_at - previous[2]).total_seconds() < 60
+            )
+        else:
+            self._battery_economic_shortfall = None
         monitor_reason = (
-            "site_export_headroom_exhausted"
+            "economic_effect_grace"
+            if economic_grace_pending
+            else "site_export_headroom_exhausted"
             if pv_saturation
             else "export_absorbed_by_site_load"
             if export_absorbed_by_load
+            else "economic_effect_below_minimum"
+            if economic_exit
             else "monitor_grid_flow_invalid"
             if flow_invalid
             else "active_monitor_ok"
@@ -992,6 +1183,10 @@ class BatteryMixin:
                     "snapshot": {
                         "sampled_at": checked_at.isoformat(),
                         "battery_power_kw": batt,
+                        "requested_power_kw": requested_power_kw,
+                        "load_kw": _float_state(states.get(ENTITY_CONSUMED_POWER)),
+                        "backup_soc_pct": _float_state(states.get(
+                            self.settings.battery_control_backup_soc_entity)),
                         "grid_import_kw": grid_import,
                         "grid_export_kw": grid_export,
                         "pv_power_kw": pv,
@@ -1020,30 +1215,26 @@ class BatteryMixin:
                         "export_absorbed_by_load": export_absorbed_by_load,
                         "grid_telemetry_fresh": grid_telemetry_fresh,
                         "flow_invalid": flow_invalid,
-                        "unsafe_grid_flow": (
-                            flow_invalid
-                            and not pv_saturation
-                            and not export_absorbed_by_load
-                        ),
+                        "economic_exit": economic_exit,
+                        "economic_grace_pending": economic_grace_pending,
+                        "unsafe_grid_flow": flow_invalid and not economic_exit,
                     },
                 },
                 reason=monitor_reason,
                 error_code=(
                     "monitor_grid_flow_invalid"
-                    if flow_invalid
-                    and not pv_saturation
-                    and not export_absorbed_by_load
+                    if flow_invalid and not economic_exit
                     else None
                 ),
             )
-        if pv_saturation or export_absorbed_by_load:
+        if economic_exit and not economic_grace_pending:
             return await self._restore_action(
                 action_id,
                 ActionStatus.CANCELLED,
                 monitor_reason,
                 lease_lost,
             )
-        if flow_invalid:
+        if flow_invalid and not economic_grace_pending:
             return await self._restore_action(
                 action_id, ActionStatus.FAILED, "monitor_grid_flow_invalid", lease_lost
             )
@@ -1051,13 +1242,14 @@ class BatteryMixin:
             action = record_sample(
                 session,
                 action_id,
-                ActionSample(sampled_at=checked_at, soc_pct=soc, power_kw=relevant_power),
+                ActionSample(sampled_at=min(checked_at, interval_end),
+                             soc_pct=soc, power_kw=relevant_power),
             )
             delivered = action.delivered_energy_kwh
             target = action.target_energy_kwh
             cutoff = action.cutoff_soc_pct
         completion_reason: str | None = None
-        if delivered + 1e-6 >= target:
+        if boundary_deadline is None and delivered + 1e-6 >= target:
             completion_reason = "target_energy_reached"
         elif kind is ActionKind.GRID_CHARGE and soc >= (
             cutoff - self.settings.battery_control_charge_cutoff_margin_pct
@@ -1106,6 +1298,7 @@ class BatteryMixin:
         terminal_status: ActionStatus,
         reason: str,
         lease_lost: asyncio.Event,
+        *, recovery: SigenergyControlResult | None = None,
     ) -> dict[str, object]:
         from .control_store import ensure_controller_state
         from .sigenergy_control import SigenergyController
@@ -1131,19 +1324,24 @@ class BatteryMixin:
         verified = False
         physical: dict[str, object] = {"verified": False}
         try:
-            async with HaClient(
-                self.settings.ha_url,
-                self.settings.ha_token,
-                verify_ssl=self.settings.ha_verify_ssl,
-            ) as ha:
-                outcome = await SigenergyController(
-                    ha, self.settings, capabilities=self.effective_capabilities,
-                    on_event=lambda event: self._control_diagnostic(action_id, event),
-                ).fallback(
-                    reason, command_id=action_id, cancel_event=lease_lost,
-                    **({"verify_charge_ceiling": True}
-                       if action.kind == ActionKind.PV_EXPORT.value else {}),
-                )
+            if recovery is not None and recovery.control.physical_verified:
+                # The same serialized entry transaction already restored locally.
+                # Retain its evidence without repeating OFF/limits/three reports.
+                outcome = recovery
+            else:
+                async with HaClient(
+                    self.settings.ha_url,
+                    self.settings.ha_token,
+                    verify_ssl=self.settings.ha_verify_ssl,
+                ) as ha:
+                    outcome = await SigenergyController(
+                        ha, self.settings, capabilities=self.effective_capabilities,
+                        on_event=lambda event: self._control_diagnostic(action_id, event),
+                    ).fallback(
+                        reason, command_id=action_id, cancel_event=lease_lost,
+                        **({"verify_charge_ceiling": True}
+                           if action.kind == ActionKind.PV_EXPORT.value else {}),
+                    )
             verified = bool(outcome.control.physical_verified)
             physical = {
                 "verified": verified,
@@ -1205,7 +1403,7 @@ class BatteryMixin:
                         and next_step.planner_mode == period.kind
                         and next_step.dt_hours > 0
                         and next_step.commanded_battery_kwh / next_step.dt_hours
-                        > self.settings.battery_control_deadband_kw
+                        >= self.settings.battery_control_min_command_kw
                     )
         # A slot energy target is a normal handoff if the current plan continues,
         # including when replanning has extended the originally announced period.
@@ -1729,7 +1927,7 @@ class BatteryMixin:
                     )
                     if expected_export_kw < minimum_effect:
                         blockers.append("live_export_below_actionable_meter_effect")
-                    if bounded_power_kw < s.battery_control_deadband_kw:
+                    if bounded_power_kw < s.battery_control_min_command_kw:
                         blockers.append("live_export_headroom_exceeded")
                 else:
                     bounded_power_kw = charge_command_limit_kw(
@@ -1746,7 +1944,7 @@ class BatteryMixin:
                     )
                     if expected_import_kw < minimum_effect:
                         blockers.append("live_grid_charge_below_actionable_meter_effect")
-                    if bounded_power_kw < s.battery_control_deadband_kw:
+                    if bounded_power_kw < s.battery_control_min_command_kw:
                         blockers.append("live_grid_charge_headroom_exceeded")
         prices = self._future_prices(now)
         if not self._have_current_price(prices, now):
@@ -1782,7 +1980,8 @@ def _aware(value: dt.datetime) -> dt.datetime:
 
 
 def _float_state(state) -> float | None:  # noqa: ANN001
-    return state.as_float() if state is not None else None
+    value = state.as_float() if state is not None else None
+    return value if value is not None and math.isfinite(value) else None
 
 
 def _state_age_seconds(  # noqa: ANN001

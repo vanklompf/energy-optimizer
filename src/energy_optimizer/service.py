@@ -140,6 +140,7 @@ class Service(BatteryMixin, PlanningMixin):
         self._planning_in_progress = False
         self._battery_lease_healthy = False
         self._last_battery_cycle_at: dt.datetime | None = None
+        self._battery_economic_shortfall: tuple[str, dt.datetime, dt.datetime] | None = None
         self.discovered_capabilities: EquipmentCapabilities | None = None
         self.accepted_capabilities = self._load_accepted_capabilities()
         self.capability_discovery_error: str | None = None
@@ -215,7 +216,6 @@ class Service(BatteryMixin, PlanningMixin):
         """Refresh read-only discovery while retaining cache/fallback on any sensor blip."""
         s = self.settings
         self.capability_discovery_error = None
-        self.capability_drift = False
         current: EquipmentCapabilities | None = None
         if s.ha_token:
             try:
@@ -247,11 +247,13 @@ class Service(BatteryMixin, PlanningMixin):
         if current is not None and current.valid:
             if self.accepted_capabilities is None:
                 self._accept_capabilities(current)
-            elif current.fingerprint != self.accepted_capabilities.fingerprint:
-                self.capability_drift = True
             else:
-                # Refresh the accepted evidence timestamp without changing its identity.
-                self._accept_capabilities(current)
+                self.capability_drift = (
+                    current.fingerprint != self.accepted_capabilities.fingerprint
+                )
+                if not self.capability_drift:
+                    # Only valid matching evidence can clear drift, never an outage.
+                    self._accept_capabilities(current)
         elif current is not None:
             self.capability_discovery_error = "; ".join(current.validation_errors)
 
@@ -392,6 +394,9 @@ class Service(BatteryMixin, PlanningMixin):
             return
         async with HaClient(s.ha_url, s.ha_token, verify_ssl=s.ha_verify_ssl) as ha:
             snap = await ha.snapshot()
+            if s.battery_control_backup_soc_entity:
+                reserve_states = await ha.get_states([s.battery_control_backup_soc_entity])
+                self._backup_reserve_state = reserve_states.get(s.battery_control_backup_soc_entity)
         with self.store.session() as session:
             session.merge(
                 Telemetry(
@@ -409,6 +414,12 @@ class Service(BatteryMixin, PlanningMixin):
             )
         log_site_telemetry(stale=snap.stale)
         await self._watchdog_health(utcnow())
+        if (
+            self.capability_discovery_error and not snap.stale
+            and 0 <= (utcnow() - _aware(snap.ts)).total_seconds()
+            <= s.battery_control_max_telemetry_age_seconds
+        ):
+            await self.reconcile_capabilities()
 
     async def collect_ev_telemetry(self) -> None:
         """Collect EV SoC/plug state and charger relay protection telemetry."""
@@ -1026,7 +1037,7 @@ class Service(BatteryMixin, PlanningMixin):
                 else slot
                 for slot in intervals
             ]
-        have_pv = bool(pv_map) and pv_conf == "ok"
+        have_pv = bool(pv_map) and pv_conf in {"ok", "cached"}
         have_load = bool(load_map) and load_conf == "ok"
         # Intervals exist only where Pstryk has published, so this is the horizon the
         # solver actually saw — not the configured fetch bound.
@@ -1050,6 +1061,11 @@ class Service(BatteryMixin, PlanningMixin):
             )
         )
 
+        if pv_conf == "cached":
+            # Bounded old forecast is an economic-quality warning, not a live-data waiver.
+            safety.warnings.append(
+                "PV forecast uses 1–6h old cache; economic confidence reduced"
+            )
         params = self.optimiser_params(ev_requirements if ev_available else None)
         soc_start_kwh = (
             soc_pct_or_reserve(soc_start_pct, s.battery_soc_min_pct)
@@ -1222,7 +1238,9 @@ class Service(BatteryMixin, PlanningMixin):
                                 if plant_source_at else None,
                             },
                             "planning_outcome": "completed",
-                            "forecast_diagnostics": {"load": load_diagnostics},
+                            "forecast_diagnostics": {
+                                "pv": {"confidence": pv_conf}, "load": load_diagnostics,
+                            },
                             "solver_diagnostics": solver_diagnostics,
                             "capabilities": self.capability_status(),
                             "ev_commitment": commitment,
@@ -1316,7 +1334,7 @@ class Service(BatteryMixin, PlanningMixin):
             fixed_activation_cost_pln=s.battery_control_fixed_activation_cost_pln,
             grid_charge_margin_pln_kwh=s.grid_charge_margin_pln_kwh,
             minimum_export_spread_pln_kwh=s.minimum_export_spread_pln_kwh,
-            minimum_action_power_kw=s.battery_control_deadband_kw,
+            minimum_action_power_kw=s.battery_control_min_command_kw,
             minimum_meter_effect_power_kw=(
                 s.battery_control_min_actionable_meter_effect_kw
             ),

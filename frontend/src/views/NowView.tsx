@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { ReactNode } from "react";
 import { api } from "../api";
 import { useSnapshot } from "../hooks";
-import { modeLabel, planSessions } from "../plan";
+import { modeDescription, modeLabel, planSessions } from "../plan";
 import PlanCharts from "./PlanCharts";
 
 export function fmt(value: number | null | undefined, digits = 1) {
@@ -55,7 +55,7 @@ export default function NowView() {
   const now = data ? Date.parse(data.now) : Date.now();
   const steps = plan.data?.steps ?? [];
   const sessions = planSessions(steps, now);
-  const next = sessions.find(session => session.mode !== "LOCAL_MSC");
+  const next = sessions.find(session => session.start > now);
   const gridKnown = t?.grid_import_kw != null && t?.grid_export_kw != null;
   const batteryKnown = t?.batt_charge_kw != null && t?.batt_discharge_kw != null;
   const grid = gridKnown ? t.grid_import_kw! - t.grid_export_kw! : null;
@@ -91,6 +91,10 @@ export default function NowView() {
   const optimizerLabel = optimizerPaused ? "Optimizer paused"
     : data?.control_enabled ? "Optimizer active"
     : data?.mode === "dry_run" ? "Plan preview" : "Automation off";
+  const actualModeCode = bc && bc.effective_state !== "DRY_RUN"
+    ? ({ LOCAL_PV_EXPORT: "PV_EXPORT", REMOTE_GRID_CHARGE: "GRID_CHARGE", REMOTE_EXPORT: "EXPORT" } as Record<string, string>)[bc.effective_state] ?? bc.effective_state
+    : /maximum.?self.?consumption|local_msc/i.test(t?.ems_mode ?? "") ? "LOCAL_MSC" : t?.ems_mode;
+  const actualMode = actualModeCode && modeDescription(actualModeCode) ? modeLabel(actualModeCode) : readable(actualModeCode);
 
   return (
     <>
@@ -121,13 +125,14 @@ export default function NowView() {
               {t && <span className="muted">{time(t.ts)}</span>}
             </div>
             <div className="mode-badges">
-              <span className="badge">{readable(t?.ems_mode)}</span>
+              <span className="badge" title="Operating mode at snapshot; not the planned mode">Active now: {actualMode}</span>
               {data && (
                 <span className={`badge ${optimizerPaused ? "badge-warn" : data.control_enabled ? "badge-ok" : "badge-neutral"}`}>
                   {optimizerLabel}
                 </span>
               )}
             </div>
+            {actualModeCode && modeDescription(actualModeCode) && <p className="active-mode muted">{modeDescription(actualModeCode)}</p>}
             <div className="power-grid">
               <PowerNode kind="solar" label="Solar" value={t?.pv_kw}
                 detail={t?.pv_kw == null ? "No reading" : t.pv_kw > 0.01 ? "Generating" : "Idle"} />
@@ -193,15 +198,16 @@ export default function NowView() {
             now={now} planError={plan.error} priceError={prices.error} loading={busy} evEnabled={evEnabled} />
           <section className="next-panel">
             <div className="section-heading">
-              <h2>Next in the plan</h2>
+              <h2>Planned next</h2>
               {data?.planning_in_progress && <span className="badge">Replanning</span>}
             </div>
             {planMatches && sessions.length > 0 ? next ? (
               <>
-                <h3>{modeLabel(next.mode)} <span>{dateTime(Math.max(now, next.start))}–{time(next.end)}</span></h3>
+                <h3>{modeLabel(next.mode)} <span>{dateTime(next.start)}–{time(next.end)}</span></h3>
+                <p className="muted">{modeDescription(next.mode)}</p>
                 <p className="muted">Battery expected at {fmt(next.soc, 0)}% after this window.</p>
               </>
-            ) : <p>Self-consumption throughout this plan.</p> : (
+            ) : <p>No further mode changes in this plan.</p> : (
               <p className="muted">
                 {!planMatches && plan.data?.run ? "Plan is updating. Refresh to see the latest decision."
                   : "No upcoming schedule. Refresh after the next optimizer run."}
@@ -237,6 +243,7 @@ export default function NowView() {
           <summary>System details</summary>
           <dl>
             <div><dt>Controller</dt><dd>{readable(bc.effective_state)}</dd></div>
+            <div><dt>Inverter EMS mode</dt><dd>{readable(t?.ems_mode)}</dd></div>
             <div><dt>Battery automation</dt><dd>{bc.battery_control_enabled ? "Enabled" : "Disabled"}</dd></div>
             <div>
               <dt>Power sample</dt>

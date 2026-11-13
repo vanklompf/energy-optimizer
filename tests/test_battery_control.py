@@ -98,15 +98,12 @@ def test_export_cutoff_never_undercuts_planner_reserve(cutoff: float) -> None:
     assert result.cutoff_soc_pct == max(20.0, cutoff)
 
 
-def test_export_cutoff_never_undercuts_local_restore_cutoff() -> None:
+def test_export_preserves_operating_reserve_with_fixed_zero_native_cutoff() -> None:
     result = intent(
         step(mode=Mode.EXPORT, commanded_battery_kwh=0.75, grid_export_kwh=0.45),
-        settings=settings(
-            battery_soc_min_pct=10.0,
-            battery_control_local_discharge_cutoff_pct=15.0,
-        ),
+        settings=settings(battery_soc_min_pct=10.0),
     )
-    assert result.cutoff_soc_pct == 15.0
+    assert result.cutoff_soc_pct == 10.0
 
 
 def test_export_physical_gate_is_enforced() -> None:
@@ -126,6 +123,18 @@ def test_at_or_below_deadband_exception_maps_to_idle(
         step(mode=mode, commanded_battery_kwh=commanded_battery_kwh)
     )
     assert result.direction is ControlDirection.IDLE
+
+
+@pytest.mark.parametrize("mode", [Mode.GRID_CHARGE, Mode.EXPORT])
+@pytest.mark.parametrize("power,expected", [
+    (0.120000562, 0.0), (0.1399, 0.0), (0.1409, 0.14), (1.234567, 1.234),
+])
+def test_command_admission_has_headroom_and_register_resolution(mode, power, expected):
+    exchange = {"grid_import_kwh" if mode is Mode.GRID_CHARGE else "grid_export_kwh": 0.25}
+    result = intent(step(mode=mode, commanded_battery_kwh=power * 0.25, **exchange))
+    assert result.requested_power_kw == expected
+    assert (result.direction is ControlDirection.IDLE) == (expected == 0)
+    assert settings().battery_control_min_command_kw == 0.14
 
 
 @pytest.mark.parametrize(

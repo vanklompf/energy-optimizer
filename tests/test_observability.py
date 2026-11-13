@@ -51,8 +51,9 @@ async def test_forecast_cache_survives_restart_rate_limit_and_expires(tmp_path, 
 
     def response(request):
         calls.append(request)
+        assert dict(request.url.params) == {"full": "1", "time": "utc"}
         if len(calls) == 2:
-            return httpx.Response(429, headers={"Retry-After": "7200"})
+            return httpx.Response(429, headers={"Retry-After": "28800"})
         return httpx.Response(200, json={
             "result": {"2026-09-25 12:00:00": 1000},
             "message": {"info": {"timezone": "Europe/Warsaw"}},
@@ -78,14 +79,53 @@ async def test_forecast_cache_survives_restart_rate_limit_and_expires(tmp_path, 
     assert health["consecutive_failures"] == 1
     assert health["data_state"] == "cached"
     clock[0] += dt.timedelta(minutes=31)
+    older = await forecast()
+    assert older[0].energy_kwh == first[0].energy_kwh
+    assert older[0].confidence == "cached"
+    health = next(iter(provider_health(store, clock[0]).values()))
+    assert health["confidence"] == "cached"
+    assert health["retry_reason"] == "rate_limit"
+    assert health["next_fetch"] == (now + dt.timedelta(minutes=31, hours=8)).isoformat()
+    clock[0] = now + dt.timedelta(hours=6, seconds=1)
     assert await forecast() == []
     assert len(calls) == 2  # Retry-After remains in force after cache expiry
     assert next(iter(provider_health(store, clock[0]).values()))["data_state"] == "stale"
-    clock[0] += dt.timedelta(hours=2)
+    clock[0] += dt.timedelta(hours=3)
     await forecast()
     health = next(iter(provider_health(store, clock[0]).values()))
     assert health["consecutive_failures"] == 0
     assert health["recovered_at"] == clock[0].isoformat()
+
+
+async def test_forecast_deadlines_align_to_planning_opportunities(store, monkeypatch):
+    start = dt.datetime(2026, 9, 25, 10, tzinfo=dt.UTC)
+    clock = [start + dt.timedelta(microseconds=800000)]
+    monkeypatch.setattr("energy_optimizer.forecast.pv.utcnow", lambda: clock[0])
+    calls = []
+
+    def response(request):
+        calls.append(request)
+        if len(calls) == 2:
+            return httpx.Response(503)
+        if len(calls) == 3:
+            raise httpx.ConnectError("temporary", request=request)
+        return httpx.Response(200, json={"result": {start.isoformat(): 1000}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
+        async with PvForecaster(50, 20, [PvPlane(peak_kwp=7, tilt=35, azimuth=0)],
+                                client=client, store=store) as pv:
+            await pv.forecast()
+            for minutes, expected_calls in [(15, 1), (30, 2), (45, 3), (60, 4)]:
+                clock[0] = start + dt.timedelta(minutes=minutes, microseconds=100)
+                assert await pv.forecast()
+                assert len(calls) == expected_calls
+                health = next(iter(provider_health(store, clock[0]).values()))
+                expected_minutes = minutes + (15 if minutes in (30, 45) else 30)
+                if minutes != 15:
+                    assert health["next_fetch"] == (
+                        start + dt.timedelta(minutes=expected_minutes)
+                    ).isoformat()
+    assert health["consecutive_failures"] == 0
 
 
 async def test_partial_plane_failure_is_low_confidence(store):
@@ -99,6 +139,34 @@ async def test_partial_plane_failure_is_low_confidence(store):
                                         for p in (7, 8)], client=client, store=store) as pv:
             points = await pv.forecast()
     assert points and all(point.confidence == "low_confidence" for point in points)
+
+
+@pytest.mark.parametrize("retry_after,retry_at", [
+    ("1800", "2026-09-25T10:30:02.800000+00:00"),
+    ("Fri, 25 Sep 2026 10:45:00 GMT", "2026-09-25T10:45:00+00:00"),
+    ("invalid", "2026-09-25T10:30:00+00:00"),
+])
+async def test_rate_limit_deadline_is_not_bypassed(store, monkeypatch, retry_after, retry_at):
+    clock = [dt.datetime(2026, 9, 25, 10, microsecond=800000, tzinfo=dt.UTC)]
+    monkeypatch.setattr("energy_optimizer.forecast.pv.utcnow", lambda: clock[0])
+    calls = []
+
+    def response(request):
+        calls.append(request)
+        clock[0] += dt.timedelta(seconds=2)
+        return httpx.Response(429, headers={"Retry-After": retry_after})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
+        async with PvForecaster(50, 20, [PvPlane(peak_kwp=7, tilt=35, azimuth=0)],
+                                client=client, store=store) as pv:
+            assert await pv.forecast() == []
+            assert next(iter(provider_health(store, clock[0]).values()))["next_fetch"] == retry_at
+            clock[0] = dt.datetime.fromisoformat(retry_at) - dt.timedelta(microseconds=1)
+            assert await pv.forecast() == []
+            assert len(calls) == 1
+            clock[0] += dt.timedelta(microseconds=1)
+            assert await pv.forecast() == []
+            assert len(calls) == 2
 
 
 @pytest.mark.parametrize("payload", [[], {"result": []}, {"result": {}, "message": "invalid"}])

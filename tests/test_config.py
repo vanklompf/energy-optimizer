@@ -137,7 +137,8 @@ def test_battery_control_defaults_are_non_actuating() -> None:
     assert s.battery_control_local_charge_limit_kw is None
     assert s.battery_control_local_discharge_limit_kw is None
     assert s.battery_control_local_charge_cutoff_pct is None
-    assert s.battery_control_local_discharge_cutoff_pct is None
+    assert "battery_control_device_discharge_cutoff_pct" not in Settings.model_fields
+    assert "battery_control_local_discharge_cutoff_pct" not in Settings.model_fields
     assert s.battery_soc_max_pct == 100.0
     assert s.battery_control_max_soc_pct == 100.0
     assert s.battery_control_standby_neutral_band_kw == 0.12
@@ -164,10 +165,27 @@ def _control_kwargs(**overrides: object) -> dict[str, object]:
         "battery_control_local_charge_limit_kw": 8.8,
         "battery_control_local_discharge_limit_kw": 9.6,
         "battery_control_local_charge_cutoff_pct": 100.0,
-        "battery_control_local_discharge_cutoff_pct": 15.0,
     }
     base.update(overrides)
     return base
+
+
+@pytest.mark.parametrize(
+    "removed_name",
+    [
+        "battery_control_device_discharge_cutoff_pct",
+        "battery_control_local_discharge_cutoff_pct",
+    ],
+)
+def test_native_discharge_cutoff_is_fixed_and_not_exposed(monkeypatch, removed_name: str) -> None:
+    monkeypatch.setenv(f"EO_{removed_name.upper()}", "90")
+    settings = Settings(**_control_kwargs(
+        battery_soc_min_pct=10.0, **{removed_name: 90.0},
+    ))  # type: ignore[arg-type]
+    assert settings.local_restore_values()[3] == 0.0
+    assert settings.battery_soc_min_pct == 10.0
+    assert removed_name not in settings.model_dump()
+    assert removed_name not in Settings.model_json_schema()["properties"]
 
 
 def test_control_mode_requires_battery_control_enabled() -> None:

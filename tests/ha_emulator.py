@@ -68,9 +68,12 @@ class EmulatedHa:
         return AckResult(self.select_ack, entity_id, option, observed)
 
     async def turn_switch(self, entity_id: str, on: bool, **kwargs) -> AckResult:
+        desired = "on" if on else "off"
+        before = await self.get_state(entity_id)
+        if before is not None and before.state == desired:
+            return AckResult(AckStatus.IDEMPOTENT_NOOP, entity_id, desired, desired)
         service = "turn_on" if on else "turn_off"
         await self.call_service("switch", service, {"entity_id": entity_id})
-        desired = "on" if on else "off"
         observed = desired if self.switch_ack in {
             AckStatus.ACKNOWLEDGED,
             AckStatus.IDEMPOTENT_NOOP,

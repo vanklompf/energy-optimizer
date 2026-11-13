@@ -4,13 +4,18 @@ import asyncio
 import datetime as dt
 
 import pytest
-from apscheduler.events import EVENT_JOB_EXECUTED, EVENT_JOB_MISSED
+from apscheduler.events import (
+    EVENT_JOB_EXECUTED,
+    EVENT_JOB_MISSED,
+    EVENT_JOB_SUBMITTED,
+    JobSubmissionEvent,
+)
 from apscheduler.executors.base import run_coroutine_job
 
 from energy_optimizer.config import Settings
 from energy_optimizer.scheduler import build_scheduler
 from energy_optimizer.service import Service
-from energy_optimizer.store import Store
+from energy_optimizer.store import OperationalEvent, Store
 
 
 def test_scheduler_collects_and_controls_ev_every_minute() -> None:
@@ -76,8 +81,61 @@ async def test_heartbeat_dispatch_grace_uses_real_executor(monkeypatch, lateness
     )
     assert [event.code for event in events] == [expected]
     assert calls == (["fresh_heartbeat"] if expected == EVENT_JOB_EXECUTED else [])
-    assert not hasattr(scheduler.get_job("battery_control"), "misfire_grace_time")
+    assert scheduler.get_job("battery_control").misfire_grace_time == 2
     store.engine.dispose()
+
+
+@pytest.mark.parametrize("job_id", [
+    "collect", "prices", "ev_control", "battery_control", "optimise",
+])
+@pytest.mark.parametrize("lateness,expected", [(1.3, EVENT_JOB_EXECUTED), (2.1, EVENT_JOB_MISSED)])
+async def test_ordinary_dispatch_grace_drops_stale_work(monkeypatch, job_id, lateness, expected):
+    now = dt.datetime.now(dt.UTC)
+
+    class FixedDateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr("apscheduler.executors.base.datetime", FixedDateTime)
+    store = Store(":memory:")
+    store.create_all()
+    service = Service(Settings(db=":memory:", mqtt_enabled=False), store)
+    calls = []
+
+    async def called(*args, **kwargs):
+        calls.append(True)
+
+    for method in (
+        "collect_telemetry", "refresh_prices", "refresh_meter_values",
+        "collect_ev_telemetry", "control_ev_charging", "run_optimise", "control_battery",
+    ):
+        monkeypatch.setattr(service, method, called)
+    monkeypatch.setattr(service, "ev_planning_signature", lambda: None)
+    scheduler = build_scheduler(service)
+    job = scheduler.get_job(job_id)
+    assert job.coalesce is True and job.max_instances == 1
+    events = await run_coroutine_job(
+        job, "default", [now - dt.timedelta(seconds=lateness)], "test.ordinary",
+    )
+    assert [event.code for event in events] == [expected]
+    assert bool(calls) == (expected == EVENT_JOB_EXECUTED)
+
+
+def test_dispatch_delay_evidence_is_only_recorded_for_late_submissions():
+    from sqlalchemy import select
+
+    store = Store(":memory:")
+    store.create_all()
+    scheduler = build_scheduler(Service(Settings(db=":memory:", mqtt_enabled=False), store))
+    for delay in (0, 1.3):
+        scheduler._dispatch_event(JobSubmissionEvent(
+            EVENT_JOB_SUBMITTED, "collect", "default",
+            [dt.datetime.now(dt.UTC) - dt.timedelta(seconds=delay)],
+        ))
+    with store.session() as session:
+        events = list(session.scalars(select(OperationalEvent)))
+    assert len(events) == 1 and events[0].kind == "scheduler_dispatch_delay"
 
 
 def test_scheduler_registers_daily_operational_history_cleanup() -> None:

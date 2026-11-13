@@ -130,3 +130,29 @@ async def test_monitor_accepts_only_exact_persisted_pv_first(monkeypatch):
     stale_entity = ENTITY_GRID_IMPORT_POWER
     await service._monitor_action(action_id, now, asyncio.Event())
     assert restored[-1][2] == "charge_sources_stale_or_missing"
+
+
+async def test_monitor_uses_native_reports_for_unchanged_powers(monkeypatch):
+    now = dt.datetime(2026, 9, 26, 12, 5, tzinfo=dt.UTC)
+    service = _service()
+    action_id = _seed_active_action(service, now, kind=ActionKind.GRID_CHARGE)
+    values = {
+        ENTITY_BATTERY_POWER: "2", ENTITY_CONSUMED_POWER: "1", ENTITY_PV_POWER: "0",
+        ENTITY_GRID_IMPORT_POWER: str(1 + 2 / service.settings.eta_charge),
+        ENTITY_GRID_EXPORT_POWER: "0", ENTITY_SOC: "50", ENTITY_EMS_MODE: "Remote EMS",
+        service.settings.battery_control_remote_ems_switch_entity: "on",
+        service.settings.battery_control_mode_select_entity: "Command Charging (Grid First)",
+    }
+
+    class Ha:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def get_states(self, entities):
+            return {entity: replace(
+                _state(entity, values[entity], now-dt.timedelta(hours=1)), last_reported=now,
+            ) for entity in entities}
+
+    monkeypatch.setattr("energy_optimizer.battery_loop.HaClient", Ha)
+    result = await service._monitor_action(action_id, now, asyncio.Event())
+    assert result["result"] == "active"
