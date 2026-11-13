@@ -202,6 +202,11 @@ async def test_ceiling_entry_and_restoration_without_remote_on(honors, static_re
     else:
         assert result.trigger_failure_reason == "pv_export_charge_ceiling_not_enforced"
         assert result.verification["recovery_verified"]
+        command = result.verification["command"]
+        assert command["ceiling_diagnostics"]["charging_at_displayed_ceiling"] is True
+        assert command["settling"]["distinct_battery_reports"] > 0
+        assert command["snapshot"]["charge_limit_kw"] == 8.8
+        assert command["verification_elapsed_seconds"] >= 0
     assert ha.states[service.settings.battery_control_charge_cutoff_entity].as_float() == 100
     assert not any(domain == "switch" and method == "turn_on" for domain, method, _ in ha.calls)
     assert ha.states[service.settings.battery_control_discharge_cutoff_entity].as_float() == 0

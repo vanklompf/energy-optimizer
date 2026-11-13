@@ -28,6 +28,12 @@ from .battery_control import (
     PlanModeSnapshot,
     intent_from_plan_mode,
 )
+from .battery_diagnostics import (
+    limit_entities,
+    power_snapshot,
+    record_response_incident,
+    record_response_readmission,
+)
 from .capabilities import (
     EffectiveCapabilities,
     charge_command_limit_kw,
@@ -761,6 +767,11 @@ class BatteryMixin:
                 "REMOTE_GRID_CHARGE" if intent.grid_charge else "REMOTE_EXPORT"
             )
             state.updated_at = utcnow()
+        try:
+            with self.store.diagnostic_session() as session:
+                record_response_readmission(session, action_id)
+        except Exception:
+            logger.exception("response re-admission diagnostic failed")
         kind = ("PV surplus export" if intent.pv_export else
                 "Grid import" if intent.grid_charge else "Battery export")
         with self.store.session() as session:
@@ -825,6 +836,7 @@ class BatteryMixin:
                             ENTITY_EMS_MODE,
                             self.settings.battery_control_remote_ems_switch_entity,
                             self.settings.battery_control_mode_select_entity,
+                            *limit_entities(self.settings),
                             *([self.settings.battery_control_backup_soc_entity]
                               if self.settings.battery_control_backup_soc_entity else []),
                         ]
@@ -860,33 +872,28 @@ class BatteryMixin:
 
         requested_power_kw = action.requested_power_kw
         cutoff_soc_pct = action.cutoff_soc_pct
+        snapshot = {
+            **power_snapshot(states, self.settings, checked_at),
+            "requested_power_kw": requested_power_kw, "cutoff_soc_pct": cutoff_soc_pct,
+        }
+
+        def capture_incident(reason: str) -> None:
+            try:
+                with self.store.diagnostic_session() as session:
+                    record_response_incident(session, action_id, reason, snapshot)
+            except Exception:
+                logger.exception("response incident diagnostic failed")
 
         async def reject(reason: str, terminal: ActionStatus = ActionStatus.FAILED):
             # Early guards used to return before the ordinary MONITOR record.
             # Diagnostic failure must never interrupt restoration.
+            if terminal is ActionStatus.FAILED:
+                capture_incident(reason)
             try:
                 with self.store.diagnostic_session() as session:
                     record_outcome(
                         session, action_id, phase="MONITOR", observed_state="REJECTED",
-                        physical={"snapshot": {
-                            "sampled_at": checked_at.isoformat(),
-                            "requested_power_kw": requested_power_kw,
-                            "cutoff_soc_pct": cutoff_soc_pct,
-                            "battery_power_kw": _float_state(states.get(ENTITY_BATTERY_POWER)),
-                            "grid_import_kw": _float_state(states.get(ENTITY_GRID_IMPORT_POWER)),
-                            "grid_export_kw": _float_state(states.get(ENTITY_GRID_EXPORT_POWER)),
-                            "load_kw": _float_state(states.get(ENTITY_CONSUMED_POWER)),
-                            "pv_power_kw": _float_state(states.get(ENTITY_PV_POWER)),
-                            "soc_pct": _float_state(states.get(ENTITY_SOC)),
-                            "entities": {
-                                entity: {"state": state.state if state else None,
-                                         "last_reported": state.last_reported.isoformat()
-                                         if state and state.last_reported else None,
-                                         "last_updated": state.last_updated.isoformat()
-                                         if state and state.last_updated else None}
-                                for entity, state in states.items()
-                            },
-                        }}, reason=reason,
+                        physical={"snapshot": snapshot}, reason=reason,
                         error_code=reason if terminal is ActionStatus.FAILED else None,
                     )
             except Exception:
@@ -1169,6 +1176,8 @@ class BatteryMixin:
             if flow_invalid
             else "active_monitor_ok"
         )
+        if flow_invalid and not economic_exit:
+            capture_incident(monitor_reason)
         with self.store.session() as session:
             record_outcome(
                 session,
@@ -1181,6 +1190,7 @@ class BatteryMixin:
                 ),
                 physical={
                     "snapshot": {
+                        **snapshot,
                         "sampled_at": checked_at.isoformat(),
                         "battery_power_kw": batt,
                         "requested_power_kw": requested_power_kw,

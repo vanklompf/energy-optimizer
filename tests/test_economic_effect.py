@@ -58,7 +58,7 @@ async def test_marginal_effect_grace_and_fault_priority(
         async def __aenter__(self): return self
         async def __aexit__(self, *args): pass
         async def get_states(self, entities):
-            return {key: _state(key, values[key], report_at) for key in entities}
+            return {key: _state(key, values[key], report_at) for key in entities if key in values}
 
     class Controller:
         def __init__(self, *args, **kwargs): pass
@@ -136,7 +136,7 @@ async def test_export_response_loss_is_not_household_absorption(
         async def __aenter__(self): return self
         async def __aexit__(self, *args): pass
         async def get_states(self, entities):
-            return {key: _state(key, values[key], now) for key in entities}
+            return {key: _state(key, values[key], now) for key in entities if key in values}
 
     class Controller:
         def __init__(self, *args, **kwargs): pass

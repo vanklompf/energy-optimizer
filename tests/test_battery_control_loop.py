@@ -1290,7 +1290,7 @@ async def test_active_monitor_restores_local_on_invalid_or_stale_grid_evidence(
                     if entity_id == frozen_grid_entity
                     else state_at,
                 )
-                for entity_id in entity_ids
+                for entity_id in entity_ids if entity_id in values
             }
 
     class VerifiedController:
@@ -1383,7 +1383,7 @@ async def test_active_monitor_cancels_export_absorbed_by_site_load(monkeypatch) 
             }
             return {
                 entity_id: _state(entity_id, values[entity_id], now)
-                for entity_id in entity_ids
+                for entity_id in entity_ids if entity_id in values
             }
 
     class VerifiedController:
@@ -1468,7 +1468,7 @@ async def test_active_monitor_cancels_pv_saturation_without_lockout(
             }
             return {
                 entity_id: _state(entity_id, values[entity_id], now)
-                for entity_id in entity_ids
+                for entity_id in entity_ids if entity_id in values
             }
 
     class VerifiedController:
@@ -1511,7 +1511,17 @@ async def test_active_monitor_cancels_pv_saturation_without_lockout(
         evidence = json.loads(monitor.physical_json)
         sampled_at = dt.datetime.fromisoformat(evidence["snapshot"].pop("sampled_at"))
         assert sampled_at >= now
+        sources = evidence["snapshot"].pop("entities")
+        assert sources[ENTITY_BATTERY_POWER]["last_updated"] == now.isoformat()
         assert evidence["snapshot"] == {
+            "charge_limit_kw": None,
+            "discharge_limit_kw": None,
+            "charge_cutoff_pct": None,
+            "discharge_cutoff_pct": None,
+            "cutoff_soc_pct": 15.0,
+            "raw_power_balance_residual_kw": pytest.approx(
+                -saturated_export_kw + 6.5 - house_load_kw + 0.1
+            ),
             "battery_power_kw": -0.1,
             "requested_power_kw": 2.0,
             "load_kw": house_load_kw,
@@ -1582,7 +1592,7 @@ async def test_active_monitor_uses_soc_margin_as_completion_boundary(monkeypatch
             }
             return {
                 entity_id: _state(entity_id, values[entity_id], now)
-                for entity_id in entity_ids
+                for entity_id in entity_ids if entity_id in values
             }
 
     class VerifiedController:

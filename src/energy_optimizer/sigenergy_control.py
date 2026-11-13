@@ -613,7 +613,13 @@ class SigenergyController:
         self, intent: BatteryControlIntent, command_id: str, t0: float,
         cancel_event: asyncio.Event | None,
     ) -> SigenergyControlResult:
-        from .pv_export import charge_ceiling_pct, observation_entities, observe, power_report_at
+        from .pv_export import (
+            CeilingSettling,
+            charge_ceiling_pct,
+            observation_entities,
+            observe,
+            power_report_at,
+        )
 
         s = self._settings
         if not s.battery_actuation_live or not s.battery_export_enabled:
@@ -660,6 +666,7 @@ class SigenergyController:
             if not await self._reconcile_backup_reserve(cancel_event=cancel_event):
                 raise ValueError("backup_reserve_unverified")
             requested_at = dt.datetime.now(dt.UTC)
+            settling = CeilingSettling(requested_at, soc)
             previous_source = None
             samples = 0
             async with asyncio.timeout(s.battery_control_physical_verify_timeout_seconds):
@@ -676,6 +683,7 @@ class SigenergyController:
                         now=dt.datetime.now(dt.UTC), requested_at=requested_at,
                     )
                     source = power_report_at(states)
+                    evidence["settling"] = settling.observe(states, s, dt.datetime.now(dt.UTC))
                     if reason:
                         samples = 0
                     elif source is not None and (

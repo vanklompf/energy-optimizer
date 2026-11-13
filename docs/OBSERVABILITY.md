@@ -46,6 +46,89 @@ limits/cutoffs and all available physical source times. `MONITOR` guards that re
 before the ordinary flow predicate retain a rejection snapshot and each entity's
 native report/update times before cleanup. Missing evidence remains missing.
 
+### Response-loss and native-ceiling evidence (13 November source change)
+
+Control predicates, timeouts, cadence, backoff and OFF-first cleanup are unchanged.
+Installed-source and startup verification are recorded below; natural incident-path
+efficacy remains to be observed.
+
+- Forced-command monitoring reads the displayed charge/discharge limits and both
+  cutoffs in its existing HA batch. Every ordinary/rejected snapshot includes those
+  values, Backup reserve, native per-entity report/update times and
+  `raw_power_balance_residual_kw = import - export + PV - load - battery` (battery
+  positive for charging). This uncorrected residual is diagnostic only: unsynchronised
+  sources, losses and routing can contribute; it is not a meter/billing measurement.
+  Missing/nonfinite numeric evidence stays null and cannot waive a guard.
+- A failed physical monitor adds a `DIAGNOSTIC` event with
+  `phase=response_incident`: rejection snapshot, up to four preceding MONITOR
+  snapshots/event IDs and `recovery_action_id`. Read RESTORE events on that action
+  for cleanup evidence. The bounded bundle uses the existing durable ledger,
+  including across container replacement, without a new datastore or poller.
+- After a failed action, the first verified same-policy re-entry adds
+  `phase=response_readmission`, linking failed and verified action IDs. No-write
+  backoff cancellations are skipped; another verified same-policy action stops the
+  linkage. This is observed re-admission, not a causal fix or guaranteed future
+  command tracking. Diagnostic writes use zero writer-wait and failures cannot
+  prevent cleanup or activation.
+- Native `pv_export_observation` retains the same detailed snapshot, elapsed
+  verification time, SoC-minus-cutoff, 0.1% register resolution and the exact existing
+  comparison tolerance. `settling` retains initial SoC, distinct post-write battery
+  reports, trapezoidal sampled positive charging energy, covered seconds and skipped
+  over-age gaps. Duplicate, pre-write and future reports cannot add energy. The
+  configured energy corresponding to 0.1% SoC provides scale, not proof of actual
+  SoC precision or BMS hysteresis. Integration omits the unobserved leading/trailing
+  edges and gaps; it is neither a full-window integral nor metered energy.
+
+For independent corroboration, the operator-run
+`tools/sigen_raw_diagnostic.py --host HOST --telemetry` reads Backup reserve
+**40046**, normal control-register readbacks with function **03**, and plant mode,
+grid status/power, SoC, PV/battery power, available battery power limits, capacity
+and reported cutoffs with function **04**. Signed powers use +import/-export and
++charge/-discharge. Every register has acquisition start/end timestamps; a failed
+read remains explicit without discarding the other readings. Reads are sequential,
+**not an atomic snapshot**, and are never invoked by the controller. Optional HA
+REST comparisons retain timestamps but explicitly warn about cached unchanged
+`last_reported`. Do not substitute read acquisition time for device source time.
+
+Tests: `test_battery_diagnostics.py`, `test_sigen_raw_diagnostic.py`, and the existing
+native-policy/control suites use fakes only. No independent live reading is implied.
+
+#### Verified deployment — 13 November 2026
+
+Deployed via ansible-nas, HpeNas inventory, tag `energy_optimizer`, limit
+`ansible-nas`, with an invocation-local source-directory override. Recap:
+**13 ok, 2 changed, 0 failed, 0 unreachable**. No role, inventory, watchdog or control
+threshold was changed for this release.
+
+- Runtime image:
+  `sha256:519798c51301c55801e3fbef3dcdd49aae811406f69878ab62a184a46a5f4993`.
+  Started **22:43:53.948 UTC / 23:43:53.948 CET**.
+- All **42 installed Python files** and **7 frontend assets** match the validated
+  source/build. Python manifest SHA-256:
+  `1b44e9ca391ba38d7d40c66c1118a744b23efa0632542005c56d949e05ffcb8c`;
+  frontend manifest SHA-256:
+  `e0f0b1cc3a02f03cbba96860c642ee09fa77f99a8a414b11e27ac164e45e728c`.
+  Each manifest hashes a sorted JSON mapping of package-relative file paths to
+  SHA-256 content hashes (Python: `.py`; frontend: `web/static/`).
+- Shutdown RESTORE `6a0ea0d1-f4d3-48a0-85af-b8b397887af4` verified at
+  **22:43:53.508 UTC**; startup RESTORE
+  `518630f1-bdf9-4855-95ae-65bcacb33a42` verified at **22:44:08.446 UTC**.
+- **22:45:07 UTC**: container and API healthy, `LOCAL_MSC`, lease held,
+  watchdog healthy/not stale, MQTT connected, heartbeat age **13.551 s**, no current
+  failure or lockout. Mode remains `control`, with battery control, grid charging
+  and export enabled. Backup reserve readback verifies **10%**; native cutoff
+  remains **0%**. Run `baffaaa1845d4b1fa4e6fb691ad9634b` is `ok/optimal`.
+  Public `/healthz` returned HTTP 200.
+- Local gate: **1,041 tests passed**, followed by lint, typecheck (**42 source
+  files**) and frontend build. The frontend retains the existing two high-severity
+  dependency advisories and large-chunk warning. The standalone diagnostic tool's
+  lint and mocked read-only protocol/CLI tests also pass.
+
+These observations establish installation and automatic local recovery, not
+production exercise of the new failure/ceiling diagnostics. No forced action or
+independent live Modbus read was used for deployment verification. The operator-run
+tool remains in the source checkout; it is not a new controller polling job.
+
 At a planning/slot-boundary overlap, `continuation_wait` and
 `continuation_rejected` retain the boundary, original/latest run IDs, latest status,
 start/publication times, planning flag and rejection reason. The existing action

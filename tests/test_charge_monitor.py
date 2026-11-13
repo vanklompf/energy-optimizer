@@ -151,7 +151,7 @@ async def test_monitor_uses_native_reports_for_unchanged_powers(monkeypatch):
         async def get_states(self, entities):
             return {entity: replace(
                 _state(entity, values[entity], now-dt.timedelta(hours=1)), last_reported=now,
-            ) for entity in entities}
+            ) for entity in entities if entity in values}
 
     monkeypatch.setattr("energy_optimizer.battery_loop.HaClient", Ha)
     result = await service._monitor_action(action_id, now, asyncio.Event())

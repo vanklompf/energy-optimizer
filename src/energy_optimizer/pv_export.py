@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+from dataclasses import dataclass
 
+from .battery_diagnostics import limit_entities, power_snapshot
 from .battery_reserve import reserve_observation
 from .capabilities import EffectiveCapabilities
 from .config import Settings
@@ -23,6 +25,50 @@ _POWER_ENTITIES = (
     ENTITY_BATTERY_POWER, ENTITY_CONSUMED_POWER, ENTITY_GRID_IMPORT_POWER,
     ENTITY_GRID_EXPORT_POWER, ENTITY_PV_POWER,
 )
+
+
+@dataclass
+class CeilingSettling:
+    """Bounded entry-window integration, not metered energy or a safety predicate."""
+
+    requested_at: dt.datetime
+    initial_soc_pct: float
+    last_point: tuple[dt.datetime, float] | None = None
+    sampled_charge_kwh: float = 0.0
+    covered_seconds: float = 0.0
+    distinct_reports: int = 0
+    skipped_gaps: int = 0
+
+    def observe(self, states: dict[str, HaState | None], settings: Settings,
+                now: dt.datetime) -> dict[str, object]:
+        state = states.get(ENTITY_BATTERY_POWER)
+        source = (state.last_reported or state.last_updated) if state else None
+        power = state.as_float() if state else None
+        if (source is not None and self.requested_at < source <= now
+                and (now - source).total_seconds()
+                <= settings.battery_control_max_telemetry_age_seconds
+                and power is not None and math.isfinite(power)
+                and (self.last_point is None or source > self.last_point[0])):
+            if self.last_point is not None:
+                seconds = (source - self.last_point[0]).total_seconds()
+                if seconds <= settings.battery_control_max_telemetry_age_seconds:
+                    self.sampled_charge_kwh += (
+                        max(0.0, power) + max(0.0, self.last_point[1])
+                    ) / 2 * seconds / 3600
+                    self.covered_seconds += seconds
+                else:
+                    self.skipped_gaps += 1
+            self.last_point = (source, power)
+            self.distinct_reports += 1
+        capacity = settings.battery_capacity_kwh
+        return {
+            "initial_soc_pct": self.initial_soc_pct,
+            "sampled_charge_kwh": self.sampled_charge_kwh,
+            "covered_seconds": self.covered_seconds,
+            "distinct_battery_reports": self.distinct_reports,
+            "skipped_gaps": self.skipped_gaps,
+            "configured_soc_step_energy_kwh": capacity * 0.001 if capacity else None,
+        }
 
 
 def power_report_at(states: dict[str, HaState | None]) -> dt.datetime | None:
@@ -49,7 +95,7 @@ def observation_entities(settings: Settings) -> list[str]:
         ENTITY_GRID_EXPORT_POWER, ENTITY_PV_POWER, ENTITY_SOC, ENTITY_EMS_MODE,
         settings.battery_control_remote_ems_switch_entity,
         settings.battery_control_mode_select_entity,
-        settings.battery_control_charge_cutoff_entity,
+        *limit_entities(settings),
         *([settings.battery_control_backup_soc_entity]
           if settings.battery_control_backup_soc_entity else []),
     ]
@@ -79,6 +125,9 @@ def observe(
     )
     evidence: dict[str, object] = {
         "sampled_at": now.isoformat(), "cutoff_soc_pct": cutoff, **values,
+        "snapshot": power_snapshot(states, settings, now),
+        "verification_elapsed_seconds": (now - requested_at).total_seconds()
+        if requested_at else None,
         "power_report_at": report_at.isoformat() if report_at else None,
         "source_times": {
             entity: source.isoformat()
@@ -131,6 +180,13 @@ def observe(
     grid_in = numbers["grid_import_kw"]
     grid_out = numbers["grid_export_kw"]
     ceiling = numbers["charge_cutoff_pct"]
+    evidence["ceiling_diagnostics"] = {
+        "soc_minus_cutoff_pct": soc - cutoff,
+        "register_resolution_pct": 0.1,
+        "comparison_tolerance_pct": 0.05,
+        "charging_at_displayed_ceiling": battery > settings.battery_control_deadband_kw
+        and soc >= cutoff - 0.05,
+    }
     if not 0 <= soc <= 100 or abs(ceiling - cutoff) > 0.05:
         return "pv_export_charge_ceiling_changed", evidence
     if (grid_in > capabilities.grid_import_limit_kw
