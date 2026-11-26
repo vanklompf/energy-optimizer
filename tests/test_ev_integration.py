@@ -58,6 +58,35 @@ def test_reach_minimum_before_window_opens():
     assert sum(s.ev_charge_kwh for s in result.steps[:2]) >= 1.8 - 1e-6
 
 
+@pytest.mark.parametrize(("hour", "soc"), [(6, 60), (10, 60), (10, 20)])
+def test_configured_morning_and_daytime_targets_drive_joint_planning(hour, soc):
+    settings = Settings(tz="UTC", ev_capacity_kwh=3.6, ev_charge_efficiency=1)
+    now = dt.datetime(2026, 9, 12, hour, tzinfo=dt.UTC)
+    starts = [now + dt.timedelta(hours=i) for i in range(6)]
+    req = build_ev_requirements(soc, now, starts, settings, interval_hours=[1] * 6)
+    slots = [
+        interval(i, interval_start=start.isoformat(), ev_available=True, buy_price=3,
+                 ev_readiness_active=9 <= start.hour < 18,
+                 ev_required_soon=start < req.departure_at)
+        for i, start in enumerate(starts)
+    ]
+    p = replace(joint(), ev_minimum_ac_kwh=req.minimum_ac_kwh,
+                ev_target_ac_kwh=req.target_ac_kwh, ev_efficiency=1,
+                ev_optional_value_pln_kwh=0, ev_full_value_pln_kwh=0)
+    result = optimise_modes(slots, 2, p)
+    assert result.status == "optimal"
+    commitment = ev_commitment(req, result.steps, settings, now, available=True)
+    assert commitment["shortfall_ac_kwh"] == pytest.approx(0, abs=1e-5)
+    if hour < 9:
+        assert sum(step.ev_charge_kwh for step in result.steps[:3]) == pytest.approx(
+            req.target_ac_kwh,
+        )
+    elif soc >= 50:
+        assert sum(step.ev_charge_kwh for step in result.steps) == pytest.approx(0)
+    else:
+        assert result.steps[0].ev_charge_kwh > 0
+
+
 def test_unattainable_readiness_leaves_feasible_house_plan():
     slots = [
         interval(i, ev_available=True, ev_readiness_active=True, load_energy_kwh=1, buy_price=2)
@@ -156,6 +185,8 @@ def test_local_readiness_window_and_dst(hour, active, next_day, date):
     now = dt.datetime.combine(date, dt.time(hour), ZoneInfo("Europe/Warsaw"))
     req = build_ev_requirements(20, now, [], Settings())
     assert req.readiness_active is active
+    target = 50 if active else 100
+    assert req.minimum_ac_kwh == pytest.approx(10.9 * (target - 20) / 100 / 0.9)
     local_deadline = req.departure_at.astimezone(ZoneInfo("Europe/Warsaw"))
     assert local_deadline.hour == 9
     assert local_deadline.date() == date + dt.timedelta(days=int(next_day))

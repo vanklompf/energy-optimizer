@@ -3,10 +3,13 @@ from __future__ import annotations
 import datetime as dt
 from types import SimpleNamespace
 
+import pytest
+
 from energy_optimizer.config import Settings
 from energy_optimizer.ev import (
     build_ev_requirements,
     choose_ev_slot_indices,
+    ev_commitment,
     same_day_forecast_surplus_kwh,
 )
 
@@ -20,6 +23,7 @@ def test_ev_requirements_split_minimum_departure_and_full_target() -> None:
         ev_charge_power_kw=1.8,
         ev_charge_efficiency=0.90,
         ev_minimum_target_soc_pct=75,
+        ev_morning_target_soc_pct=75,
         ev_departure_hour=7,
     )
     now = dt.datetime(2026, 8, 2, 18, 0, tzinfo=dt.UTC)  # 20:00 Warsaw
@@ -53,6 +57,7 @@ def test_ev_requirements_report_departure_shortfall_and_use_every_available_slot
         ev_charge_power_kw=1.8,
         ev_charge_efficiency=0.90,
         ev_minimum_target_soc_pct=50,
+        ev_morning_target_soc_pct=50,
         ev_departure_hour=9,
     )
     now = dt.datetime(2026, 8, 3, 6, 30, tzinfo=dt.UTC)  # 08:30 Warsaw
@@ -69,6 +74,7 @@ def test_ev_requirements_report_full_shortfall_when_no_slots_are_actionable() ->
     settings = Settings(
         db=":memory:",
         ev_minimum_target_soc_pct=50,
+        ev_morning_target_soc_pct=50,
     )
     now = dt.datetime(2026, 8, 3, 5, 0, tzinfo=dt.UTC)
 
@@ -87,6 +93,7 @@ def test_forecast_surplus_caps_only_opportunistic_slots() -> None:
         ev_charge_power_kw=1.8,
         ev_charge_efficiency=0.9,
         ev_minimum_target_soc_pct=50,
+        ev_morning_target_soc_pct=50,
     )
     now = dt.datetime(2026, 8, 3, 5, 0, tzinfo=dt.UTC)
     starts = [now + dt.timedelta(minutes=15 * i) for i in range(96)]
@@ -104,7 +111,7 @@ def test_forecast_surplus_caps_only_opportunistic_slots() -> None:
 
 
 def test_expensive_window_cap_can_disable_opportunistic_slots() -> None:
-    settings = Settings(db=":memory:", step_minutes=15)
+    settings = Settings(db=":memory:", step_minutes=15, ev_morning_target_soc_pct=50)
     now = dt.datetime(2026, 8, 3, 5, 0, tzinfo=dt.UTC)
     starts = [now + dt.timedelta(minutes=15 * i) for i in range(24)]
 
@@ -129,6 +136,7 @@ def test_guaranteed_minimum_is_not_reduced_by_missing_forecast_surplus() -> None
         ev_charge_power_kw=1.8,
         ev_charge_efficiency=0.9,
         ev_minimum_target_soc_pct=50,
+        ev_morning_target_soc_pct=50,
     )
     now = dt.datetime(2026, 8, 3, 4, 45, tzinfo=dt.UTC)
     starts = [now + dt.timedelta(minutes=15 * i) for i in range(96)]
@@ -143,6 +151,40 @@ def test_guaranteed_minimum_is_not_reduced_by_missing_forecast_surplus() -> None
 
     assert req.minimum_slots == 9
     assert req.target_slots == 9
+
+
+@pytest.mark.parametrize(
+    ("local_hour", "local_minute", "target", "active", "deadline_day"),
+    [(8, 59, 100, False, 3), (9, 0, 50, True, 3), (17, 59, 50, True, 3),
+     (18, 0, 100, False, 4), (23, 0, 100, False, 4), (0, 0, 100, False, 3)],
+)
+def test_separate_morning_target_and_daytime_minimum(
+    local_hour, local_minute, target, active, deadline_day,
+) -> None:
+    from zoneinfo import ZoneInfo
+
+    settings = Settings(db=":memory:", tz="Europe/Warsaw")
+    now = dt.datetime(2026, 8, 3, local_hour, local_minute, tzinfo=ZoneInfo(settings.tz))
+    starts = [now + dt.timedelta(minutes=15 * i) for i in range(96)]
+    req = build_ev_requirements(60, now, starts, settings)
+    expected = settings.ev_capacity_kwh * max(target - 60, 0) / 100 / settings.ev_charge_efficiency
+
+    assert req.minimum_ac_kwh == pytest.approx(expected)
+    assert req.readiness_active is active
+    assert req.departure_at.astimezone(ZoneInfo(settings.tz)).day == deadline_day
+    commitment = ev_commitment(req, [], settings, now, available=True)
+    assert commitment["minimum_target_soc_pct"] == target
+    assert commitment["ready_now"] is active
+
+
+def test_morning_target_is_independent_of_full_optional_target() -> None:
+    settings = Settings(db=":memory:", tz="UTC", ev_morning_target_soc_pct=80)
+    now = dt.datetime(2026, 8, 3, 0, tzinfo=dt.UTC)
+    starts = [now + dt.timedelta(minutes=15 * i) for i in range(96)]
+    req = build_ev_requirements(60, now, starts, settings)
+
+    assert req.minimum_ac_kwh == pytest.approx(0.2 * settings.ev_capacity_kwh / 0.9)
+    assert req.target_ac_kwh == pytest.approx(0.4 * settings.ev_capacity_kwh / 0.9)
 
 
 def test_same_day_forecast_surplus_is_conservative_and_excludes_tomorrow() -> None:

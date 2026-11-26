@@ -21,6 +21,7 @@ from energy_optimizer.store import (
     Telemetry,
 )
 from energy_optimizer.web import create_app
+from energy_optimizer.web.serializers import _ev_control_dict
 
 
 @pytest.fixture
@@ -76,6 +77,15 @@ def test_spa_path_containment(
     assert response.text == body
 
 
+@pytest.mark.parametrize(("hour", "target"), [(8, 85), (9, 40), (17, 40), (18, 85)])
+def test_ev_status_exposes_separate_targets_and_current_readiness(hour, target) -> None:
+    settings = Settings(tz="UTC", ev_morning_target_soc_pct=85, ev_minimum_target_soc_pct=40)
+    control = _ev_control_dict(None, settings, now=dt.datetime(2026, 8, 3, hour, tzinfo=dt.UTC))
+    assert control["morning_target_soc_pct"] == 85
+    assert control["minimum_target_soc_pct"] == 40
+    assert control["readiness_target_soc_pct"] == target
+
+
 def test_status_empty(client: TestClient) -> None:
     resp = client.get("/api/status")
     assert resp.status_code == 200
@@ -91,6 +101,8 @@ def test_status_empty(client: TestClient) -> None:
     assert body["ev_control"]["opportunistic_grid_allowed"] is True
     assert body["ev_control"]["readiness_start_hour"] == 9
     assert body["ev_control"]["readiness_end_hour"] == 18
+    assert body["ev_control"]["morning_target_soc_pct"] == 100
+    assert body["ev_control"]["minimum_target_soc_pct"] == 50
     assert body["ev_control"]["forecast_surplus_factor"] == 0.8
     assert body["ev_control"]["battery_reserve_pct"] == 15.0
     assert body["ev_control"]["battery_hard_floor_pct"] == 0.0

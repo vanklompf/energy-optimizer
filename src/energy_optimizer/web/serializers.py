@@ -6,7 +6,7 @@ import datetime as dt
 import json
 
 from ..config import Settings
-from ..ev import EV_FULL_TARGET_SOC_PCT
+from ..ev import EV_FULL_TARGET_SOC_PCT, ev_readiness_target_soc_pct
 from ..store import (
     EvControlStatus,
     EvTelemetry,
@@ -43,6 +43,7 @@ def _ev_dict(ev: EvTelemetry | None, settings: Settings, now: dt.datetime) -> di
 def _ev_control_dict(
     control: EvControlStatus | None, settings: Settings, *, override_active: bool = False,
     commitment: dict | None = None,
+    now: dt.datetime,
 ) -> dict:
     return {
         "enabled": settings.ev_control_enabled,
@@ -50,6 +51,8 @@ def _ev_control_dict(
         "override_active": override_active,
         "effective_target_soc_pct": EV_FULL_TARGET_SOC_PCT,
         "minimum_target_soc_pct": settings.ev_minimum_target_soc_pct,
+        "morning_target_soc_pct": settings.ev_morning_target_soc_pct,
+        "readiness_target_soc_pct": ev_readiness_target_soc_pct(now, settings),
         "departure_hour": settings.ev_departure_hour,
         "readiness_start_hour": settings.ev_readiness_start_hour,
         "readiness_end_hour": settings.ev_readiness_end_hour,
@@ -67,7 +70,8 @@ def _ev_control_dict(
         "battery_hard_floor_pct": 0.0,
         "battery_full_target_pct": settings.ev_battery_full_soc_pct,
         "policy_explanation": (
-            "Readiness takes priority during the daily window, including urgent recovery "
+            "The morning target is due when the daily window opens; the daytime minimum "
+            "takes priority during the window, including urgent recovery "
             "after returning below the minimum. Charging toward 100% uses PV, reasonably "
             "priced grid energy, or stored house-battery energy above reserve when its "
             "readiness value exceeds the whole-site cost. The house battery need not "

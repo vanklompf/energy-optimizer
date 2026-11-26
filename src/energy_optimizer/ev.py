@@ -15,6 +15,14 @@ from .safety import SafetyReport
 EV_FULL_TARGET_SOC_PCT = 100.0
 
 
+def ev_readiness_target_soc_pct(now: dt.datetime, settings: Settings) -> float:
+    """Use the daytime floor while open, otherwise prepare for the morning target."""
+    local = (now if now.tzinfo else now.replace(tzinfo=dt.UTC)).astimezone(ZoneInfo(settings.tz))
+    if settings.ev_readiness_start_hour <= local.hour < settings.ev_readiness_end_hour:
+        return settings.ev_minimum_target_soc_pct
+    return settings.ev_morning_target_soc_pct
+
+
 @dataclass(frozen=True, slots=True)
 class EvRequirements:
     departure_at: dt.datetime
@@ -138,9 +146,9 @@ def build_ev_requirements(
 ) -> EvRequirements:
     """Convert vehicle SoC targets into fixed-power charging slots.
 
-    The minimum target is due by the next configured departure hour. The full target
-    may use any remaining interval in the rolling horizon, allowing the optimiser to
-    prefer forecast solar or the least expensive grid hours.
+    Outside the readiness window, the morning target is due at the next opening.
+    During the window, recover the daytime minimum. Additional charging toward full
+    may use remaining intervals, preferring forecast solar or inexpensive grid hours.
     """
     if now.tzinfo is None:
         now = now.replace(tzinfo=dt.UTC)
@@ -175,7 +183,8 @@ def build_ev_requirements(
         if start < departure_at
     ) / settings.step_hours + 1e-12)
     target_required = slots_for(EV_FULL_TARGET_SOC_PCT)
-    minimum_required = slots_for(settings.ev_minimum_target_soc_pct)
+    minimum_target = ev_readiness_target_soc_pct(now, settings)
+    minimum_required = slots_for(minimum_target)
     guaranteed_slots = min(minimum_required, available_soon)
     if forecast_surplus_kwh is None:
         target_slots = min(target_required, available)
@@ -192,7 +201,7 @@ def build_ev_requirements(
         minimum_shortfall_slots=max(0, minimum_required - available_soon),
         target_shortfall_slots=max(0, target_required - target_slots),
         minimum_ac_kwh=(
-            settings.ev_capacity_kwh * max(settings.ev_minimum_target_soc_pct - bounded_soc, 0)
+            settings.ev_capacity_kwh * max(minimum_target - bounded_soc, 0)
             / 100 / settings.ev_charge_efficiency
         ),
         target_ac_kwh=(
@@ -200,7 +209,7 @@ def build_ev_requirements(
         ),
         optional_lower_band_ac_kwh=(
             settings.ev_capacity_kwh
-            * max(80 - max(bounded_soc, settings.ev_minimum_target_soc_pct), 0)
+            * max(80 - max(bounded_soc, minimum_target), 0)
             / 100 / settings.ev_charge_efficiency
         ),
         readiness_active=readiness_active,
@@ -289,7 +298,12 @@ def ev_commitment(
         "window_start_hour": settings.ev_readiness_start_hour,
         "window_end_hour": settings.ev_readiness_end_hour,
         "timezone": settings.tz,
-        "minimum_target_soc_pct": settings.ev_minimum_target_soc_pct,
+        "minimum_target_soc_pct": (
+            settings.ev_minimum_target_soc_pct if requirements.readiness_active
+            else settings.ev_morning_target_soc_pct
+        ),
+        "morning_target_soc_pct": settings.ev_morning_target_soc_pct,
+        "daytime_minimum_soc_pct": settings.ev_minimum_target_soc_pct,
         "deadline": requirements.departure_at.isoformat(),
         "window_end": window_end.isoformat(),
         "ready_at": ready_at.isoformat() if ready_at else None,

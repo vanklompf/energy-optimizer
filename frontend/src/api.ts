@@ -237,6 +237,8 @@ export interface EvControl {
   enabled: boolean;
   target_soc_pct: number;
   minimum_target_soc_pct: number;
+  morning_target_soc_pct: number;
+  readiness_target_soc_pct: number;
   departure_hour: number;
   readiness_start_hour: number;
   readiness_end_hour: number;

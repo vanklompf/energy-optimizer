@@ -108,10 +108,12 @@ All settings use the `EO_` env prefix (see `.env.example`). Required for real us
 `EO_HA_TOKEN`, `EO_PSTRYK_API_KEY`, MQTT credentials, PV planes, and site/inverter limits.
 
 EV control (`EO_EV_CONTROL_ENABLED`) is off by default. When enabled and the vehicle
-is freshly observed connected, planning targets
-`EO_EV_MINIMUM_TARGET_SOC_PCT` (50% by default) throughout the local readiness window
-`EO_EV_READINESS_START_HOUR=9` to `EO_EV_READINESS_END_HOUR=18`, exposing shortfalls
-when infeasible. Optional charging toward 100% may use solar or economical grid energy.
+is freshly observed connected, planning targets `EO_EV_MORNING_TARGET_SOC_PCT`
+(100% by default) by `EO_EV_READINESS_START_HOUR=9` in local time. During the readiness
+window, from 09:00 to `EO_EV_READINESS_END_HOUR=18`, it recovers only
+`EO_EV_MINIMUM_TARGET_SOC_PCT` (50% by default). After closing, it prepares for the
+next morning. Infeasible targets expose shortfalls. Optional charging toward 100%
+may use solar or economical grid energy.
 `EO_EV_CHARGE_TO_100_ENTITY` requests immediate full charge when ON.
 
 While unplugged or with automatic EV control disabled, EV readiness remains diagnostic;

@@ -163,15 +163,16 @@ export default function NowView() {
             {ec && (
               <>
                 <p className="muted">
-                  {ev?.soc_pct != null && !ev.stale && ev.age_seconds <= ev.max_age_seconds && ev.soc_pct >= ec.minimum_target_soc_pct
+                  {ev?.soc_pct != null && !ev.stale && ev.age_seconds <= ev.max_age_seconds && ev.soc_pct >= ec.readiness_target_soc_pct
                     ? "Readiness target met"
                     : ec.commitment?.ready_at ? `${ec.commitment.expected_connection_at ? "Conditionally ready" : "Expected ready"} ${dateTime(ec.commitment.ready_at)}`
-                    : `Readiness target ${fmt(ec.minimum_target_soc_pct, 0)}%`}
+                    : `Readiness target ${fmt(ec.readiness_target_soc_pct, 0)}%`}
                 </p>
                 <details>
                   <summary>Charging details</summary>
                   <dl>
-                    <div><dt>Minimum target</dt><dd>{fmt(ec.minimum_target_soc_pct, 0)}%</dd></div>
+                    <div><dt>Morning target</dt><dd>{fmt(ec.morning_target_soc_pct, 0)}% by {String(ec.readiness_start_hour).padStart(2, "0")}:00</dd></div>
+                    <div><dt>Daytime minimum</dt><dd>{fmt(ec.minimum_target_soc_pct, 0)}%</dd></div>
                     <div>
                       <dt>Readiness window</dt>
                       <dd>

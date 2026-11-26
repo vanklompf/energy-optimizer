@@ -199,6 +199,7 @@ class Settings(BaseSettings):
     ev_capacity_kwh: float = 10.9
     ev_charge_power_kw: float = 1.8
     ev_charge_efficiency: float = 0.90
+    ev_morning_target_soc_pct: float = Field(default=100.0, ge=0, le=100, allow_inf_nan=False)
     ev_minimum_target_soc_pct: float = 50.0
     ev_departure_hour: int = 9
     ev_readiness_start_hour: int = Field(default=9, ge=0, le=23)

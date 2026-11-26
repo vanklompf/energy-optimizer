@@ -92,6 +92,7 @@ def test_ev_control_settings_have_safe_homelab_defaults() -> None:
     assert s.ev_capacity_kwh == 10.9
     assert s.ev_charge_power_kw == 1.8
     assert s.ev_minimum_target_soc_pct == 50.0
+    assert s.ev_morning_target_soc_pct == 100.0
     assert s.ev_departure_hour == 9
     assert s.ev_min_on_minutes == 5
     assert s.ev_min_off_minutes == 5
@@ -102,6 +103,20 @@ def test_ev_control_settings_have_safe_homelab_defaults() -> None:
     assert s.ev_relay_verify_timeout_seconds == 30.0
     assert s.ev_relay_failure_backoff_minutes == 30
     assert s.ev_forecast_surplus_factor == 0.8
+
+
+@pytest.mark.parametrize("target", [-1, 101, float("nan"), float("inf")])
+def test_morning_ev_target_rejects_invalid_percentages(target) -> None:
+    with pytest.raises(ValueError, match="ev_morning_target_soc_pct"):
+        Settings(_env_file=None, ev_morning_target_soc_pct=target)
+
+
+def test_ev_targets_are_independently_configurable_from_environment(monkeypatch) -> None:
+    monkeypatch.setenv("EO_EV_MORNING_TARGET_SOC_PCT", "85")
+    monkeypatch.setenv("EO_EV_MINIMUM_TARGET_SOC_PCT", "40")
+    settings = Settings(_env_file=None)
+    assert settings.ev_morning_target_soc_pct == 85
+    assert settings.ev_minimum_target_soc_pct == 40
 
 
 def test_battery_control_defaults_are_non_actuating() -> None:

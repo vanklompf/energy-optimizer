@@ -37,6 +37,7 @@ from .ev import (
     apply_ev_shortfall_warning,
     build_ev_requirements,
     ev_commitment,
+    ev_readiness_target_soc_pct,
 )
 from .ev_control import (
     EvControlDecision,
@@ -505,7 +506,8 @@ class Service(BatteryMixin, PlanningMixin):
         return (
             available, ev.fault, self.ev_charge_to_100_active,
             int(ev.soc_pct // 5) if ev.soc_pct is not None else None,
-            ev.soc_pct is not None and ev.soc_pct >= self.settings.ev_minimum_target_soc_pct,
+            ev.soc_pct is not None
+            and ev.soc_pct >= ev_readiness_target_soc_pct(now, self.settings),
             local.date(),
             self.settings.ev_readiness_start_hour <= local.hour
             < self.settings.ev_readiness_end_hour,

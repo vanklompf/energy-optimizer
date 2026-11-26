@@ -284,9 +284,10 @@ by themselves actuate the inverter; that still needs `EO_MODE=control` and
 `battery_control_enabled`.
 
 **EV**: maintain `ev_minimum_target_soc_pct` readiness during the daily local-time
-window (`ev_readiness_start_hour=9`, `ev_readiness_end_hour=18`). Reach the minimum
-before opening, and recover at the earliest feasible planning intervals after a
-return below target during the window. After closing, prepare for next morning.
+window (`ev_readiness_start_hour=9`, `ev_readiness_end_hour=18`), defaulting to 50%.
+Before opening, reach the separate `ev_morning_target_soc_pct` (100% by default).
+Recover the daytime minimum at the earliest feasible planning intervals after a
+return below it during the window. After closing, prepare for next morning's target.
 The first solve minimizes readiness deficit; the second preserves that optimum
 and trades charging toward 100% against whole-site cost. PV, grid and stationary
 battery energy above reserve are all eligible. The default value is 1.00 PLN/kWh

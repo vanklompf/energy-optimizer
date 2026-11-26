@@ -347,6 +347,7 @@ async def get_status(request: Request) -> dict:
             ev_control,
             settings,
             override_active=request.app.state.service.ev_charge_to_100_active,
+            now=now,
             commitment=(
                 json.loads(last_run.safety or "{}").get("ev_commitment") if last_run else None
             ),
