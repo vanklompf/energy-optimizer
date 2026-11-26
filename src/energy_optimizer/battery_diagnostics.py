@@ -10,6 +10,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from .action_store import record_diagnostic
+from .capabilities import EffectiveCapabilities
 from .config import Settings
 from .ha_client import (
     ENTITY_BATTERY_POWER,
@@ -20,7 +21,7 @@ from .ha_client import (
     ENTITY_SOC,
     HaState,
 )
-from .store import BatteryActionRow, BatteryCommandEvent
+from .store import BatteryActionRow, BatteryCommandEvent, Forecast, Telemetry
 
 
 def limit_entities(settings: Settings) -> list[str]:
@@ -74,6 +75,81 @@ def power_snapshot(
             } for entity, state in states.items()
         },
     }
+
+
+def pv_first_charge_observation(
+    snapshot: dict[str, object], settings: Settings, requested_kw: float,
+) -> dict[str, object]:
+    """Model-labelled aggregate evidence, not source attribution or curtailed PV."""
+    def number(name: str) -> float | None:
+        value = snapshot.get(name)
+        return float(value) if isinstance(value, (int, float)) and math.isfinite(value) else None
+
+    battery, load, pv, grid_in, grid_out = (
+        number(name) for name in (
+            "battery_power_kw", "load_kw", "pv_power_kw", "grid_import_kw", "grid_export_kw",
+        )
+    )
+    eta = settings.eta_charge
+    charge_input = battery / eta if battery is not None and battery >= 0 and eta > 0 else None
+    without_pv = load + charge_input if load is not None and charge_input is not None else None
+    expected_net = without_pv - pv if without_pv is not None and pv is not None else None
+    measured_net = grid_in - grid_out if grid_in is not None and grid_out is not None else None
+    return {
+        "version": 1, "eta_charge_assumption": eta,
+        "modeled_charge_input_kw": charge_input,
+        "modeled_grid_without_pv_kw": without_pv,
+        "modeled_net_grid_kw": expected_net,
+        "measured_net_grid_kw": measured_net,
+        "modeled_balance_residual_kw": measured_net - expected_net
+        if measured_net is not None and expected_net is not None else None,
+        "battery_tracking_error_kw": battery - requested_kw if battery is not None else None,
+        "pv_exceeds_requested_charge_input": pv >= requested_kw / eta
+        if pv is not None and eta > 0 else None,
+    }
+
+
+def record_pv_first_charge_context(
+    session: Session, action_id: str, settings: Settings,
+    capabilities: EffectiveCapabilities, now: dt.datetime,
+) -> None:
+    """Freeze bounded pre-entry references before short-lived forecasts expire.
+
+    Forecasts are hourly energy estimates, never proof of available/curtailed PV.
+    Collector samples have acquisition times, not independent device source times.
+    """
+    action = session.get(BatteryActionRow, action_id)
+    if action is None:
+        return
+    hour = action.interval_start.replace(minute=0, second=0, microsecond=0)
+    forecasts = list(session.scalars(select(Forecast).where(
+        Forecast.run_id == action.source_run_id, Forecast.interval_start == hour,
+        Forecast.kind.in_(["pv", "pv_raw", "load"]),
+    )))
+    reference = list(session.scalars(select(Telemetry).where(
+        Telemetry.ts <= now, Telemetry.ts >= now - dt.timedelta(minutes=5),
+    ).order_by(Telemetry.ts.desc()).limit(5)))
+    record_diagnostic(session, action_id, {
+        "phase": "pv_first_charge_context", "version": 1,
+        "captured_at": now.isoformat(), "source_run_id": action.source_run_id,
+        "requested_power_kw": action.requested_power_kw,
+        "eta_charge_assumption": settings.eta_charge,
+        "limits": capabilities.as_dict(),
+        "hourly_forecasts": [
+            {"kind": row.kind,
+             "interval_start": row.interval_start.replace(tzinfo=dt.UTC).isoformat(),
+             "energy_kwh": row.value, "confidence": row.confidence}
+            for row in forecasts
+        ],
+        "preceding_telemetry": [{"ts": row.ts.replace(tzinfo=dt.UTC).isoformat(),
+                                 "pv_kw": row.pv_kw, "load_kw": row.load_kw,
+                                 "batt_charge_kw": row.batt_charge_kw,
+                                 "batt_discharge_kw": row.batt_discharge_kw,
+                                 "grid_import_kw": row.grid_import_kw,
+                                 "grid_export_kw": row.grid_export_kw,
+                                 "soc_pct": row.soc_pct, "ems_mode": row.ems_mode,
+                                 "stale": row.stale} for row in reversed(reference)],
+    })
 
 
 def record_response_incident(

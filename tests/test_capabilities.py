@@ -111,6 +111,40 @@ def test_charge_command_keeps_house_demand_outside_inverter_headroom() -> None:
     ) == pytest.approx(5.4)
 
 
+@pytest.mark.parametrize("pv_kw", [0.0, 0.5, 3.0])
+@pytest.mark.parametrize("load_kw", [0.3, 10.0, 14.0])
+def test_pv_first_rollout_ceiling_reserves_complete_solar_loss(pv_kw, load_kw) -> None:
+    eta = 0.9 ** 0.5
+    resolution = resolve_capabilities(
+        _equipment(), battery_capacity_kwh=None, battery_max_charge_kw=4.5,
+        battery_max_discharge_kw=None, inverter_ac_limit_kw=6.6,
+        site_import_limit_kw=14.0, site_export_limit_kw=5.5,
+    )
+    assert resolution.effective is not None
+    assert resolution.effective.battery_max_charge_kw == 4.5
+    command = charge_command_limit_kw(
+        8.8, resolution.effective, house_demand_kw=load_kw,
+        pv_power_kw=pv_kw, eta_charge=eta,
+    )
+    assert command <= 4.5
+    assert command / eta < 4.744
+    assert command / eta + load_kw <= 14.0
+
+
+@pytest.mark.parametrize("pv_kw", [0, 0.01, 0.011, 2])
+def test_pv_does_not_reduce_normal_charge_ceiling(pv_kw):
+    caps = EffectiveCapabilities(18.08, 8.8, 9.6, 6.6, 14, 5.5)
+    assert charge_command_limit_kw(
+        8.8, caps, house_demand_kw=0.3, pv_power_kw=pv_kw,
+        eta_charge=0.9 ** 0.5,
+    ) == pytest.approx(6.261)
+    # Solar does not waive headroom reserved for complete loss of PV.
+    assert charge_command_limit_kw(
+        8.8, caps, house_demand_kw=13, pv_power_kw=pv_kw,
+        eta_charge=0.9 ** 0.5,
+    ) <= 0.9 ** 0.5
+
+
 @pytest.mark.parametrize("pv_kw,load_kw,expected", [
     (5.349, 0.225, 0.723),
     (6.5, 0.225, 0.0),

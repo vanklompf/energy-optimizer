@@ -4,6 +4,7 @@ import json
 from dataclasses import replace
 
 import pytest
+from sqlalchemy import select
 
 from energy_optimizer.action_domain import ActionKind
 from energy_optimizer.ha_client import (
@@ -15,7 +16,7 @@ from energy_optimizer.ha_client import (
     ENTITY_PV_POWER,
     ENTITY_SOC,
 )
-from energy_optimizer.store import BatteryActionRow
+from energy_optimizer.store import BatteryActionRow, BatteryCommandEvent
 from test_battery_control_loop import _seed_active_action, _service, _settings, _state
 
 
@@ -117,6 +118,23 @@ async def test_monitor_accepts_only_exact_persisted_pv_first(monkeypatch):
     monkeypatch.setattr(service, "_restore_action", restore)
     await service._resume_action(action_id, now, asyncio.Event())
     assert restored == []
+    with service.store.session() as session:
+        event = session.scalar(select(BatteryCommandEvent).where(
+            BatteryCommandEvent.action_id == action_id, BatteryCommandEvent.phase == "MONITOR",
+        ).order_by(BatteryCommandEvent.created_at.desc()))
+        snapshot = json.loads(event.physical_json)["snapshot"]
+        assert snapshot["pv_first_charge"]["modeled_balance_residual_kw"] == pytest.approx(0)
+    # Mixed-source operation retains the normal higher target, not a 4.5 kW cap.
+    with service.store.session() as session:
+        session.get(BatteryActionRow, action_id).requested_power_kw = 6
+    values[ENTITY_BATTERY_POWER] = "6"
+    values[ENTITY_GRID_IMPORT_POWER] = str(6 / s.eta_charge)
+    await service._monitor_action(action_id, now, asyncio.Event())
+    assert restored == []
+    with service.store.session() as session:
+        session.get(BatteryActionRow, action_id).requested_power_kw = 2
+    values[ENTITY_BATTERY_POWER] = "2"
+    values[ENTITY_GRID_IMPORT_POWER] = str(2 / s.eta_charge)
     values[s.battery_control_mode_select_entity] = "Command Charging (Grid First)"
     await service._monitor_action(action_id, now, asyncio.Event())
     assert restored[-1][2] == "controller_state_changed"
@@ -130,6 +148,21 @@ async def test_monitor_accepts_only_exact_persisted_pv_first(monkeypatch):
     stale_entity = ENTITY_GRID_IMPORT_POWER
     await service._monitor_action(action_id, now, asyncio.Event())
     assert restored[-1][2] == "charge_sources_stale_or_missing"
+
+    # Read-only diagnostics must not become a new control gate.
+    stale_entity = None
+    values[ENTITY_PV_POWER] = "1"
+    values[ENTITY_GRID_IMPORT_POWER] = str(2 / s.eta_charge)
+
+    def broken_observation(*args):
+        raise RuntimeError("diagnostic unavailable")
+
+    restored.clear()
+    monkeypatch.setattr(
+        "energy_optimizer.battery_loop.pv_first_charge_observation", broken_observation,
+    )
+    await service._monitor_action(action_id, now, asyncio.Event())
+    assert restored == []
 
 
 async def test_monitor_uses_native_reports_for_unchanged_powers(monkeypatch):

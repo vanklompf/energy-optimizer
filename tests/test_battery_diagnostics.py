@@ -4,18 +4,20 @@ import json
 from contextlib import contextmanager
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from energy_optimizer.action_domain import ActionKind
 from energy_optimizer.action_store import record_outcome
 from energy_optimizer.battery_diagnostics import (
     power_snapshot,
+    pv_first_charge_observation,
+    record_pv_first_charge_context,
     record_response_incident,
     record_response_readmission,
 )
 from energy_optimizer.ha_client import ENTITY_BATTERY_POWER, ENTITY_EMS_MODE
 from energy_optimizer.pv_export import CeilingSettling, observe
-from energy_optimizer.store import BatteryActionRow, BatteryCommandEvent, Store
+from energy_optimizer.store import BatteryActionRow, BatteryCommandEvent, Forecast, Store, Telemetry
 from test_battery_control_loop import _seed_active_action, _service, _state
 from test_pv_export import states
 
@@ -70,6 +72,75 @@ def test_snapshot_missing_and_nonfinite_values_remain_unknown():
     assert snapshot["battery_power_kw"] is None
     assert snapshot["charge_limit_kw"] is None
     assert snapshot["raw_power_balance_residual_kw"] is None
+
+
+def test_pv_first_diagnostics_distinguish_grid_replacement_from_charge_taper():
+    s = _service().settings
+
+    def sample(pv, battery=6):
+        snapshot = {"pv_power_kw": pv, "load_kw": 1, "battery_power_kw": battery,
+                    "grid_import_kw": 1 + battery / s.eta_charge - pv, "grid_export_kw": 0}
+        return pv_first_charge_observation(snapshot, s, 6)
+
+    dark, solar, taper = sample(0), sample(2), sample(2, 4)
+    assert dark["measured_net_grid_kw"] - solar["measured_net_grid_kw"] == pytest.approx(2)
+    assert solar["battery_tracking_error_kw"] == 0
+    assert solar["modeled_balance_residual_kw"] == pytest.approx(0)
+    assert taper["battery_tracking_error_kw"] == -2
+    assert solar["eta_charge_assumption"] == s.eta_charge
+    assert "curtailed_pv_kw" not in solar
+
+
+@pytest.mark.parametrize("value", [None, float("nan"), float("inf"), "unavailable"])
+def test_pv_first_diagnostics_do_not_fill_missing_source_values(value):
+    result = pv_first_charge_observation(
+        {"pv_power_kw": value, "grid_import_kw": 2, "grid_export_kw": 0,
+         "battery_power_kw": value, "load_kw": 1}, _service().settings, 6,
+    )
+    assert result["modeled_net_grid_kw"] is None
+    assert result["modeled_balance_residual_kw"] is None
+    assert result["battery_tracking_error_kw"] is None
+    assert result["pv_exceeds_requested_charge_input"] is None
+
+
+def test_pv_first_context_survives_forecast_expiry_and_store_reopen(tmp_path):
+    service = _service()
+    path = str(tmp_path / "charge-audit.sqlite")
+    service.store = Store(path)
+    service.store.create_all()
+    now = dt.datetime(2026, 11, 26, 12, 5, tzinfo=dt.UTC)
+    action_id = _seed_active_action(service, now, kind=ActionKind.GRID_CHARGE)
+    with service.store.session() as session:
+        for index in range(-1, 8):
+            session.add(Telemetry(
+                ts=now-dt.timedelta(minutes=index), pv_kw=index, load_kw=0.3,
+                batt_charge_kw=0.1, batt_discharge_kw=0, grid_import_kw=0,
+                grid_export_kw=0, soc_pct=40, ems_mode="Maximum Self Consumption",
+                stale=index == 0,
+            ))
+        for kind in ["pv", "pv_raw", "load"]:
+            session.add(Forecast(run_id="run-1", interval_start=now.replace(minute=0),
+                                 kind=kind, value=2, confidence="ok"))
+    with service.store.diagnostic_session() as session:
+        record_pv_first_charge_context(
+            session, action_id, service.settings, service.effective_capabilities, now,
+        )
+    with service.store.session() as session:
+        session.execute(delete(Forecast))
+        session.execute(delete(Telemetry))
+    service.store.engine.dispose()
+    reopened = Store(path)
+    with reopened.session() as session:
+        event = session.scalar(select(BatteryCommandEvent).where(
+            BatteryCommandEvent.action_id == action_id, BatteryCommandEvent.phase == "DIAGNOSTIC",
+        ))
+        context = json.loads(event.physical_json)
+        assert context["phase"] == "pv_first_charge_context"
+        assert context["limits"]["battery_max_charge_kw"] == 8.8
+        assert len(context["hourly_forecasts"]) == 3
+        assert len(context["preceding_telemetry"]) == 5
+        assert [row["pv_kw"] for row in context["preceding_telemetry"]] == [4, 3, 2, 1, 0]
+        assert context["preceding_telemetry"][-1]["stale"] is True
 
 
 @pytest.mark.parametrize("offset,power", [(-1, "0.2"), (1, "nan"), (1000, "0.2")])

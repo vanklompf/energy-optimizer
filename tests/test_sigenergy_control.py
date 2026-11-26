@@ -307,6 +307,31 @@ async def test_charge_region_rechecked_after_live_power_clamp(monkeypatch):
     assert ha.calls == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pv_kw", [0, 1, 3])
+async def test_final_charge_write_keeps_normal_limit_with_pv(monkeypatch, pv_kw):
+    expected = 6.261
+    s = _settings(battery_control_charge_strategy="pv_first",
+                  battery_control_pv_first_verified=True,
+                  battery_control_pv_first_night_verified=True,
+                  inverter_limit_kw=6.6)
+    ha = _armed_ha(s)
+    c = _controller(ha, FakePhysical([_phys(0, load_kw=0.3, pv_kw=pv_kw)]), s)
+
+    async def verify(*args, **kwargs):
+        assert kwargs["commanded_charge_limit_kw"] == pytest.approx(expected)
+        return True, None
+
+    monkeypatch.setattr(c, "_verify_charge_command", verify)
+    result = await c._command_charge(
+        replace(_intent(power=8), charge_mode="Command Charging (PV First)"),
+        "test", 0, cancel_event=None,
+    )
+    assert result.control.commanded_power_kw == pytest.approx(expected)
+    assert any(call[2].get("entity_id") == s.battery_control_charge_limit_entity
+               and call[2].get("value") == pytest.approx(expected) for call in ha.calls)
+
+
 @pytest.mark.parametrize("pv,grid,expected", [
     (1, 6, "charge_source_inconsistent"), (3.12, 0, "solar_now_sufficient"),
 ])

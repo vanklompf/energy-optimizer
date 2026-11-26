@@ -2,6 +2,8 @@
 
 import datetime as dt
 
+import pytest
+
 from energy_optimizer.config import Settings
 
 
@@ -76,3 +78,19 @@ def test_charge_source_consistency_and_native_solar_exit():
         == "charge_source_inconsistent"
     )
     assert charge_observation_reason(**common, pv_kw=1, grid_import_kw=2 / s.eta_charge) is None
+
+
+@pytest.mark.parametrize("pv_kw", [0, 1, 3])
+def test_pv_increase_can_replace_grid_without_reducing_charge_target(pv_kw):
+    from energy_optimizer.charge_strategy import charge_observation_reason
+
+    s = Settings(_env_file=None, battery_control_charge_strategy="pv_first")
+    common = dict(settings=s, requested_kw=6, battery_kw=6, load_kw=1,
+                  grid_export_kw=0, site_limit_kw=14)
+    assert charge_observation_reason(
+        **common, pv_kw=pv_kw, grid_import_kw=1 + 6 / s.eta_charge - pv_kw,
+    ) is None
+    # A real physical fault still rejects the command.
+    assert charge_observation_reason(
+        **{**common, "battery_kw": -1}, pv_kw=1, grid_import_kw=6 / s.eta_charge,
+    ) == "charge_power_outside_bound"

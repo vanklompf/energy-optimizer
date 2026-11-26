@@ -160,6 +160,14 @@ persisted without creating a second action for the interval. Forecasts remain
 interval averages, not instantaneous command limits; live headroom is checked at
 entry even in the first planning slot.
 
+PV-first charging uses the same ordinary battery/converter/site bounds with or
+without PV; there is no special mixed-source power ceiling. The total battery
+target is not an additional grid-import target: Sigen is expected to replace grid
+input with PV as solar rises. Existing source consistency and physical bounds
+remain active. Permanent charge-context events freeze forecasts and preceding
+telemetry; active/rejected snapshots include model-labelled source-balance evidence
+for later production review. See [PV-first charging](PV_FIRST_CHARGING.md).
+
 Economic power commands are rounded down to the Sigen register's **0.001 kW**
 resolution after every clamp. Planner and entry admission require **20 W above**
 the configured battery monitoring deadband (normally **0.140 vs 0.120 kW**).

@@ -1,5 +1,18 @@
 # Control and planning diagnostics
 
+## PV-first source replacement (26 November 2026)
+
+Permanent `pv_first_charge_context` diagnostic events preserve the action's
+effective limits, efficiency assumption, current-hour forecasts and up to five
+preceding minute-collector samples, even after normal forecast/run expiry.
+PV-first charge MONITOR/rejection snapshots include a versioned `pv_first_charge`
+source-balance model alongside the existing raw powers, limits, cutoffs and native
+source timestamps. This permits stable-target comparisons of PV rise, battery
+tracking, household demand and net grid response over days/weeks without a new
+poller or control gate. Missing evidence stays missing; modeled balances are not
+meter-grade source attribution or proof of curtailed PV. See the
+[production review method](PV_FIRST_CHARGING.md#durable-observation-and-review).
+
 ## Recovery verification
 
 ### Current transition behavior

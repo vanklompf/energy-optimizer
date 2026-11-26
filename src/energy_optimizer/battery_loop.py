@@ -31,6 +31,8 @@ from .battery_control import (
 from .battery_diagnostics import (
     limit_entities,
     power_snapshot,
+    pv_first_charge_observation,
+    record_pv_first_charge_context,
     record_response_incident,
     record_response_readmission,
 )
@@ -631,6 +633,15 @@ class BatteryMixin:
             state = ensure_controller_state(session)
             state.state = "ENTERING_LOCAL_PV_EXPORT" if intent.pv_export else "ENTERING_REMOTE"
             state.updated_at = now
+        if intent.grid_charge and self.settings.battery_control_charge_strategy == "pv_first":
+            try:
+                with self.store.diagnostic_session() as session:
+                    record_pv_first_charge_context(
+                        session, action_id, self.settings, self.effective_capabilities,
+                        checked_at,
+                    )
+            except Exception:
+                logger.exception("PV-first charge context diagnostic failed")
         try:
             async with HaClient(
                 self.settings.ha_url,
@@ -876,6 +887,15 @@ class BatteryMixin:
             **power_snapshot(states, self.settings, checked_at),
             "requested_power_kw": requested_power_kw, "cutoff_soc_pct": cutoff_soc_pct,
         }
+        if kind is ActionKind.GRID_CHARGE and (
+            self.settings.battery_control_charge_strategy == "pv_first"
+        ):
+            try:
+                snapshot["pv_first_charge"] = pv_first_charge_observation(
+                    snapshot, self.settings, requested_power_kw,
+                )
+            except Exception:
+                logger.exception("PV-first charge observation diagnostic failed")
 
         def capture_incident(reason: str) -> None:
             try:

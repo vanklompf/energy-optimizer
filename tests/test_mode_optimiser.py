@@ -91,6 +91,36 @@ def test_verified_pv_first_mixed_sources_obey_conservative_import_headroom():
     assert first.commanded_battery_kwh > 2 * p.eta_charge
 
 
+@pytest.mark.parametrize("pv_kw", [0, 1, 3])
+def test_normal_charge_ceiling_matches_planner_and_replay_with_pv(pv_kw):
+    expected_kw = 6.6 * math.sqrt(0.9)
+    p = params(
+        battery_capacity_kwh=18.08, soc_max_kwh=18.08, max_charge_kw=8.8,
+        inverter_limit_kw=6.6, charge_strategy="pv_first", pv_first_verified=True,
+        pv_first_night_verified=True, export_enabled=False,
+    )
+    first = interval(12, dt_hours=0.25, pv_energy_kwh=pv_kw * 0.25,
+                     load_energy_kwh=0.3 * 0.25, buy_price=-1)
+    result = optimise_modes([first, interval(13, load_energy_kwh=4, buy_price=5)], 2, p)
+    assert result.status == "optimal"
+    step = result.steps[0]
+    assert step.mode is Mode.GRID_CHARGE
+    assert step.battery_charge_kwh / 0.25 == pytest.approx(expected_kw, abs=1e-5)
+    replay = predict_transition(
+        soc_start_kwh=2, net_demand_kwh=first.load_energy_kwh-first.pv_energy_kwh,
+        pv_energy_kwh=first.pv_energy_kwh, dt_hours=0.25, mode=Mode.GRID_CHARGE,
+        commanded_battery_kwh=8.8 * 0.25, params=p,
+    )
+    assert replay.battery_charge_kwh == pytest.approx(step.battery_charge_kwh, abs=1e-5)
+    assert replay.grid_import_kwh == pytest.approx(step.grid_import_kwh, abs=1e-5)
+    # Native solar charging is not throttled by the conservative AC charge clamp.
+    native = predict_transition(
+        soc_start_kwh=2, net_demand_kwh=-8, pv_energy_kwh=8, dt_hours=1,
+        mode=Mode.LOCAL_MSC, commanded_battery_kwh=0, params=p,
+    )
+    assert native.battery_charge_kwh > 4.5
+
+
 @pytest.mark.parametrize("verified,soc,pv", [(False, 2, 1), (True, 9.7, 2), (True, 2, 8)])
 def test_pv_first_replay_uses_native_outside_verified_region(verified, soc, pv):
     p = params(charge_strategy="pv_first", pv_first_verified=verified)
