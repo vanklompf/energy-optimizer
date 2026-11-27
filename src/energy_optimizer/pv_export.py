@@ -26,6 +26,9 @@ _POWER_ENTITIES = (
     ENTITY_GRID_EXPORT_POWER, ENTITY_PV_POWER,
 )
 
+# Two displayed SoC steps; independent of the cutoff-register readback tolerance.
+CHARGE_CEILING_MARGIN_PCT = 0.2
+
 
 @dataclass
 class CeilingSettling:
@@ -108,8 +111,9 @@ def observe(
 ) -> tuple[str | None, dict[str, object]]:
     """Evidence shared by entry and monitoring. Zero/small export is normal.
 
-    Native MSC may discharge to loads, or recharge after falling below the frozen
-    ceiling. It must not keep charging at the ceiling or deliberately drain to grid.
+    Native MSC may discharge to loads or recharge below the frozen ceiling.
+    Ineffective selling is diagnostic; only charging beyond the SoC allowance
+    rejects on economic behavior. Independent safety/configuration checks remain.
     """
     fields = {
         "battery_power_kw": ENTITY_BATTERY_POWER, "load_kw": ENTITY_CONSUMED_POWER,
@@ -184,6 +188,7 @@ def observe(
         "soc_minus_cutoff_pct": soc - cutoff,
         "register_resolution_pct": 0.1,
         "comparison_tolerance_pct": 0.05,
+        "charge_ceiling_margin_pct": CHARGE_CEILING_MARGIN_PCT,
         "charging_at_displayed_ceiling": battery > settings.battery_control_deadband_kw
         and soc >= cutoff - 0.05,
     }
@@ -193,10 +198,16 @@ def observe(
             or grid_out > capabilities.grid_export_limit_kw):
         return "pv_export_site_limit_exceeded", evidence
     band = settings.battery_control_deadband_kw
-    if battery > band and soc >= cutoff - 0.05:
+    if battery > band and soc > cutoff + CHARGE_CEILING_MARGIN_PCT + 1e-9:
         return "pv_export_charge_ceiling_not_enforced", evidence
+    warnings = []
+    if battery > band and soc >= cutoff - 0.05:
+        warnings.append("pv_export_charging_at_ceiling")
     if grid_out > band and -battery * settings.eta_discharge > max(0.0, load - pv) + band:
-        return "pv_export_unexpected_battery_export", evidence
+        warnings.append("pv_export_unexpected_battery_export")
+    if pv <= load and grid_out <= band:
+        warnings.append("pv_export_no_surplus")
+    evidence["warnings"] = warnings
     evidence["behavior"] = (
         "recharging_to_ceiling" if battery > band else "serving_house_load" if battery < -band
         else "surplus_export_observed" if grid_out > band else "no_surplus"

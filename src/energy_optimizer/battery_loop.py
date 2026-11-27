@@ -1496,12 +1496,14 @@ class BatteryMixin:
             reason = "pv_export_disabled"
         elif self.capability_control_blockers:
             reason = "pv_export_capability_changed"
+        warnings = evidence.get("warnings", [])
         with self.store.session() as session:
             record_outcome(
                 session, action.action_id, phase="MONITOR", observed_state="LOCAL_PV_EXPORT",
                 physical={"snapshot": evidence, "policy": "native_msc_charge_ceiling",
                           "no_fixed_export_target": True},
-                reason=reason or "pv_export_native_monitor_ok", error_code=reason,
+                reason=reason or ("pv_export_ineffective_selling" if warnings
+                                  else "pv_export_native_monitor_ok"), error_code=reason,
             )
             if reason is None:
                 # No commanded battery energy is delivered by this policy. Grid
@@ -1517,6 +1519,9 @@ class BatteryMixin:
             return await self._restore_action(
                 action.action_id, ActionStatus.FAILED, reason, lease_lost,
             )
+        if warnings:
+            logger.warning("PV surplus export continuing with warnings: action_id=%s; warnings=%s",
+                           action.action_id, warnings)
         return {"result": "active", "action_id": action.action_id}
 
     def _intent_from_action(self, action: BatteryActionRow) -> BatteryControlIntent:

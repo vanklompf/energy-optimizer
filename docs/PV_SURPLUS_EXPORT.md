@@ -45,8 +45,13 @@ Admission, lease, expiry, watchdog and restoration use
 the same durable action lifecycle as other actions. Entry failures restore the
 commissioned values. Monitoring accepts low/zero export and load-serving discharge;
 there is no 0.5-kW economic cancellation or zero-energy completion for this policy.
-Unexpected continued charging at the ceiling, battery-to-grid discharge, invalid
-telemetry, mode/cutoff changes or hard site-limit violations trigger restoration.
+Charging above 120 W triggers restoration only when displayed SoC exceeds the
+frozen ceiling by more than **0.2 percentage points**. Charging at the displayed
+ceiling, inferred battery-to-grid export and lack of surplus produce warning
+evidence, not cancellation or cooldown: the current action continues. This is
+economic validation, not proof of battery/grid source attribution. Invalid/stale
+telemetry, reserve drift, mode/cutoff changes and hard site-limit violations still
+trigger restoration. The separate 0.05-point cutoff-readback tolerance is unchanged.
 Restoration requires the actual normal charge ceiling in a new HA read alongside
 verified fresh local power reports, even when the battery is idle. Unchanged
 setting timestamps are not poll timestamps. A stuck ceiling remains in automatic

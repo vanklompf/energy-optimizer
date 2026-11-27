@@ -1,8 +1,9 @@
-"""PV-only selling must not borrow battery output or require a minimum live export."""
+"""Native PV selling warns on ineffective flow without stopping healthy control."""
 import asyncio
 import datetime as dt
 import json
 from dataclasses import replace
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import select
@@ -29,8 +30,13 @@ from energy_optimizer.pv_export import charge_ceiling_pct, observe
 from energy_optimizer.replay import ReplayInterval, evaluate_replay
 from energy_optimizer.safety import SafetyReport, Status
 from energy_optimizer.sigenergy_control import SigenergyController
-from energy_optimizer.store import BatteryActionRow, ControllerStateRow, PlanStep
-from test_battery_control_loop import _seed_plan, _service, _settings
+from energy_optimizer.store import (
+    BatteryActionRow,
+    BatteryCommandEvent,
+    ControllerStateRow,
+    PlanStep,
+)
+from test_battery_control_loop import _seed_active_action, _seed_plan, _service, _settings
 from test_mode_optimiser import interval, params
 from test_sigenergy_control import FakeHa
 
@@ -100,8 +106,12 @@ def states(s, now, *, battery=0, pv=0.3, load=0.1, export=0.2, soc=50, ceiling=5
     ({}, None),  # 200 W export is perfectly valid.
     ({"pv": 0, "load": 0.5, "battery": -0.55, "export": 0}, None),
     ({"soc": 49, "battery": 0.2, "export": 0}, None),  # Recharge to frozen ceiling.
-    ({"soc": 50, "battery": 0.5, "export": 0}, "pv_export_charge_ceiling_not_enforced"),
-    ({"battery": -2, "export": 2}, "pv_export_unexpected_battery_export"),
+    ({"soc": 50, "battery": 0.5, "export": 0}, None),
+    ({"soc": 50.2, "battery": 0.5, "export": 0}, None),
+    ({"soc": 50.200001, "battery": 0.5, "export": 0},
+     "pv_export_charge_ceiling_not_enforced"),
+    ({"soc": 50.3, "battery": 0, "export": 0}, None),
+    ({"battery": -2, "export": 2}, None),
     ({"ceiling": 100}, "pv_export_charge_ceiling_changed"),
     ({"export": 7}, "pv_export_site_limit_exceeded"),
 ])
@@ -112,6 +122,67 @@ def test_native_policy_observations(overrides, reason):
                           capabilities=service.effective_capabilities, cutoff=50, now=now)
     assert observed == reason
     assert charge_ceiling_pct(50.19, service.settings) == 50.1
+
+
+@pytest.mark.parametrize("overrides,warning", [
+    ({"battery": -0.477, "load": 0.094, "pv": 0, "export": 0.145},
+     "pv_export_unexpected_battery_export"),
+    ({"battery": 0.245, "export": 0}, "pv_export_charging_at_ceiling"),
+    ({"pv": 0, "export": 0}, "pv_export_no_surplus"),
+])
+async def test_ineffective_selling_warns_and_keeps_monitoring(
+    monkeypatch, caplog, overrides, warning,
+):
+    service = _service(_settings(mode="control", battery_control_enabled=True))
+    now = dt.datetime.now(dt.UTC)
+    action_id = _seed_active_action(service, now, kind=ActionKind.PV_EXPORT)
+    with service.store.session() as session:
+        action = session.get(BatteryActionRow, action_id)
+        action.cutoff_soc_pct = 50
+    restore = AsyncMock()
+    monkeypatch.setattr(service, "_restore_action", restore)
+    for offset in (0, 30):
+        checked = now + dt.timedelta(seconds=offset)
+        result = await service._monitor_pv_export(
+            action, states(service.settings, checked, **overrides), checked, asyncio.Event(),
+        )
+        assert result["result"] == "active"
+    restore.assert_not_awaited()
+    assert warning in caplog.text
+    with service.store.session() as session:
+        assert session.get(BatteryActionRow, action_id).status == "ACTIVE"
+        assert session.get(ControllerStateRow, "current") is None
+        events = list(session.scalars(select(BatteryCommandEvent).where(
+            BatteryCommandEvent.action_id == action_id,
+            BatteryCommandEvent.phase == "MONITOR",
+        )))
+        assert len(events) == 2
+        assert all(event.error_code is None for event in events)
+        assert all(warning in json.loads(event.physical_json)["snapshot"]["warnings"]
+                   for event in events)
+
+
+@pytest.mark.parametrize("overrides,reason", [
+    ({"battery": 0.5, "soc": 50.3}, "pv_export_charge_ceiling_not_enforced"),
+    ({"battery": -2, "export": 7}, "pv_export_site_limit_exceeded"),
+    ({"battery": -2, "ceiling": 100}, "pv_export_charge_ceiling_changed"),
+])
+async def test_native_monitor_still_restores_on_safety_or_charge_ceiling_failure(
+    monkeypatch, overrides, reason,
+):
+    service = _service(_settings(mode="control", battery_control_enabled=True))
+    now = dt.datetime.now(dt.UTC)
+    action_id = _seed_active_action(service, now, kind=ActionKind.PV_EXPORT)
+    with service.store.session() as session:
+        action = session.get(BatteryActionRow, action_id)
+        action.cutoff_soc_pct = 50
+    restore = AsyncMock(return_value={"result": "restored"})
+    monkeypatch.setattr(service, "_restore_action", restore)
+    result = await service._monitor_pv_export(
+        action, states(service.settings, now, **overrides), now, asyncio.Event(),
+    )
+    assert result["result"] == "restored"
+    assert restore.await_args.args[:3] == (action_id, ActionStatus.FAILED, reason)
 
 
 @pytest.mark.parametrize("feed,reason", [
@@ -160,6 +231,8 @@ class NativeHa(FakeHa):
 
     async def get_states(self, entity_ids):
         s = self.settings
+        if not self.honors_ceiling:
+            self.soc = min(50.9, self.soc + 0.1)
         ceiling = self.states[s.battery_control_charge_cutoff_entity].as_float()
         charging = not self.honors_ceiling or ceiling > self.soc
         self.states.update(states(s, dt.datetime.now(dt.UTC), battery=2.7 if charging else 0,

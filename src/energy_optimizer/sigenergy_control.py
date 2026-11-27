@@ -698,6 +698,9 @@ class SigenergyController:
                     if samples >= _STABLE_GOOD_SAMPLES:
                         logger.info("PV surplus export active: ceiling=%.1f%%, behavior=%s",
                                     cutoff, evidence.get("behavior"))
+                        if evidence.get("warnings"):
+                            logger.warning("PV surplus export admitted with warnings: %s",
+                                           evidence["warnings"])
                         return SigenergyControlResult(
                             control=ControlResult(
                                 command_id=command_id,

@@ -22,7 +22,7 @@ from test_battery_control_loop import _seed_active_action, _service, _state
 from test_pv_export import states
 
 
-def test_ceiling_diagnostics_reproduce_rejection_without_claiming_overshoot():
+def test_ceiling_diagnostics_warn_without_rejecting_displayed_equality():
     service = _service()
     now = dt.datetime.now(dt.UTC)
     readings = states(service.settings, now, soc=10.5, ceiling=10.5, battery=0.245)
@@ -30,7 +30,8 @@ def test_ceiling_diagnostics_reproduce_rejection_without_claiming_overshoot():
         readings, settings=service.settings, capabilities=service.effective_capabilities,
         cutoff=10.5, now=now, requested_at=now-dt.timedelta(seconds=25),
     )
-    assert reason == "pv_export_charge_ceiling_not_enforced"
+    assert reason is None
+    assert "pv_export_charging_at_ceiling" in evidence["warnings"]
     assert evidence["ceiling_diagnostics"]["soc_minus_cutoff_pct"] == 0
     assert evidence["verification_elapsed_seconds"] == 25
     assert evidence["snapshot"]["charge_limit_kw"] == 8.8
