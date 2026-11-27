@@ -83,6 +83,7 @@ logger = logging.getLogger(__name__)
 # A replacement solve normally publishes a few seconds after the slot boundary.
 # This is an absolute extension of the old slot, never a sliding timeout.
 BOUNDARY_PLAN_GRACE_SECONDS = 10.0
+NEAR_FULL_SOC_PCT = 95.0
 
 
 class BatteryMixin:
@@ -1101,6 +1102,25 @@ class BatteryMixin:
                 return await reject(
                     charge_reason, ActionStatus.CANCELLED if economic_exit else ActionStatus.FAILED,
                 )
+            # A verified charge can lose its useful response near full. Stop the
+            # slot, without claiming it reached the target or diagnosing the BMS.
+            max_power_age = self.settings.battery_control_max_telemetry_age_seconds
+            if (
+                NEAR_FULL_SOC_PCT <= soc <= 100.0
+                and battery_effect_missing and meter_effect_missing
+                and all(
+                    state is not None
+                    and (report_at := state.last_reported or state.last_updated) is not None
+                    and 0 <= (checked_at - _aware(report_at)).total_seconds() <= max_age
+                    for state, max_age in (
+                        (soc_state, self.settings.battery_control_max_soc_age_seconds),
+                        (battery_state, max_power_age),
+                        (states[ENTITY_GRID_IMPORT_POWER], max_power_age),
+                        (grid_export_state, max_power_age),
+                    )
+                )
+            ):
+                return await reject("charge_near_full_response_ended", ActionStatus.CANCELLED)
         saturation_telemetry_fresh = (
             grid_export_state is not None
             and pv_state is not None

@@ -218,7 +218,7 @@ async def test_monitor_failure_captures_limits_history_and_cleanup_is_not_blocke
     action_id = _seed_active_action(service, now, kind=kind)
     charging = kind is ActionKind.GRID_CHARGE
     readings = states(s, now, battery=0.056 if charging else -0.064,
-                      soc=96.9 if charging else 77.7, pv=0, load=0.155, export=0)
+                      soc=94.9 if charging else 77.7, pv=0, load=0.155, export=0)
     readings[s.battery_control_remote_ems_switch_entity].state = "on"
     readings[s.battery_control_mode_select_entity].state = (
         "Command Charging (Grid First)" if charging else s.battery_control_export_command_mode

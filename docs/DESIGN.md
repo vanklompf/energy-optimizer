@@ -174,9 +174,14 @@ the configured battery monitoring deadband (normally **0.140 vs 0.120 kW**).
 Monitoring tolerates one marginal report (within 20 W of the battery floor or
 50 W of the meter-effect floor), waiting for a second distinct source report for
 at most 60 seconds. Persistent marginal loss ends the slot without fault cooldown;
-missing response, stale/invalid data, wrong direction and hard-limit violations
-retain immediate fault recovery. Every economic exit still requires verified local
-restoration and cannot re-enter the same slot.
+missing response normally triggers fault recovery. For an already-verified grid
+charge at **95% SoC or higher**, fresh SoC and battery/grid power reports below
+both existing response floors (battery charging and grid import), with the normal
+charge guards satisfied, end the slot as `charge_near_full_response_ended` without
+fault cooldown. This is not a charging cap or proof that the target was reached.
+Stale/invalid data, wrong direction and hard-limit violations still use fault
+recovery. Every economic exit requires verified local restoration and cannot
+re-enter the same slot.
 
 ## Optimisation model
 
