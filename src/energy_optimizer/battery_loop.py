@@ -824,7 +824,6 @@ class BatteryMixin:
             )
         if now >= interval_end and boundary_deadline is None:
             return await self._finish_expired_action(action, now, lease_lost)
-        started = time.monotonic()
         try:
             async with HaClient(
                 self.settings.ha_url,
@@ -870,7 +869,9 @@ class BatteryMixin:
                 f"monitor_unavailable:{type(exc).__name__}",
                 lease_lost,
             )
-        checked_at = now + dt.timedelta(seconds=time.monotonic() - started)
+        # The cycle's `now` predates lease/database work, not just this HA read.
+        # Compare source times against the actual completed acquisition time.
+        checked_at = utcnow()
         if lease_lost.is_set():
             return await self._restore_action(
                 action_id, ActionStatus.FAILED, "lease_lost_during_monitor", asyncio.Event()

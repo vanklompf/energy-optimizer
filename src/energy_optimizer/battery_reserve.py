@@ -7,6 +7,8 @@ import math
 from .config import Settings
 from .ha_client import HaState
 
+_FUTURE_REPORT_TOLERANCE_SECONDS = 0.05
+
 
 def reserve_observation(
     state: HaState | None, settings: Settings, now: dt.datetime,
@@ -18,7 +20,10 @@ def reserve_observation(
         "backup_reserve_missing_or_invalid"
         if value is None or not math.isfinite(value) or not 0 <= value <= 100 else
         "backup_reserve_stale"
-        if age is None or not 0 <= age <= settings.battery_control_max_telemetry_age_seconds else
+        if age is None or not (
+            -_FUTURE_REPORT_TOLERANCE_SECONDS <= age
+            <= settings.battery_control_max_telemetry_age_seconds
+        ) else
         "backup_reserve_mismatch"
         if abs(value - settings.battery_soc_min_pct) > 0.05 else None
     )

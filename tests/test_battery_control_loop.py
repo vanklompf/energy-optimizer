@@ -1252,6 +1252,7 @@ async def test_active_monitor_restores_local_on_invalid_or_stale_grid_evidence(
     settings = Settings.model_construct(**base)
     service = _service(settings)
     now = dt.datetime(2026, 8, 27, 12, 5, tzinfo=dt.UTC)
+    monkeypatch.setattr("energy_optimizer.battery_loop.utcnow", lambda: now)
     action_id = _seed_active_action(service, now, kind=kind)
     state_at = now - dt.timedelta(seconds=state_age_seconds)
 
@@ -1355,6 +1356,7 @@ async def test_active_monitor_cancels_export_absorbed_by_site_load(monkeypatch) 
     settings = Settings.model_construct(**base)
     service = _service(settings)
     now = dt.datetime(2026, 8, 27, 12, 5, tzinfo=dt.UTC)
+    monkeypatch.setattr("energy_optimizer.battery_loop.utcnow", lambda: now)
     action_id = _seed_active_action(service, now, kind=ActionKind.EXPORT)
 
     class FakeHa:
@@ -1435,6 +1437,7 @@ async def test_active_monitor_cancels_pv_saturation_without_lockout(
     settings = Settings.model_construct(**base)
     service = _service(settings)
     now = dt.datetime(2026, 8, 27, 12, 5, tzinfo=dt.UTC)
+    monkeypatch.setattr("energy_optimizer.battery_loop.utcnow", lambda: now)
     action_id = _seed_active_action(service, now, kind=ActionKind.EXPORT)
     saturated_export_kw = (
         service.effective_capabilities.grid_export_limit_kw
@@ -1564,6 +1567,7 @@ async def test_active_monitor_uses_soc_margin_as_completion_boundary(monkeypatch
     settings = Settings.model_construct(**base)
     service = _service(settings)
     now = dt.datetime(2026, 8, 27, 12, 5, tzinfo=dt.UTC)
+    monkeypatch.setattr("energy_optimizer.battery_loop.utcnow", lambda: now)
     _seed_active_action(service, now, kind=ActionKind.GRID_CHARGE)
 
     class FakeHa:

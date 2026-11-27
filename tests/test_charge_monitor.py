@@ -23,6 +23,7 @@ from test_battery_control_loop import _seed_active_action, _service, _settings, 
 @pytest.mark.parametrize("reported", [True, False])
 async def test_active_dark_legacy_accepts_pinned_zero_pv(monkeypatch, reported):
     now = dt.datetime(2026, 9, 26, 12, 5, tzinfo=dt.UTC)
+    monkeypatch.setattr("energy_optimizer.battery_loop.utcnow", lambda: now)
     s = _settings()
     service = _service(s)
     action_id = _seed_active_action(service, now, kind=ActionKind.GRID_CHARGE)
@@ -66,6 +67,7 @@ async def test_active_dark_legacy_accepts_pinned_zero_pv(monkeypatch, reported):
 
 async def test_monitor_accepts_only_exact_persisted_pv_first(monkeypatch):
     now = dt.datetime(2026, 9, 26, 12, 5, tzinfo=dt.UTC)
+    monkeypatch.setattr("energy_optimizer.battery_loop.utcnow", lambda: now)
     s = _settings(
         battery_control_charge_strategy="pv_first", battery_control_pv_first_verified=True
     )
@@ -167,6 +169,7 @@ async def test_monitor_accepts_only_exact_persisted_pv_first(monkeypatch):
 
 async def test_monitor_uses_native_reports_for_unchanged_powers(monkeypatch):
     now = dt.datetime(2026, 9, 26, 12, 5, tzinfo=dt.UTC)
+    monkeypatch.setattr("energy_optimizer.battery_loop.utcnow", lambda: now)
     service = _service()
     action_id = _seed_active_action(service, now, kind=ActionKind.GRID_CHARGE)
     values = {

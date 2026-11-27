@@ -213,6 +213,7 @@ async def test_monitor_failure_captures_limits_history_and_cleanup_is_not_blocke
     s = service.settings
     # Noon UTC is night at the synthetic site's longitude, regardless of test time.
     now = dt.datetime(2026, 11, 13, 12, 5, tzinfo=dt.UTC)
+    monkeypatch.setattr("energy_optimizer.battery_loop.utcnow", lambda: now)
     action_id = _seed_active_action(service, now, kind=kind)
     charging = kind is ActionKind.GRID_CHARGE
     readings = states(s, now, battery=0.056 if charging else -0.064,

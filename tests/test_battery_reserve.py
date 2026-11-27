@@ -11,7 +11,15 @@ from sqlalchemy import select
 from energy_optimizer.action_domain import ActionKind, ActionStatus
 from energy_optimizer.battery_reserve import reserve_observation
 from energy_optimizer.config import Settings
-from energy_optimizer.ha_client import AckResult, AckStatus
+from energy_optimizer.ha_client import (
+    ENTITY_BATTERY_POWER,
+    ENTITY_EMS_MODE,
+    ENTITY_GRID_EXPORT_POWER,
+    ENTITY_GRID_IMPORT_POWER,
+    ENTITY_PV_POWER,
+    AckResult,
+    AckStatus,
+)
 from energy_optimizer.store import BatteryActionRow, BatteryCommandEvent
 from test_battery_control_loop import _seed_active_action, _service, _settings
 from test_pv_export import states as pv_states
@@ -61,6 +69,121 @@ def test_actual_reserve_readback(value, age, reason):
     evidence = reserve_observation(state, settings, now)
     assert evidence["reason"] == reason
     assert evidence["verified"] is (reason is None)
+
+
+@pytest.mark.parametrize("reported", [False, True])
+@pytest.mark.parametrize("value,age,reason", [
+    ("10", -0.002670, None),  # Captured 23 November monitor/source ordering.
+    ("10", -0.005187, None),  # Captured 25 November monitor/source ordering.
+    ("10", -0.003739, None),  # Captured 26 November monitor/source ordering.
+    ("10", -0.05, None),
+    ("10", -0.050001, "backup_reserve_stale"),
+    ("10", -1, "backup_reserve_stale"),
+    ("10", 120, None),
+    ("10", 120.000001, "backup_reserve_stale"),
+    ("15", -0.005, "backup_reserve_mismatch"),
+    ("nan", -0.005, "backup_reserve_missing_or_invalid"),
+])
+def test_reserve_future_tolerance_does_not_extend_stale_age(reported, value, age, reason):
+    settings, _, _ = site()
+    now = dt.datetime(2026, 11, 26, 3, 49, 3, tzinfo=dt.UTC)
+    source = now - dt.timedelta(seconds=age)
+    state = replace(
+        _state(ENTITY, value),
+        last_updated=now - dt.timedelta(hours=4) if reported else source,
+        last_reported=source if reported else None,
+    )
+
+    evidence = reserve_observation(state, settings, now)
+
+    assert evidence["reason"] == reason
+    assert evidence["verified"] is (reason is None)
+    assert evidence["source_at"] == source.isoformat()
+    assert evidence["read_at"] == now.isoformat()
+
+
+def test_reserve_without_source_time_still_rejects():
+    settings, _, _ = site()
+    state = replace(_state(ENTITY, "10"), last_updated=None, last_reported=None)
+    assert reserve_observation(state, settings, dt.datetime.now(dt.UTC))["reason"] == (
+        "backup_reserve_stale"
+    )
+
+
+@pytest.mark.parametrize("kind", list(ActionKind))
+@pytest.mark.parametrize("expires_during_read", [False, True])
+async def test_monitor_uses_completed_read_clock_not_earlier_cycle_time(
+    monkeypatch, kind, expires_during_read,
+):
+    service = _service(_settings(
+        mode="control", battery_control_enabled=True,
+        battery_soc_min_pct=10, battery_control_backup_soc_entity=ENTITY,
+    ))
+    now = dt.datetime(2026, 11, 26, 12, 5, tzinfo=dt.UTC)
+    if expires_during_read:
+        now = now.replace(minute=14, second=59, microsecond=900000)
+    action_id = _seed_active_action(service, now, kind=kind)
+    # Work before acquisition already consumed 200 ms. The HA read adds 10 ms.
+    clock = [now + dt.timedelta(milliseconds=200)]
+    completed_at = clock[0] + dt.timedelta(milliseconds=10)
+    s = service.settings
+    readings = pv_states(s, completed_at)
+    readings[ENTITY] = replace(_state(ENTITY, "10"), last_reported=completed_at)
+    if kind is ActionKind.PV_EXPORT:
+        with service.store.session() as session:
+            action = session.get(BatteryActionRow, action_id)
+            action.cutoff_soc_pct = 50
+            action.requested_power_kw = action.target_energy_kwh = 0
+    else:
+        charging = kind is ActionKind.GRID_CHARGE
+        values = {
+            ENTITY_BATTERY_POWER: "2" if charging else "-2",
+            ENTITY_PV_POWER: "0",
+            ENTITY_GRID_IMPORT_POWER: str(0.1 + 2 / s.eta_charge) if charging else "0",
+            ENTITY_GRID_EXPORT_POWER: "0" if charging else str(2 * s.eta_discharge - 0.1),
+            ENTITY_EMS_MODE: "Remote EMS", s.battery_control_remote_ems_switch_entity: "on",
+            s.battery_control_mode_select_entity: (
+                "Command Charging (Grid First)" if charging
+                else s.battery_control_export_command_mode
+            ),
+        }
+        readings.update({entity: replace(readings[entity], state=value)
+                         for entity, value in values.items()})
+
+    class Ha:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def get_states(self, entities):
+            clock[0] = completed_at
+            return {entity: readings.get(entity) for entity in entities}
+
+    restore = AsyncMock(return_value={"result": "restored"})
+    finish = AsyncMock(return_value={"result": "expired"})
+    monkeypatch.setattr("energy_optimizer.battery_loop.utcnow", lambda: clock[0])
+    monkeypatch.setattr("energy_optimizer.battery_loop.HaClient", Ha)
+    monkeypatch.setattr(service, "_restore_action", restore)
+    monkeypatch.setattr(service, "_finish_expired_action", finish)
+
+    result = await service._monitor_action(action_id, now, asyncio.Event())
+
+    restore.assert_not_awaited()
+    if expires_during_read:
+        assert result["result"] == "expired"
+        finish.assert_awaited_once()
+        assert finish.await_args.args[1] == completed_at
+        return
+    assert result["result"] == "active"
+    finish.assert_not_awaited()
+    with service.store.session() as session:
+        event = session.scalar(select(BatteryCommandEvent).where(
+            BatteryCommandEvent.action_id == action_id, BatteryCommandEvent.phase == "MONITOR",
+        ))
+        snapshot = json.loads(event.physical_json)["snapshot"]
+        assert snapshot["sampled_at"] == completed_at.isoformat()
+        if kind is ActionKind.PV_EXPORT:
+            assert snapshot["backup_soc"]["read_at"] == completed_at.isoformat()
+            assert snapshot["backup_soc"]["verified"] is True
 
 
 async def test_reconcile_15_to_10_and_keep_offgrid_cutoff_zero():
@@ -147,6 +270,8 @@ def test_backup_reserve_requires_register_precision(reserve):
 
 @pytest.mark.parametrize("value,age,reason", [
     ("10", 0, None), ("0", 0, "backup_reserve_mismatch"),
+    ("10", -0.005, None), ("10", -0.05, None),
+    ("10", -0.050001, "backup_reserve_stale"),
     (None, 0, "backup_reserve_missing_or_invalid"),
     ("nan", 0, "backup_reserve_missing_or_invalid"),
     ("10", 121, "backup_reserve_stale"), ("10", -1, "backup_reserve_stale"),
@@ -157,6 +282,7 @@ async def test_native_pv_export_monitor_verifies_backup_reserve(monkeypatch, val
         battery_soc_min_pct=10, battery_control_backup_soc_entity=ENTITY,
     ))
     now = dt.datetime(2026, 11, 13, 12, 5, tzinfo=dt.UTC)
+    monkeypatch.setattr("energy_optimizer.battery_loop.utcnow", lambda: now)
     action_id = _seed_active_action(service, now, kind=ActionKind.PV_EXPORT)
     with service.store.session() as session:
         action = session.get(BatteryActionRow, action_id)

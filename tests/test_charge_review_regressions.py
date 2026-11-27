@@ -104,6 +104,7 @@ async def test_malformed_intent_scheduler_fails_closed(monkeypatch, payload, sta
 ])
 async def test_monitor_source_freshness_contract(monkeypatch, case):
     now = dt.datetime.now(dt.UTC).replace(minute=5, second=0, microsecond=0)
+    monkeypatch.setattr("energy_optimizer.battery_loop.utcnow", lambda: now)
     s = _settings(pv_lon=((-now.hour * 15 + 180) % 360) - 180)
     if case == "daylight_zero":
         s.pv_lon = ((180 - now.hour * 15 + 180) % 360) - 180

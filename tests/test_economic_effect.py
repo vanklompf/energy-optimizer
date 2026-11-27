@@ -39,6 +39,7 @@ async def test_marginal_effect_grace_and_fault_priority(
     service = _service()
     s = service.settings
     now = dt.datetime(2026, 9, 26, 12, 5, tzinfo=dt.UTC)
+    monkeypatch.setattr("energy_optimizer.battery_loop.utcnow", lambda: now)
     report_at = now
     action_id = _seed_active_action(service, now, kind=kind)
     values = {
@@ -118,6 +119,7 @@ async def test_export_response_loss_is_not_household_absorption(
     service = _service()
     s = service.settings
     now = dt.datetime(2026, 11, 7, 17, 59, tzinfo=dt.UTC)
+    monkeypatch.setattr("energy_optimizer.battery_loop.utcnow", lambda: now)
     action_id = _seed_active_action(
         service, now, kind=ActionKind.EXPORT, requested_power_kw=command,
     )

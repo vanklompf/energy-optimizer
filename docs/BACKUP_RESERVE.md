@@ -16,6 +16,14 @@ Dry-run planning does not reconcile hardware. `/api/status` includes
 `battery_control.reserve_policy`; diagnostic `backup_reserve_readback` events
 retain expected/observed percentages, source time and rejection reason.
 
+Active monitors timestamp observations after the HA batch read completes, rather
+than reconstructing the time from an earlier control-cycle timestamp. Reserve
+checks allow at most **50 ms of future-report clock skew**; the existing maximum
+age for old reports is unchanged. Missing/invalid values, reserve mismatches and
+reports further in the future still reject. Diagnostics retain the actual source
+and observation timestamps without clamping either one. This tolerance is fixed,
+not a new configuration setting, and does not relax power-response verification.
+
 Export monitoring now distinguishes `export_command_response_lost` from
 `export_absorbed_by_site_load`. When the meter effect disappears and battery
 response is below half the command (the existing entry-response minimum), this
