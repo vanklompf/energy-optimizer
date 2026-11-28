@@ -18,6 +18,7 @@ from ..control_store import (
     is_locked_out,
 )
 from ..diagnostics import provider_health, read_state
+from ..service import PLANNING_INCOMPLETE_REASON
 from ..store import (
     BatteryActionRow,
     BatteryCommandEvent,
@@ -428,6 +429,79 @@ def get_diagnostics(request: Request, before: int | None = None, limit: int = 10
         "events": [{"id": row.id, "at": _iso(row.ts), "kind": row.kind,
                     "evidence": json.loads(row.payload)} for row in rows[:limit]],
         "next_cursor": rows[limit - 1].id if len(rows) > limit else None,
+    }
+
+
+@router.get("/activity")
+def get_activity(request: Request) -> dict:
+    """Recorded measurements and issues for the dashboard's trailing 24 hours."""
+    now = dt.datetime.now(tz=dt.UTC)
+    start = now - dt.timedelta(hours=24)
+    issue_titles = {
+        "provider_failure": "Provider refresh failed",
+        "scheduler_event": "Scheduled job interrupted",
+    }
+    with _store(request).session() as session:
+        samples = [
+            {
+                "at": _iso(row.ts),
+                "stale": row.stale,
+                "grid_import_kw": row.grid_import_kw,
+                "grid_export_kw": row.grid_export_kw,
+                "battery_charge_kw": row.batt_charge_kw,
+                "battery_discharge_kw": row.batt_discharge_kw,
+                "soc_pct": row.soc_pct,
+                "pv_kw": row.pv_kw,
+                "load_kw": row.load_kw,
+            }
+            for row in session.scalars(
+                select(Telemetry).where(Telemetry.ts.between(start, now)).order_by(Telemetry.ts)
+            )
+        ]
+        ev_samples = [
+            {"at": _iso(row.ts), "stale": row.stale, "power_kw": row.power_kw}
+            for row in session.scalars(
+                select(EvTelemetry)
+                .where(EvTelemetry.ts.between(start, now))
+                .order_by(EvTelemetry.ts)
+            )
+        ] if _settings(request).ev_control_enabled else []
+        issues = []
+        for event in session.scalars(select(OperationalEvent).where(
+            OperationalEvent.ts.between(start, now), OperationalEvent.kind.in_(issue_titles)
+        )):
+            evidence = json.loads(event.payload)
+            detail = ": ".join(
+                str(evidence[key]) for key in ("provider", "error", "job_id", "event", "reason")
+                if evidence.get(key)
+            )
+            issues.append({
+                "at": _iso(event.ts), "title": issue_titles[event.kind], "detail": detail,
+            })
+        for command in session.scalars(select(BatteryCommandEvent).where(
+            BatteryCommandEvent.created_at.between(start, now),
+            BatteryCommandEvent.error_code.is_not(None),
+        )):
+            issues.append({
+                "at": _iso(command.created_at),
+                "title": f"Battery control: {command.phase.lower()}",
+                "detail": command.error_code,
+            })
+        for run in session.scalars(select(Run).where(
+            Run.ts.between(start, now), Run.status != "ok",
+            Run.reason.is_distinct_from(PLANNING_INCOMPLETE_REASON),
+        )):
+            issues.append({
+                "at": _iso(run.ts),
+                "title": f"Plan: {run.status.replace('_', ' ')}",
+                "detail": run.reason,
+            })
+    return {
+        "start": start.isoformat(),
+        "now": now.isoformat(),
+        "samples": samples,
+        "ev_samples": ev_samples,
+        "issues": sorted(issues, key=lambda issue: issue["at"] or ""),
     }
 
 

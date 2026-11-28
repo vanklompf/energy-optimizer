@@ -11,9 +11,11 @@ from energy_optimizer.action_domain import ActionKind, ActionSpec
 from energy_optimizer.action_store import create_for_interval, record_authorization, record_outcome
 from energy_optimizer.config import Settings
 from energy_optimizer.store import (
+    BatteryCommandEvent,
     ControllerStateRow,
     EvControlStatus,
     EvTelemetry,
+    OperationalEvent,
     PlanStep,
     Price,
     PstrykMeterInterval,
@@ -646,3 +648,35 @@ def test_prices_window(client: TestClient) -> None:
     assert len(body["prices"]) == 7
     assert body["current_hour"] is not None
     assert all("buy_gross" in p for p in body["prices"])
+
+
+def test_activity_returns_a_trailing_day_of_readings_and_issues(client: TestClient) -> None:
+    now = dt.datetime.now(tz=dt.UTC)
+    early = now - dt.timedelta(hours=23, minutes=59)
+    recent = now - dt.timedelta(minutes=1)
+    with client.app.state.store.session() as session:
+        session.add_all([
+            Telemetry(ts=now - dt.timedelta(hours=25), pv_kw=9, stale=False),
+            Telemetry(ts=recent, pv_kw=7, stale=True),
+            Telemetry(ts=early, pv_kw=2, batt_discharge_kw=1, stale=False),
+            Telemetry(ts=now + dt.timedelta(hours=1), pv_kw=8, stale=False),
+            OperationalEvent(ts=early, kind="provider_failure",
+                             payload='{"provider":"prices","error":"timeout"}'),
+            OperationalEvent(ts=recent, kind="provider_recovered", payload="{}"),
+            BatteryCommandEvent(event_id="failure", created_at=recent,
+                                phase="RESTORE", error_code="local_restore_unverified"),
+            BatteryCommandEvent(event_id="success", created_at=recent, phase="ENTRY"),
+        ])
+    response = client.get("/api/activity")
+    assert response.status_code == 200
+    body = response.json()
+    assert dt.datetime.fromisoformat(body["now"]) - dt.datetime.fromisoformat(
+        body["start"]
+    ) == dt.timedelta(hours=24)
+    assert [(sample["pv_kw"], sample["stale"]) for sample in body["samples"]] == [
+        (2, False), (7, True),
+    ]
+    assert body["samples"][0]["battery_discharge_kw"] == 1
+    assert [issue["detail"] for issue in body["issues"]] == [
+        "prices: timeout", "local_restore_unverified",
+    ]
