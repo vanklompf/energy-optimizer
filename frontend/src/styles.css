@@ -80,9 +80,25 @@ meter::-webkit-meter-bar { background: var(--soft); border: 0; height: 8px; }met
 .power-chart-heading { border-top: 1px solid var(--line); padding: 20px 10px 0; margin-top: 16px; }
 .chart-note { padding: 8px 10px; font-size: 11px; }
 .series-controls { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0 4px; padding: 0 8px 8px; }
+.history-controls { grid-template-columns: repeat(auto-fit, minmax(86px, 1fr)); }
 .series-controls button { display: flex; align-items: center; justify-content: flex-start; gap: 6px; min-height: 44px; border: 0; border-radius: 6px; background: transparent; color: var(--text); padding: 4px; font-size: 11px; white-space: nowrap; }
 .series-controls button span { height: 3px; width: 12px; border-radius: 2px; flex-shrink: 0; }
 .series-controls button[aria-pressed="false"] { color: var(--muted); text-decoration: line-through; }.series-controls button[aria-pressed="false"] span { opacity: .3; }
+.issue-track { margin: 0 38px 4px 42px; }
+.issue-track-caption { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; color: var(--muted); font-size: 11px; }
+.issue-track-caption strong { color: var(--text); font-size: 12px; font-weight: 650; }
+.issue-track-caption strong span { margin-inline-start: 4px; color: var(--warn); font-variant-numeric: tabular-nums; }
+.issue-track-line { position: relative; height: 36px; }
+.issue-track-line::before { content: ""; position: absolute; inset: 50% 0 auto; border-top: 1px solid var(--line); pointer-events: none; }
+.issue-point { position: absolute; top: 0; transform: translateX(-50%); display: grid; place-items: center; width: 36px; height: 36px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--warn); }
+.issue-point:focus-visible { outline-offset: -2px; }
+.issue-point span { display: grid; place-items: center; min-width: 18px; height: 18px; padding: 0 4px; border: 1px solid currentColor; border-radius: 50%; background: var(--warn-bg); box-shadow: 0 0 0 2px var(--panel); font-size: 10px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.issue-point[aria-expanded="true"] span { background: var(--warn); color: var(--warn-bg); }
+.issue-tooltip { position: absolute; z-index: 2; top: 34px; width: min(100%, 320px); max-height: 200px; overflow: auto; overscroll-behavior: contain; padding: 10px 13px; border: 1px solid var(--line); border-top: 2px solid var(--warn); border-radius: 8px; background: var(--panel); box-shadow: 0 8px 24px #0003; color: var(--text); font-size: 12px; }
+.issue-tooltip ul { display: grid; gap: 8px; list-style: none; padding: 0; margin: 0; }
+.issue-tooltip li + li { padding-top: 8px; border-top: 1px solid var(--line); }
+.issue-tooltip time { display: block; color: var(--warn); font-size: 11px; font-variant-numeric: tabular-nums; margin-bottom: 2px; }
+.issue-tooltip p { margin-top: 2px; color: var(--muted); overflow-wrap: anywhere; }
 .mode-strip { height: 10px; position: relative; margin: 0 38px 0 42px; background: var(--soft); overflow: hidden; border-radius: 3px; }
 .mode-segment { position: absolute; top: 0; height: 100%; border-right: 1px solid var(--panel); }
 .mode-LOCAL_MSC { background: var(--muted); opacity: .35; }.mode-GRID_CHARGE { background: var(--teal); }.mode-EXPORT { background: var(--export); }.mode-PV_EXPORT { background: var(--solar); }

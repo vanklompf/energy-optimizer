@@ -43,7 +43,7 @@ export default function NowView() {
   const [revision, setRevision] = useState(0);
   const status = useSnapshot(api.status, revision);
   const plan = useSnapshot(api.plan, revision);
-  const prices = useSnapshot(signal => api.prices(12, 72, signal), revision);
+  const prices = useSnapshot(signal => api.prices(24, 72, signal), revision);
   const { data } = status;
   const busy = status.loading || plan.loading || prices.loading;
   const t = data?.telemetry;
@@ -196,7 +196,7 @@ export default function NowView() {
 
         <div className="planning">
           <PlanCharts plan={plan.data} prices={prices.data} currentPrice={data?.current_price ?? null}
-            now={now} planError={plan.error} priceError={prices.error} loading={busy} evEnabled={evEnabled} />
+            now={now} planError={plan.error} priceError={prices.error} loading={busy} evEnabled={evEnabled} revision={revision} />
           <section className="next-panel">
             <div className="section-heading">
               <h2>Planned next</h2>

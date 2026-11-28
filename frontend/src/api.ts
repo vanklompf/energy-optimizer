@@ -315,6 +315,28 @@ export interface PlanResponse {
   steps: PlanStep[];
 }
 
+export interface ActivityIssue {
+  at: string;
+  title: string;
+  detail: string | null;
+}
+
+interface RecordedSample {
+  at: string;
+  stale: boolean;
+}
+
+export interface ActivityResponse {
+  start: string;
+  now: string;
+  samples: (RecordedSample & Pick<Telemetry, "grid_import_kw" | "grid_export_kw" | "pv_kw" | "load_kw" | "soc_pct"> & {
+    battery_charge_kw: number | null;
+    battery_discharge_kw: number | null;
+  })[];
+  ev_samples: (RecordedSample & { power_kw: number | null })[];
+  issues: ActivityIssue[];
+}
+
 export interface AuthUser {
   sub: string;
   email?: string | null;
@@ -345,6 +367,7 @@ export const api = {
   authMe: () => getJSON<AuthMeResponse>("/api/auth/me"),
   status: (signal?: AbortSignal) => getJSON<StatusResponse>("/api/status", signal),
   plan: (signal?: AbortSignal) => getJSON<PlanResponse>("/api/plan", signal),
+  activity: (signal?: AbortSignal) => getJSON<ActivityResponse>("/api/activity", signal),
   prices: (pastHours = 12, futureHours = 24, signal?: AbortSignal) =>
     getJSON<PricesResponse>(`/api/prices?past_hours=${pastHours}&future_hours=${futureHours}`, signal),
 };

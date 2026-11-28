@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 
 // A snapshot is refreshed explicitly, or when returning to a tab after five minutes.
 // Its measurements describe the captured instant, not a simulated live clock.
-export function useSnapshot<T>(fetcher: (signal: AbortSignal) => Promise<T>, revision = 0) {
+export function useSnapshot<T>(fetcher: (signal: AbortSignal) => Promise<T>, revision = 0, enabled = true) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -11,6 +11,7 @@ export function useSnapshot<T>(fetcher: (signal: AbortSignal) => Promise<T>, rev
   latestFetcher.current = fetcher;
 
   useEffect(() => {
+    if (!enabled) return;
     let active = true;
     let busy = false;
     let attemptedAt = 0;
@@ -52,7 +53,7 @@ export function useSnapshot<T>(fetcher: (signal: AbortSignal) => Promise<T>, rev
       document.removeEventListener("visibilitychange", onReturn);
       window.removeEventListener("focus", onReturn);
     };
-  }, [revision]);
+  }, [revision, enabled]);
 
   return { data, error, loading, receivedAt };
 }

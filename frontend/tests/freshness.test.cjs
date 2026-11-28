@@ -129,8 +129,9 @@ test("API forwards cancellation to all dashboard requests", async () => {
   const { api } = load("api.ts", {}, { fetch: async (url, options) => {
     seen.push(options.signal); return { ok: true, json: async () => ({}) };
   } });
-  await api.status(controller.signal); await api.plan(controller.signal); await api.prices(12, 72, controller.signal);
-  assert.equal(seen.length, 3);
+  await api.status(controller.signal); await api.plan(controller.signal);
+  await api.prices(24, 72, controller.signal); await api.activity(controller.signal);
+  assert.equal(seen.length, 4);
   assert.ok(seen.every(signal => signal === controller.signal));
 });
 
@@ -309,11 +310,12 @@ test("disabled EV control hides vehicle UI and warnings even with retained telem
 test("disabled EV control removes chart series, toggle and interval row", () => {
   const options = [];
   const { default: PlanCharts } = load("views/PlanCharts.tsx", {
-    "../hooks": { useDarkMode: () => false }, "../plan": planHelpers,
+    "../api": { api: {} }, "../hooks": { useDarkMode: () => false, useSnapshot: () => ({ data: null }) },
+    "../plan": planHelpers, "./IssueTrack": { default: () => null },
     "echarts-for-react": { default: ({ option }) => { options.push(option); return null; } },
   });
   const props = { now: Date.parse("2026-09-12T12:00:00Z"), prices: null, currentPrice: null,
-    planError: null, priceError: null, loading: false,
+    planError: null, priceError: null, loading: false, revision: 0,
     plan: { run: null, steps: [{ interval_start: "2026-09-12T12:00:00Z", dt_hours: .25,
       mode: "LOCAL_MSC", soc_pct_end: 68, grid_import_kw: 0, grid_export_kw: 0,
       battery_charge_kw: 0, battery_discharge_kw: 0, ev_charge_kw: 1.8 }] } };
