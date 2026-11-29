@@ -16,6 +16,7 @@ import math
 import re
 import tempfile
 import time
+from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -333,6 +334,63 @@ def _ev_slot_costs(
     return results
 
 
+def _overnight_ev_schedule(
+    intervals: list[ModeIntervalInput], params: ModeOptimiserParams,
+) -> tuple[dict[int, float], Counter[str]]:
+    """Reserve the cheapest published pre-opening slots, independent of battery dispatch."""
+    eligible: list[int] = []
+    excluded: Counter[str] = Counter()
+    for i, slot in enumerate(intervals):
+        if not slot.ev_required_soon:
+            continue
+        if not slot.ev_available:
+            excluded["unavailable"] += 1
+        elif not slot.price_is_real:
+            excluded["unpublished tariff"] += 1
+        elif slot.buy_price > params.ev_optional_value_pln_kwh:
+            excluded["above tariff cap"] += 1
+        elif slot.load_energy_kwh / slot.dt_hours + params.ev_charge_power_kw > (
+            params.site_import_limit_kw + 1e-8
+        ):
+            excluded["insufficient import headroom"] += 1
+        else:
+            eligible.append(i)
+
+    # Within a tariff, prefer continuing a session or starting a longer block.
+    block_length: dict[int, int] = {}
+    for i in reversed(eligible):
+        block_length[i] = 1
+        if i + 1 in block_length and intervals[i + 1].buy_price == intervals[i].buy_price:
+            block_length[i] += block_length[i + 1]
+    selected: set[int] = set()
+
+    def priority(i: int) -> tuple[bool, float, bool, int, int]:
+        return (
+            not intervals[i].ev_must_charge,
+            i if params.ev_force_charge else intervals[i].buy_price,
+            i - 1 not in selected and i + 1 not in selected,
+            -block_length[i], i,
+        )
+
+    need = params.ev_target_ac_kwh if params.ev_force_charge else params.ev_minimum_ac_kwh
+    while eligible:
+        i = min(eligible, key=priority)
+        if need <= 1e-8 and not intervals[i].ev_must_charge:
+            break
+        selected.add(i)
+        eligible.remove(i)
+        need -= params.ev_charge_power_kw * intervals[i].dt_hours
+
+    schedule = {}
+    remaining = params.ev_target_ac_kwh
+    for i in sorted(selected):
+        if remaining <= 1e-8:
+            break
+        schedule[i] = min(remaining, params.ev_charge_power_kw * intervals[i].dt_hours)
+        remaining -= schedule[i]
+    return schedule, excluded
+
+
 def optimise_modes(
     intervals: list[ModeIntervalInput],
     soc_start_kwh: float,
@@ -345,7 +403,28 @@ def optimise_modes(
     if not intervals or any(interval.dt_hours <= 0 for interval in intervals):
         return ModeOptimiseResult(status="error", objective_pln=None, solver="none")
 
-    if not params.ev_joint:
+    fingerprint = hashlib.sha256(json.dumps(
+        {"intervals": [asdict(i) for i in intervals], "params": asdict(params),
+         "soc_start_kwh": soc_start_kwh}, sort_keys=True
+    ).encode()).hexdigest()
+    overnight_kwh: dict[int, float] = {}
+    overnight_limits: Counter[str] = Counter()
+    overnight = params.ev_joint and any(slot.ev_required_soon for slot in intervals)
+    if overnight:
+        overnight_kwh, overnight_limits = _overnight_ev_schedule(intervals, params)
+        delivered = sum(overnight_kwh.values())
+        intervals = [
+            replace(slot, load_energy_kwh=slot.load_energy_kwh + overnight_kwh.get(i, 0.0),
+                    ev_available=False) if slot.ev_required_soon else slot
+            for i, slot in enumerate(intervals)
+        ]
+        remaining = max(0.0, params.ev_target_ac_kwh - delivered)
+        params = replace(
+            params, ev_joint=remaining > 1e-6 and any(s.ev_available for s in intervals),
+            ev_target_ac_kwh=remaining,
+            ev_minimum_ac_kwh=max(0.0, params.ev_minimum_ac_kwh - delivered),
+        )
+    elif not params.ev_joint:
         intervals = _with_fixed_ev_slots(intervals, params)
     started = time.perf_counter()
     problem = pulp.LpProblem("mode_energy_optimizer", pulp.LpMinimize)
@@ -704,8 +783,12 @@ def optimise_modes(
             problem += grid_charge_mode[i] <= ev_on
 
         # Reserve full no-PV headroom: no independently verified global import clamp.
+        # A finishing EV slot draws full power until the car stops. Meter energy
+        # uses the actual remainder, but a battery command must fit while both run.
+        peak_extra = ev_energy - overnight_kwh[i] if i in overnight_kwh else 0.0
         problem += grid_charge[i] / params.eta_charge <= (
-            params.site_import_limit_kw * dt_h - load + big_m * (1 - grid_charge_mode[i])
+            params.site_import_limit_kw * dt_h - load - peak_extra
+            + big_m * (1 - grid_charge_mode[i])
         )
         if params.inverter_limit_kw is not None:
             problem += grid_charge[i] <= (
@@ -810,12 +893,14 @@ def optimise_modes(
         "horizon_hours": sum(i.dt_hours for i in intervals),
         "ev_candidates": len(ev_candidates), "joint_ev": params.ev_joint,
         "total_budget_seconds": total_time_limit,
-        "input_fingerprint": hashlib.sha256(json.dumps(
-            {"intervals": [asdict(i) for i in intervals], "params": asdict(params),
-             "soc_start_kwh": soc_start_kwh}, sort_keys=True
-        ).encode()).hexdigest(),
+        "input_fingerprint": fingerprint,
         "optimality_scope": "joint" if params.ev_joint else "battery_with_fixed_ev",
     }
+    if overnight:
+        diagnostics["overnight_ev"] = {
+            "scheduled_slots": len(overnight_kwh), "scheduled_kwh": sum(overnight_kwh.values()),
+            "excluded_slots": dict(overnight_limits),
+        }
 
     def solve_stage(name: str) -> pulp.LpSolveStats:
         stage_started = time.perf_counter()
@@ -938,6 +1023,7 @@ def optimise_modes(
         )
 
     steps: list[ModeStepResult] = []
+    remaining_minimum = params.ev_minimum_ac_kwh
     for i, interval in enumerate(intervals):
         is_grid_charge = _value(grid_charge_mode[i]) > 0.5
         is_export = _value(export_mode[i]) > 0.5
@@ -957,11 +1043,10 @@ def optimise_modes(
             params.ev_charge_power_kw * interval.dt_hours if interval.ev_opportunistic else 0.0
         )
         if params.ev_joint:
-            delivered_before = sum(step.ev_charge_kwh for step in steps)
-            ev_minimum_kwh = min(
-                _value(ev_energies[i]), max(0.0, params.ev_minimum_ac_kwh - delivered_before)
-            )
+            ev_minimum_kwh = min(_value(ev_energies[i]), remaining_minimum)
+            remaining_minimum -= ev_minimum_kwh
             ev_opportunistic_kwh = max(0.0, _value(ev_energies[i]) - ev_minimum_kwh)
+        ev_minimum_kwh += overnight_kwh.get(i, 0.0)
         import_kwh = _value(grid_import[i])
         export_kwh = _value(grid_export[i])
         expected_cost = (
@@ -976,6 +1061,8 @@ def optimise_modes(
         )
         soc_end = _value(soc[i])
         codes: list[str] = []
+        if i in overnight_kwh:
+            codes.append("ev_overnight_tariff")
         if ev_minimum_kwh > 1e-3:
             codes.append("ev_guaranteed")
         if ev_opportunistic_kwh > 1e-3:

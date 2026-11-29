@@ -204,7 +204,7 @@ class Settings(BaseSettings):
     ev_departure_hour: int = 9
     ev_readiness_start_hour: int = Field(default=9, ge=0, le=23)
     ev_readiness_end_hour: int = Field(default=18, ge=1, le=24)
-    # Hard ceiling on the estimated cost per AC kWh at the charger.
+    # Overnight published buy tariff cap; daytime estimated cost cap per AC kWh.
     ev_optional_value_pln_kwh: float = Field(default=1.0, ge=0, le=10, allow_inf_nan=False)
     # Daytime top-up limit at closing, bounded by the hard ceiling.
     ev_cheap_price_pln_kwh: float = Field(default=0.60, ge=0, le=10, allow_inf_nan=False)

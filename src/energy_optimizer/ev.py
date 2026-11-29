@@ -212,7 +212,8 @@ def build_ev_requirements(
 
 
 def apply_ev_shortfall_warning(
-    report: SafetyReport, requirements: EvRequirements, step_minutes: int
+    report: SafetyReport, requirements: EvRequirements, step_minutes: int,
+    *, reason: str = "availability and physical limits apply",
 ) -> None:
     """Expose an infeasible departure target while retaining charge-now fallback slots."""
     shortfall = requirements.minimum_shortfall_slots
@@ -220,7 +221,7 @@ def apply_ev_shortfall_warning(
         return
     report.warnings.append(
         f"EV readiness shortfall: {shortfall} slots "
-        f"({shortfall * step_minutes} charging minutes); availability and physical limits apply"
+        f"({shortfall * step_minutes} charging minutes); {reason}"
     )
 
 
@@ -273,7 +274,9 @@ def ev_commitment(
             ),
         })
     fulfilled = during_window if requirements.readiness_active else before_deadline
-    shortfall = max(0.0, requirements.minimum_ac_kwh - fulfilled)
+    shortfall = requirements.minimum_ac_kwh - fulfilled
+    if shortfall < 1e-6:
+        shortfall = 0.0
     if requirements.soc_pct is None:
         state = "unknown"
     elif requirements.minimum_ac_kwh <= 1e-6:

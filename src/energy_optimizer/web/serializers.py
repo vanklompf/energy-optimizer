@@ -69,11 +69,12 @@ def _ev_control_dict(
         "battery_hard_floor_pct": 0.0,
         "battery_full_target_pct": settings.ev_battery_full_soc_pct,
         "policy_explanation": (
-            "Charging is limited by a day-and-night cost cap at the charger. Within that cap, "
-            "the morning target is due when the window opens and the daytime minimum takes "
-            "priority during the window. The daytime top-up limit falls toward the configured "
-            "cheap price as closing approaches. Solar and house-battery energy above reserve "
-            "are priced by their estimated opportunity cost. The one-off full charge obeys the cap."
+            "Overnight, the car gets the cheapest published buy tariffs at or below the cap "
+            "to reach its morning target. The battery uses the remaining import headroom. "
+            "During the day, the minimum takes priority and the top-up cap falls toward the "
+            "configured cheap price. Solar and house-battery energy above reserve are valued "
+            "at their opportunity cost during the day. One-off full charging uses the earliest "
+            "eligible slots within the cap."
         ),
         "ts": _iso(control.ts) if control else None,
         "desired_on": control.desired_on if control else False,

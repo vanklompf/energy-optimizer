@@ -1,5 +1,6 @@
 """Policy, physical dispatch and whole-horizon regressions for joint EV planning."""
 import datetime as dt
+import json
 from dataclasses import replace
 from zoneinfo import ZoneInfo
 
@@ -54,6 +55,106 @@ def test_reach_minimum_before_window_opens():
     result = optimise_modes(slots, 2, joint(ev_minimum_ac_kwh=1.8))
     assert result.status == "optimal"
     assert sum(s.ev_charge_kwh for s in result.steps[:2]) >= 1.8 - 1e-6
+
+
+def test_overnight_ev_uses_cheap_grid_despite_valuable_future_export():
+    start = dt.datetime(2026, 11, 29, 20, tzinfo=dt.UTC)
+    slots = [
+        interval(i, ev_available=True, ev_required_soon=True, buy_price=buy, dt_hours=0.25,
+                 interval_start=(start + dt.timedelta(minutes=15*i)).isoformat())
+        for i, buy in enumerate([1.0, 1.81, 1.8, 1.0, 1.0])
+    ]
+    slots.append(interval(5, interval_start=(start + dt.timedelta(minutes=75)).isoformat(),
+                          buy_price=4, sell_price=3, load_energy_kwh=1))
+    p = replace(joint(ev_optional_value_pln_kwh=1.8),
+                ev_minimum_ac_kwh=0.6, ev_target_ac_kwh=0.6)
+    result = optimise_modes(slots, 6, p)
+    assert result.status == "optimal"
+    assert [s.ev_charge_kwh for s in result.steps] == pytest.approx([0, 0, 0, .45, .15, 0])
+    assert any(s.mode is Mode.GRID_CHARGE and s.ev_charge_kwh > 0 for s in result.steps)
+
+
+def test_overnight_excludes_over_cap_unpublished_unavailable_and_no_headroom():
+    base = interval(0, ev_available=True, ev_required_soon=True, buy_price=1, dt_hours=0.25)
+    slots = [
+        replace(base, dt_hours=0.125),
+        replace(base, buy_price=1.01), replace(base, price_is_real=False),
+        replace(base, ev_available=False), replace(base, load_energy_kwh=0.35),
+    ]
+    slots.append(interval(5, ev_available=True, ev_readiness_active=True, buy_price=.1,
+                          dt_hours=.25))
+    result = optimise_modes(slots, 2, joint(ev_minimum_ac_kwh=1.8, site_import_limit_kw=3))
+    assert result.status == "optimal"
+    assert [s.ev_charge_kwh for s in result.steps] == pytest.approx([.225, 0, 0, 0, 0, .45])
+    assert result.diagnostics["overnight_ev"]["excluded_slots"] == {
+        "above tariff cap": 1, "unpublished tariff": 1, "unavailable": 1,
+        "insufficient import headroom": 1,
+    }
+
+
+def test_overnight_finishing_slot_reserves_full_power_for_grid_charge():
+    slots = [interval(0, ev_required_soon=True, ev_available=True, buy_price=.1,
+                      load_energy_kwh=1),
+             interval(1, sell_price=4, buy_price=4)]
+    p = replace(joint(site_import_limit_kw=4),
+                ev_minimum_ac_kwh=.2, ev_target_ac_kwh=.2)
+    result = optimise_modes(slots, 2, p)
+    first = result.steps[0]
+    assert first.mode is Mode.GRID_CHARGE
+    assert first.ev_charge_kwh == pytest.approx(.2)
+    assert first.battery_charge_kwh / p.eta_charge == pytest.approx(4 - 1 - 1.8)
+    assert first.grid_import_kwh == pytest.approx(1 + .2 + 1.2)
+
+
+@pytest.mark.parametrize(("override", "expected"), [
+    (False, [.45, 0, .45, 0]),
+    (True, [.45, .45, .1, 0]),
+])
+def test_overnight_respects_current_dwell_and_full_charge_override(override, expected):
+    slots = [interval(i, ev_required_soon=True, ev_available=True, ev_must_charge=i == 0,
+                      dt_hours=.25, buy_price=price) for i, price in enumerate([1, .9, .4, .4])]
+    p = replace(joint(ev_minimum_ac_kwh=.8, ev_force_charge=override), ev_target_ac_kwh=1)
+    result = optimise_modes(slots, 2, p)
+    assert [s.ev_charge_kwh for s in result.steps] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("cheap_hours", [9, 2])
+async def test_evening_plan_publishes_tariff_limited_morning_commitment(monkeypatch, cheap_hours):
+    from energy_optimizer.store import EvTelemetry, Price, Run, Telemetry
+    from test_battery_control_loop import _service, _settings
+
+    service = _service(_settings(
+        ev_control_enabled=True, ev_optional_value_pln_kwh=1.8,
+        pv_lon=0, tz="Europe/Warsaw",
+    ))
+    now = dt.datetime(2026, 11, 29, 20, tzinfo=dt.UTC)
+    monkeypatch.setattr("energy_optimizer.service.utcnow", lambda: now)
+    with service.store.session() as session:
+        session.add(Telemetry(ts=now, soc_pct=76, stale=False))
+        session.add(EvTelemetry(ts=now, soc_pct=14, switch_on=False, charging_status="2"))
+        for hour in range(13):
+            price = 1.05 if hour < cheap_hours else 2.5
+            session.add(Price(interval_start=now + dt.timedelta(hours=hour),
+                              buy_gross=price, sell_gross=price - .2, source="api"))
+
+    async def forecast(at, prices):
+        grid = service._interval_grid(prices, at)
+        return ({t: 0 for t, _ in grid}, {t: .1 for t, _ in grid}, "ok", "ok", 1, {}, {})
+
+    monkeypatch.setattr(service, "_forecast_maps_live", forecast)
+    run_id = await service.run_optimise()
+    with service.store.session() as session:
+        run = session.get(Run, run_id)
+        assert run.status == "ok", run.reason
+        safety = json.loads(run.safety)
+    commitment = safety["ev_commitment"]
+    if cheap_hours == 9:
+        assert commitment["status"] == "feasible"
+        assert commitment["planned_ac_kwh"] == pytest.approx(10.9 * .86 / .9)
+        assert not any("shortfall" in w for w in safety["warnings"])
+    else:
+        assert commitment["shortfall_ac_kwh"] == pytest.approx(10.9 * .86 / .9 - 2 * 1.8)
+        assert any("40 above tariff cap" in w for w in safety["warnings"])
 
 
 @pytest.mark.parametrize(("hour", "soc"), [(6, 60), (10, 60), (10, 20)])

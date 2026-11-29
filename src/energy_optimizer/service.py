@@ -1137,13 +1137,28 @@ class Service(BatteryMixin, PlanningMixin):
         elif not ev_available:
             commitment["availability_assumption"] = "unavailable; no expected return assumed"
         commitment["schedule_fixed_after_timeout"] = ev_schedule_fixed_after_timeout
+        shortfall_reason = "availability and physical limits apply"
+        overnight = solver_diagnostics.get("overnight_ev")
+        if isinstance(overnight, dict):
+            commitment["optimization_scope"] = (
+                "overnight charging reserved by published buy tariff before battery planning"
+            )
+            if status != Status.BLOCKED:
+                excluded = overnight["excluded_slots"]
+                shortfall_reason = "not enough eligible time before the morning deadline"
+                if excluded:
+                    shortfall_reason += "; excluded slots: " + ", ".join(
+                        f"{count} {reason}" for reason, count in excluded.items()
+                    )
+        elif not ev_available:
+            shortfall_reason = str(commitment["availability_assumption"])
         if commitment["shortfall_ac_kwh"]:
             shortfall_slots = math.ceil(
                 float(commitment["shortfall_ac_kwh"]) / (s.ev_charge_power_kw * s.step_hours)
             )
             apply_ev_shortfall_warning(
                 safety, replace(ev_requirements, minimum_shortfall_slots=shortfall_slots),
-                s.step_minutes,
+                s.step_minutes, reason=shortfall_reason,
             )
         decision = classify_next_action(
             steps,
