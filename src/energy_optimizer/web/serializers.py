@@ -59,7 +59,6 @@ def _ev_control_dict(
         "timezone": settings.tz,
         "commitment": commitment,
         "optional_value_pln_kwh": settings.ev_optional_value_pln_kwh,
-        "full_value_pln_kwh": settings.ev_full_value_pln_kwh,
         "relay_settle_seconds": settings.ev_relay_settle_seconds,
         "relay_verify_interval_seconds": settings.ev_relay_verify_interval_seconds,
         "relay_verify_timeout_seconds": settings.ev_relay_verify_timeout_seconds,
@@ -70,12 +69,11 @@ def _ev_control_dict(
         "battery_hard_floor_pct": 0.0,
         "battery_full_target_pct": settings.ev_battery_full_soc_pct,
         "policy_explanation": (
-            "The morning target is due when the daily window opens; the daytime minimum "
-            "takes priority during the window, including urgent recovery "
-            "after returning below the minimum. Charging toward 100% uses PV, reasonably "
-            "priced grid energy, or stored house-battery energy above reserve when its "
-            "readiness value exceeds the whole-site cost. The house battery need not "
-            "reach 95% first. Value tapers above 80%; expensive top-ups may be deferred."
+            "Charging is limited by a day-and-night cost cap at the charger. Within that cap, "
+            "the morning target is due when the window opens and the daytime minimum takes "
+            "priority during the window. The daytime top-up limit falls toward the configured "
+            "cheap price as closing approaches. Solar and house-battery energy above reserve "
+            "are priced by their estimated opportunity cost. The one-off full charge obeys the cap."
         ),
         "ts": _iso(control.ts) if control else None,
         "desired_on": control.desired_on if control else False,

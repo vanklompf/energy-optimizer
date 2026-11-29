@@ -78,6 +78,9 @@ class PlanningMixin:
         """Expand prices and attach forecasts plus EV availability/deadline flags."""
         intervals: list[ModeIntervalInput] = []
         hourly_prices = {_aware(p.interval_start): p for p in prices}
+        zone = ZoneInfo(self.settings.tz)
+        window_start = self.settings.ev_readiness_start_hour
+        window_end = self.settings.ev_readiness_end_hour
         for start, duration in self._interval_grid(prices, now):
             p = hourly_prices[start.replace(minute=0, second=0, microsecond=0)]
             assert p.buy_gross is not None  # The shared grid excludes missing prices.
@@ -91,7 +94,9 @@ class PlanningMixin:
                 load_map[start] if start in load_map else load_map.get(aligned, 0.0) * ratio
             )
 
-            slot_available = ev_available
+            local = start.astimezone(zone)
+            local_hour = local.hour + (local.minute + local.second / 60) / 60
+            in_window = window_start <= local_hour < window_end
             intervals.append(ModeIntervalInput(
                 interval_start=start.isoformat(),
                 dt_hours=duration,
@@ -100,15 +105,13 @@ class PlanningMixin:
                 buy_price=float(p.buy_gross),
                 sell_price=float(p.sell_gross or 0.0),
                 price_is_real=(p.source == "api"),
-                ev_available=slot_available,
+                ev_available=ev_available,
                 ev_required_soon=bool(
-                    slot_available and ev_departure_at and start < ev_departure_at
+                    ev_available and ev_departure_at and start < ev_departure_at
                 ),
-                ev_readiness_active=(
-                    self.settings.ev_readiness_start_hour
-                    <= start.astimezone(ZoneInfo(self.settings.tz)).hour
-                    < self.settings.ev_readiness_end_hour
-                ),
+                ev_readiness_active=in_window,
+                ev_top_up_progress=(local_hour - window_start) / (window_end - window_start)
+                if in_window else 0.0,
                 ev_opportunistic_allowed=True,
             ))
         return intervals

@@ -204,10 +204,10 @@ class Settings(BaseSettings):
     ev_departure_hour: int = 9
     ev_readiness_start_hour: int = Field(default=9, ge=0, le=23)
     ev_readiness_end_hour: int = Field(default=18, ge=1, le=24)
-    # Value per kWh stored in the car; the upper band tapers the willingness to pay.
-    ev_optional_value_pln_kwh: float = Field(default=1.0, ge=0, le=10)
-    ev_full_value_pln_kwh: float = Field(default=0.7, ge=0, le=10)
-    ev_early_value_pln_kwh_hour: float = Field(default=0.002, ge=0, le=0.1)
+    # Hard ceiling on the estimated cost per AC kWh at the charger.
+    ev_optional_value_pln_kwh: float = Field(default=1.0, ge=0, le=10, allow_inf_nan=False)
+    # Daytime top-up limit at closing, bounded by the hard ceiling.
+    ev_cheap_price_pln_kwh: float = Field(default=0.60, ge=0, le=10, allow_inf_nan=False)
     ev_min_on_minutes: int = 5
     ev_min_off_minutes: int = 5
     ev_power_start_grace_minutes: int = 5
@@ -504,8 +504,6 @@ class Settings(BaseSettings):
             self.ev_readiness_start_hour = self.ev_departure_hour
         if not 0 <= self.ev_readiness_start_hour < self.ev_readiness_end_hour <= 24:
             raise ValueError("EV readiness must be a same-day start/end window")
-        if self.ev_full_value_pln_kwh > self.ev_optional_value_pln_kwh:
-            raise ValueError("EV full-band value must not exceed optional-band value")
         if self.ev_capacity_kwh <= 0 or self.ev_charge_power_kw <= 0:
             raise ValueError("EV capacity and charging power must be positive")
         if not 0 < self.ev_charge_efficiency <= 1:

@@ -15,7 +15,6 @@ from test_mode_optimiser import interval, params
 
 def joint(**overrides):
     return params(ev_joint=True, ev_charge_power_kw=1.8, ev_target_ac_kwh=3.0,
-                  ev_optional_value_pln_kwh=1.0, ev_full_value_pln_kwh=0.7,
                   **overrides)
 
 
@@ -37,20 +36,19 @@ def test_expensive_optional_grid_is_deferred():
     assert sum(s.ev_charge_kwh for s in result.steps) == pytest.approx(0)
 
 
-def test_daytime_recovery_precedes_economics():
+def test_daytime_recovery_waits_for_price_cap():
     slots = [
         interval(i, ev_available=True, ev_readiness_active=True, buy_price=3 if i < 2 else 0.1)
         for i in range(4)
     ]
     result = optimise_modes(slots, 2, joint(ev_minimum_ac_kwh=2.0))
     assert result.status == "optimal"
-    assert result.steps[0].ev_charge_kwh == pytest.approx(1.8)
-    assert result.steps[1].ev_charge_kwh == pytest.approx(1.2)
+    assert [step.ev_charge_kwh for step in result.steps] == pytest.approx([0, 0, 1.8, 1.2])
 
 
 def test_reach_minimum_before_window_opens():
     slots = [
-        interval(i, ev_available=True, ev_readiness_active=i >= 2, buy_price=2 if i < 2 else 0.1)
+        interval(i, ev_available=True, ev_readiness_active=i >= 2, buy_price=0.8 if i < 2 else 0.1)
         for i in range(4)
     ]
     result = optimise_modes(slots, 2, joint(ev_minimum_ac_kwh=1.8))
@@ -65,14 +63,13 @@ def test_configured_morning_and_daytime_targets_drive_joint_planning(hour, soc):
     starts = [now + dt.timedelta(hours=i) for i in range(6)]
     req = build_ev_requirements(soc, now, starts, settings, interval_hours=[1] * 6)
     slots = [
-        interval(i, interval_start=start.isoformat(), ev_available=True, buy_price=3,
+        interval(i, interval_start=start.isoformat(), ev_available=True, buy_price=0.5,
                  ev_readiness_active=9 <= start.hour < 18,
                  ev_required_soon=start < req.departure_at)
         for i, start in enumerate(starts)
     ]
     p = replace(joint(), ev_minimum_ac_kwh=req.minimum_ac_kwh,
-                ev_target_ac_kwh=req.target_ac_kwh, ev_efficiency=1,
-                ev_optional_value_pln_kwh=0, ev_full_value_pln_kwh=0)
+                ev_target_ac_kwh=req.target_ac_kwh)
     result = optimise_modes(slots, 2, p)
     assert result.status == "optimal"
     commitment = ev_commitment(req, result.steps, settings, now, available=True)
@@ -81,9 +78,7 @@ def test_configured_morning_and_daytime_targets_drive_joint_planning(hour, soc):
         assert sum(step.ev_charge_kwh for step in result.steps[:3]) == pytest.approx(
             req.target_ac_kwh,
         )
-    elif soc >= 50:
-        assert sum(step.ev_charge_kwh for step in result.steps) == pytest.approx(0)
-    else:
+    elif soc < 50:
         assert result.steps[0].ev_charge_kwh > 0
 
 
@@ -130,8 +125,7 @@ def test_joint_native_bounds_preserve_exhaustive_ev_optimum(soc, first_duration)
     """Check integer feasibility/economics against native replay, not the MILP bounds."""
     p = replace(
         joint(grid_charge_enabled=False, export_enabled=False, inverter_limit_kw=2,
-              site_import_limit_kw=3, site_export_limit_kw=1,
-              ev_early_value_pln_kwh_hour=0),
+              site_import_limit_kw=3, site_export_limit_kw=1, ev_optional_value_pln_kwh=2),
         ev_target_ac_kwh=0.8,
     )
     start = dt.datetime(2026, 10, 14, 10, tzinfo=dt.UTC)
@@ -145,7 +139,7 @@ def test_joint_native_bounds_preserve_exhaustive_ev_optimum(soc, first_duration)
 
     def enumerate_cost(index, battery, delivered):
         if index == len(slots):
-            return -p.ev_efficiency * delivered * p.ev_full_value_pln_kwh
+            return -delivered * p.ev_optional_value_pln_kwh
         slot = slots[index]
         capacity = p.ev_charge_power_kw * slot.dt_hours
         remaining = p.ev_target_ac_kwh - delivered
@@ -214,11 +208,75 @@ def test_optional_ev_does_not_disable_battery_grid_charge():
     assert result.steps[0].mode is Mode.GRID_CHARGE
 
 
-def test_override_charges_earliest_despite_price():
+def test_override_uses_earliest_slot_within_cap_even_after_taper():
     slots = [interval(i, ev_available=True, buy_price=3 if i == 0 else 0.1) for i in range(4)]
+    slots[1] = replace(slots[1], buy_price=0.85, ev_top_up_progress=0.95)
     result = optimise_modes(slots, 2, joint(ev_force_charge=True))
     assert result.status == "optimal"
-    assert result.steps[0].ev_charge_kwh == pytest.approx(1.8)
+    assert [step.ev_charge_kwh for step in result.steps] == pytest.approx([0, 1.8, 1.2, 0])
+
+
+def test_daytime_top_up_uses_falling_price_for_all_soc_above_minimum():
+    slots = [
+        interval(i, ev_available=True, ev_readiness_active=True, ev_top_up_progress=progress,
+                 buy_price=buy)
+        for i, (progress, buy) in enumerate([(0, 0.8), (0.75, 0.8), (0.9, 0.3)])
+    ]
+    result = optimise_modes(slots, 2, joint(ev_cheap_price_pln_kwh=0.6, max_discharge_kw=0))
+    assert result.status == "optimal"
+    assert [step.ev_charge_kwh for step in result.steps] == pytest.approx([1.8, 0, 1.2])
+
+
+def test_taper_does_not_block_reaching_the_daytime_minimum():
+    slots = [
+        interval(i, ev_available=True, ev_readiness_active=True,
+                 ev_top_up_progress=0.9, buy_price=0.85)
+        for i in range(3)
+    ]
+    result = optimise_modes(slots, 2, joint(ev_minimum_ac_kwh=1.8, max_discharge_kw=0))
+    assert result.status == "optimal"
+    assert [step.ev_charge_kwh for step in result.steps] == pytest.approx([1.8, 0, 0])
+
+
+@pytest.mark.parametrize(("sell", "energy"), [(0.2, 1.8), (1.2, 0)])
+def test_solar_charging_respects_forgone_export_not_grid_tariff(sell, energy):
+    result = optimise_modes(
+        [interval(0, ev_available=True, buy_price=2, sell_price=sell, pv_energy_kwh=2)],
+        9.8, replace(joint(), ev_target_ac_kwh=1.8),
+    )
+    assert result.status == "optimal"
+    assert result.steps[0].ev_charge_kwh == pytest.approx(energy)
+    assert result.steps[0].grid_import_kwh == pytest.approx(0)
+
+
+@pytest.mark.parametrize(("next_buy", "energy"), [(0.3, 1.8), (1.5, 0)])
+def test_house_battery_opportunity_cost_uses_next_household_deficit(next_buy, energy):
+    result = optimise_modes(
+        [interval(0, ev_available=True, buy_price=2),
+         interval(1, buy_price=next_buy, load_energy_kwh=1)],
+        6, replace(joint(ev_minimum_ac_kwh=1.8), ev_target_ac_kwh=1.8),
+    )
+    assert result.status == "optimal"
+    assert result.steps[0].ev_charge_kwh == pytest.approx(energy)
+    assert result.steps[0].grid_import_kwh == pytest.approx(0)
+
+
+def test_configured_cheap_price_cannot_raise_cutoff(settings, store):
+    from energy_optimizer.service import Service
+
+    settings.ev_cheap_price_pln_kwh = 1.135874
+    service = Service(settings, store)
+    p = service.optimiser_params()
+    assert p.ev_cheap_price_pln_kwh == settings.ev_cheap_price_pln_kwh
+    slots = [
+        interval(0, ev_available=True, ev_top_up_progress=0.95, buy_price=1.05),
+        interval(1, ev_available=True, ev_top_up_progress=0.95, buy_price=0.90),
+    ]
+    result = optimise_modes(slots, p.soc_min_kwh, replace(
+        p, ev_joint=True, ev_charge_power_kw=1.8, ev_target_ac_kwh=1.8,
+    ))
+    assert result.status == "optimal"
+    assert [step.ev_charge_kwh for step in result.steps] == pytest.approx([0, 1.8])
 
 
 @pytest.mark.parametrize("target,minimum", [(3.0, 1.8), (11.99, 5.94)])

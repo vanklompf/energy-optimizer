@@ -244,7 +244,6 @@ export interface EvControl {
   readiness_end_hour: number;
   timezone: string;
   optional_value_pln_kwh: number;
-  full_value_pln_kwh: number;
   commitment: {
     status: string;
     ready_now: boolean;

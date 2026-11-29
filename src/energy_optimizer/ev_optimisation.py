@@ -7,28 +7,25 @@ from typing import Any
 import pulp
 
 
-def candidate_indices(intervals: Any, params: Any, count: int) -> set[int]:
+def candidate_indices(intervals: Any, costs: dict[int, float], count: int) -> set[int]:
     """Bound joint EV decisions to early, low-cost and solar opportunities.
 
     The shortlist is explicit model scope, not a claim of full-horizon scheduling
     optimality. Keep enough slots in each ranking to fill the car, plus the cheapest
     pre-readiness alternatives. Rebuild from measured SoC at every replan.
     """
-    eligible = [i for i, slot in enumerate(intervals) if slot.ev_available]
+    eligible = list(costs)
     if len(eligible) <= 24:
         return set(eligible)
     count = max(1, count)
-    def cost(i: int) -> tuple[float, int]:
-        slot = intervals[i]
-        energy = params.ev_charge_power_kw * slot.dt_hours
-        solar = min(energy, max(0.0, slot.pv_energy_kwh - slot.load_energy_kwh))
-        return (((energy - solar) * slot.buy_price + solar * slot.sell_price) / energy, i)
     early = eligible[:count]
-    cheap = sorted(eligible, key=cost)[:count]
+    cheap = sorted(eligible, key=costs.__getitem__)[:count]
     solar = sorted(
         eligible, key=lambda i: (intervals[i].load_energy_kwh - intervals[i].pv_energy_kwh, i)
     )[:count]
-    before = sorted([i for i in eligible if intervals[i].ev_required_soon], key=cost)[:count]
+    before = sorted(
+        (i for i in eligible if intervals[i].ev_required_soon), key=costs.__getitem__
+    )[:count]
     mandatory = [i for i in eligible if intervals[i].ev_must_charge]
     return set(early + cheap + solar + before + mandatory)
 

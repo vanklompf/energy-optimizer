@@ -1348,11 +1348,8 @@ class Service(BatteryMixin, PlanningMixin):
             ev_joint=ev is not None,
             ev_minimum_ac_kwh=ev.minimum_ac_kwh if ev else 0.0,
             ev_target_ac_kwh=ev.target_ac_kwh if ev else 0.0,
-            ev_lower_band_ac_kwh=ev.optional_lower_band_ac_kwh if ev else 0.0,
-            ev_efficiency=s.ev_charge_efficiency,
             ev_optional_value_pln_kwh=s.ev_optional_value_pln_kwh,
-            ev_full_value_pln_kwh=s.ev_full_value_pln_kwh,
-            ev_early_value_pln_kwh_hour=s.ev_early_value_pln_kwh_hour,
+            ev_cheap_price_pln_kwh=s.ev_cheap_price_pln_kwh,
             ev_force_charge=self.ev_charge_to_100_active if ev else False,
         )
 

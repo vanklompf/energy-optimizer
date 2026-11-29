@@ -32,7 +32,6 @@ class EvRequirements:
     target_shortfall_slots: int = 0
     minimum_ac_kwh: float = 0.0
     target_ac_kwh: float = 0.0
-    optional_lower_band_ac_kwh: float = 0.0
     readiness_active: bool = False
     soc_pct: float | None = None
 
@@ -207,11 +206,6 @@ def build_ev_requirements(
         target_ac_kwh=(
             settings.ev_capacity_kwh * (100 - bounded_soc) / 100 / settings.ev_charge_efficiency
         ),
-        optional_lower_band_ac_kwh=(
-            settings.ev_capacity_kwh
-            * max(80 - max(bounded_soc, minimum_target), 0)
-            / 100 / settings.ev_charge_efficiency
-        ),
         readiness_active=readiness_active,
         soc_pct=bounded_soc,
     )
@@ -319,6 +313,8 @@ def ev_commitment(
         "optimization_scope": "joint decisions over early, low-cost and solar candidate intervals",
         "policy": {
             "optional_value_pln_kwh": settings.ev_optional_value_pln_kwh,
-            "full_value_pln_kwh": settings.ev_full_value_pln_kwh,
+            "cheap_price_pln_kwh": min(
+                settings.ev_cheap_price_pln_kwh, settings.ev_optional_value_pln_kwh,
+            ),
         },
     }

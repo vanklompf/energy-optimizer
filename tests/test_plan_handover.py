@@ -34,7 +34,6 @@ async def test_successful_off_boundary_replan_preserves_charge_or_applies_explic
     if stop:
         settings.ev_minimum_target_soc_pct = 20
         settings.ev_optional_value_pln_kwh = 0
-        settings.ev_full_value_pln_kwh = 0
     now = dt.datetime(2026, 10, 2, 7, 22, 56, tzinfo=dt.UTC)
     service = Service(settings, store)
     service.ev_grid_connection_status = "On Grid"

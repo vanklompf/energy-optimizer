@@ -30,9 +30,14 @@ def main() -> None:
     parser.add_argument("database", type=Path, help="offline SQLite copy (opened read-only)")
     args = parser.parse_args()
     snapshot = load_snapshot(args.database)
+    params = dict(snapshot["params"])
+    # Older snapshots recorded the retired stored-energy reward model.
+    for key in ("ev_lower_band_ac_kwh", "ev_efficiency", "ev_full_value_pln_kwh",
+                "ev_early_value_pln_kwh_hour"):
+        params.pop(key, None)
     result = asyncio.run(optimise_modes_bounded(
         [ModeIntervalInput(**value) for value in snapshot["intervals"]],
-        snapshot["soc_start_kwh"], ModeOptimiserParams(**snapshot["params"]),
+        snapshot["soc_start_kwh"], ModeOptimiserParams(**params),
     ))
     print(json.dumps({"source_run_id": snapshot["run_id"], "status": result.status,
                       "solve_ms": result.solve_ms, "diagnostics": result.diagnostics}, indent=2))
