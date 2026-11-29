@@ -299,10 +299,16 @@ by themselves actuate the inverter; that still needs `EO_MODE=control` and
 **EV**: maintain `ev_minimum_target_soc_pct` readiness during the daily local-time
 window (`ev_readiness_start_hour=9`, `ev_readiness_end_hour=18`), defaulting to 50%.
 Before opening, aim for the separate `ev_morning_target_soc_pct` (100% by default).
-Recover the daytime minimum at the earliest eligible intervals. After closing,
-prepare for the next morning. All charging, including a one-off full-charge
-request, is subject to `ev_optional_value_pln_kwh` (default 1.00 PLN per AC kWh at
-the charger). A price-limited target can report a shortfall.
+Recover the daytime minimum at the earliest eligible intervals. From closing until
+the next opening, reserve charging for the morning target **before** optimizing
+the battery. Select the cheapest published buy tariffs at or below
+`ev_optional_value_pln_kwh` (default 1.00 PLN/kWh), favoring continuous charging
+at equal prices. One-off full charging uses the earliest eligible slots instead.
+Reserve the full charger power against the forecast house load and site import
+limit. The battery may charge alongside the EV or serve it in local mode; the cap
+authorizes the tariff, not a particular energy source. A slot finishing at 100%
+adds only the remaining EV energy to the meter balance. Insufficient eligible
+time leaves a readiness shortfall, without blocking the house plan.
 
 Within the daytime window, charging above the minimum uses a second limit that
 falls linearly from the full cap at opening to the configured
@@ -311,7 +317,7 @@ above the cap, the limit stays at the cap throughout the window.
 One-off full charging bypasses the daytime taper only.
 A fixed-power slot finishing readiness can deliver slightly above the minimum.
 
-Each eligible charge option is priced against a no-EV local-dispatch forecast:
+Daytime charge options are priced against a no-EV local-dispatch forecast:
 incremental grid purchases, forgone export, and the value of any household storage
 used or no longer charged. Stored energy is valued using the next forecast
 household deficit, available battery export prices, or terminal value, with
