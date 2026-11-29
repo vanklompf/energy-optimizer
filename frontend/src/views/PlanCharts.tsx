@@ -4,7 +4,7 @@ import type { EChartsOption } from "echarts";
 import { api } from "../api";
 import type { PlanResponse, PricesResponse, PriceNow } from "../api";
 import { useDarkMode, useSnapshot } from "../hooks";
-import { endTime, intervalPoints, modeDescription, modeLabel, planSessions, socPoints } from "../plan";
+import { activityPoints, endTime, intervalPoints, modeDescription, modeLabel, planSessions, socPoints } from "../plan";
 import IssueTrack from "./IssueTrack";
 
 const labelTime = (value: number | string) => new Date(value).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -18,20 +18,6 @@ const fields = [
   { name: "Battery discharge", label: "Battery out", field: "battery_discharge_kw", sign: -1, color: "#A36220", dark: "#E6A16C" },
   { name: "EV charge", label: "EV charge", field: "ev_charge_kw", sign: 1, color: "#AD407E", dark: "#EA98C6" },
 ] as const;
-
-function recordedPoints<T extends { at: string; stale: boolean }>(
-  samples: T[], read: (sample: T) => number | null, maxGap = 360000,
-) {
-  const points: [number, number | null][] = [];
-  for (const sample of samples) {
-    const at = Date.parse(sample.at);
-    const previous = points.at(-1);
-    // Site history can include five-minute Home Assistant backfill samples.
-    if (previous && at - previous[0] > maxGap) points.push([previous[0] + 1, null]);
-    points.push([at, sample.stale ? null : read(sample)]);
-  }
-  return points;
-}
 
 export default function PlanCharts({ plan, prices, currentPrice, now, planError, priceError, loading, evEnabled, revision }: {
   plan: PlanResponse | null; prices: PricesResponse | null; currentPrice: PriceNow | null; now: number;
@@ -81,15 +67,15 @@ export default function PlanCharts({ plan, prices, currentPrice, now, planError,
     ...powerFields.map(({ name, label, color, dark: darkColor, field, sign }) => ({
       name, label, color: dark ? darkColor : color,
       data: field === "ev_charge_kw"
-        ? recordedPoints(activity?.ev_samples ?? [], sample => sample.power_kw, 120000)
-        : recordedPoints(activity?.samples ?? [], sample => {
+        ? activityPoints(activity?.ev_samples ?? [], sample => sample.power_kw, min, max)
+        : activityPoints(activity?.samples ?? [], sample => {
           const value = sample[field];
           return value == null ? null : value * sign;
-        }),
+        }, min, max),
     })),
-    { name: "Solar", label: "Solar", color: dark ? "#EAC568" : "#AD7000", data: recordedPoints(activity?.samples ?? [], sample => sample.pv_kw) },
-    { name: "Home", label: "Home", color: palette.muted, data: recordedPoints(activity?.samples ?? [], sample => sample.load_kw) },
-    { name: "Battery %", label: "Battery %", color: palette.soc, data: recordedPoints(activity?.samples ?? [], sample => sample.soc_pct) },
+    { name: "Solar", label: "Solar", color: dark ? "#EAC568" : "#AD7000", data: activityPoints(activity?.samples ?? [], sample => sample.pv_kw, min, max) },
+    { name: "Home", label: "Home", color: palette.muted, data: activityPoints(activity?.samples ?? [], sample => sample.load_kw, min, max) },
+    { name: "Battery %", label: "Battery %", color: palette.soc, data: activityPoints(activity?.samples ?? [], sample => sample.soc_pct, min, max) },
   ] : [];
   const hasMeasurements = historicalSeries.some(series => series.data.some(([, value]) => value != null));
   const seriesControls = past ? historicalSeries : [
@@ -141,7 +127,7 @@ export default function PlanCharts({ plan, prices, currentPrice, now, planError,
     {priceError && <p className="inline-warning" role="status">Prices could not refresh: {priceError}{prices ? ". Showing the previous snapshot." : ""}</p>}
     {pricesInRange.length > 0 ? <ReactECharts option={priceOption} style={{ height: 230 }} notMerge /> : <p className="empty-state">{loading ? "Loading prices…" : "No prices available in this window."}</p>}
     {estimated && <p className="muted chart-note">Dashed prices are estimates beyond published coverage.</p>}
-    <div className="section-heading power-chart-heading"><h3>{past ? "Recorded power" : "Power plan"}</h3><span className="muted">{past ? "Measured readings" : plan?.run ? `Calculated ${labelTime(plan.run.ts)}` : ""}</span></div>
+    <div className="section-heading power-chart-heading"><h3>{past ? "Recorded power" : "Power plan"}</h3><span className="muted">{past ? "5-minute averages" : plan?.run ? `Calculated ${labelTime(plan.run.ts)}` : ""}</span></div>
     {past ? <>
       {history.error && <p className="inline-warning" role="status">Activity could not refresh.{activity ? " Showing the previous snapshot." : " Use Refresh to try again."}</p>}
       {hasMeasurements && controls}
@@ -150,7 +136,7 @@ export default function PlanCharts({ plan, prices, currentPrice, now, planError,
         <ReactECharts key="activity" option={powerOption} style={{ height: 290 }} notMerge />
       }
       {hasMeasurements
-        ? <p className="muted chart-note">Tap the chart to inspect a reading. Gaps show missing or stale data. Below zero: export or battery discharge.</p>
+        ? <p className="muted chart-note">Tap the chart to inspect a 5-minute average. Gaps show periods without valid readings. Below zero: export or battery discharge.</p>
         : <p className="empty-state">{activity ? "No valid power readings in this window." : history.loading ? "Loading recorded activity…" : "Recorded activity is unavailable."}</p>}
     </> : <>
       {planError && <p className="inline-warning" role="status">Plan could not refresh: {planError}{plan ? ". Showing the previous snapshot." : ""}</p>}

@@ -286,6 +286,24 @@ test("shortened first plan interval ends at its actual boundary", () => {
   assert.equal(planHelpers.endTime(step), Date.parse("2026-10-02T07:30:00Z"));
 });
 
+test("activity averages offset site and EV samples on the same timeline without filling gaps", () => {
+  const start = Date.parse("2026-09-12T12:01:00Z");
+  const end = Date.parse("2026-09-12T12:12:00Z");
+  const sample = (time, power, stale = false) => ({
+    at: `2026-09-12T12:${time}Z`, power, stale,
+  });
+  const points = samples => planHelpers.activityPoints(samples, sample => sample.power, start, end);
+  const site = points([
+    sample("00:30", 20), sample("01:04", 2), sample("02:04", 4),
+    sample("03:04", 20, true), sample("07:00", null), sample("10:15", 0),
+  ]);
+  const ev = points([sample("01:20", 1), sample("02:20", 2), sample("11:40", 2)]);
+  const middle = Date.parse("2026-09-12T12:05:00Z");
+  const last = Date.parse("2026-09-12T12:10:00Z");
+  assert.deepEqual(JSON.parse(JSON.stringify(site)), [[start, 3], [middle, null], [last, 0]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(ev)), [[start, 1.5], [middle, null], [last, 2]]);
+});
+
 test("disabled EV control hides vehicle UI and warnings even with retained telemetry and plan", () => {
   const run = { run_id: "ev-plan", status: "ok", ts: "2026-09-12T12:00:00Z",
     safety: { warnings: ["EV readiness shortfall: 2 slots", "Load forecast low confidence"], blockers: [] } };

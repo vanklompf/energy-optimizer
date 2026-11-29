@@ -28,6 +28,34 @@ export function socPoints(steps: PlanStep[]): [number, number][] {
   return steps.map((step) => [endTime(step), step.soc_pct_end]);
 }
 
+const activityBucketMs = 5 * 60_000;
+const activityBucketStart = (time: number) => Math.floor(time / activityBucketMs) * activityBucketMs;
+
+// Use the same clock-aligned timestamps for independently sampled site and EV data.
+export function activityPoints<T extends { at: string; stale: boolean }>(
+  samples: T[], read: (sample: T) => number | null, start: number, end: number,
+): [number, number | null][] {
+  const buckets = new Map<number, { sum: number; count: number }>();
+  for (const sample of samples) {
+    const at = Date.parse(sample.at);
+    if (sample.stale || !(at >= start && at <= end)) continue;
+    const value = read(sample);
+    if (value == null || !Number.isFinite(value)) continue;
+    const time = activityBucketStart(at);
+    const bucket = buckets.get(time) ?? { sum: 0, count: 0 };
+    bucket.sum += value;
+    bucket.count += 1;
+    buckets.set(time, bucket);
+  }
+
+  const points: [number, number | null][] = [];
+  for (let time = activityBucketStart(start); time <= end; time += activityBucketMs) {
+    const bucket = buckets.get(time);
+    points.push([Math.max(time, start), bucket ? bucket.sum / bucket.count : null]);
+  }
+  return points;
+}
+
 // Hold each value for its full interval, but never connect across missing data.
 export function intervalPoints(intervals: { start: number; end: number; value: number | null }[]): [number, number | null][] {
   return intervals.flatMap((interval, index) => {
