@@ -20,6 +20,7 @@ from .action_store import (
     record_authorization,
     record_outcome,
     record_sample,
+    release_unattempted_claim,
     transition,
 )
 from .battery_control import (
@@ -51,6 +52,8 @@ from .ha_client import (
     ENTITY_PV_POWER,
     ENTITY_SOC,
     HaClient,
+    HaError,
+    HaState,
 )
 from .mode_optimiser import Mode
 from .mqtt_publish import MqttPublisher
@@ -483,23 +486,15 @@ class BatteryMixin:
         if status is ActionStatus.QUEUED:
             if now >= _aware(action.interval_end):
                 return self._cancel_queued_action(action_id, "expired_before_start")
-            if self._planning_in_progress:
-                return {"result": "planning_in_progress", "action_id": action_id}
             intent = self._intent_from_action(action)
             with self.store.session() as session:
-                run = session.get(Run, action.source_run_id)
-                latest_run = session.execute(
-                    select(Run).order_by(Run.ts.desc()).limit(1)
-                ).scalar_one_or_none()
-            if run is None:
-                return self._cancel_queued_action(action_id, "source_plan_missing")
-            if (
-                latest_run is None
-                or latest_run.run_id != run.run_id
-                or latest_run.status != "ok"
-            ):
-                return self._cancel_queued_action(action_id, "source_plan_superseded")
-            age = max(0.0, (now - _aware(run.ts)).total_seconds())
+                latest = session.scalar(select(Run).order_by(Run.ts.desc()).limit(1))
+            if (self._planning_in_progress or latest is None
+                    or latest.run_id != action.source_run_id):
+                return self._defer_unattempted_action(action_id, intent, ["source_plan_superseded"])
+            if latest.status != "ok":
+                return self._cancel_queued_action(action_id, "plan_not_ok")
+            age = max(0.0, (now - _aware(latest.ts)).total_seconds())
             return await self._start_action(action_id, intent, age, now, lease_lost)
         if status in {ActionStatus.STARTING, ActionStatus.RESTORING_LOCAL}:
             return await self._restore_action(
@@ -511,6 +506,22 @@ class BatteryMixin:
                 action_id, desired, action.failure_reason or "recovery_retry", lease_lost
             )
         return await self._monitor_action(action_id, now, lease_lost)
+
+    def _defer_unattempted_action(
+        self, action_id: str, intent: BatteryControlIntent, blockers: list[str],
+    ) -> dict[str, object]:
+        # Release only a zero-attempt claim; the next cycle builds a fresh intent.
+        reason = ",".join(blockers)
+        with self.store.session() as session:
+            if not release_unattempted_claim(session, action_id):
+                return {"result": "action_claim_lost", "action_id": action_id}
+            record_outcome(
+                session, None, phase="DEFER", observed_state=None, reason=reason,
+                physical={"interval_start": intent.interval_start.isoformat(),
+                          "source_run_id": intent.source_run_id, "blockers": blockers,
+                          "ha_writes": 0},
+            )
+        return {"result": "deferred", "reason": reason}
 
     async def _start_action(
         self,
@@ -538,7 +549,26 @@ class BatteryMixin:
             shadow=False,
             source_run_id=intent.source_run_id,
         )
+        checked_at = now + dt.timedelta(seconds=time.monotonic() - started)
+        if lease_lost.is_set():
+            return self._cancel_queued_action(action_id, "lease_lost_before_start")
+        if checked_at >= intent.expiry:
+            return self._cancel_queued_action(action_id, "expired_before_start")
+        with self.store.session() as session:
+            latest = session.scalar(select(Run).order_by(Run.ts.desc()).limit(1))
+        if (
+            self._planning_in_progress or latest is None
+            or latest.run_id != intent.source_run_id
+        ):
+            return self._defer_unattempted_action(action_id, intent, ["source_plan_superseded"])
         if not safety.control_authorized:
+            blockers = safety.control_blockers
+            if "control_backoff_active" in blockers or (blockers and set(blockers) <= {
+                "ev_control_transaction_in_progress",
+                "ev_start_waiting_for_site_measurement",
+                "ev_start_waiting_for_measured_load",
+            }):
+                return self._defer_unattempted_action(action_id, intent, blockers)
             with self.store.session() as session:
                 record_authorization(
                     session,
@@ -558,19 +588,7 @@ class BatteryMixin:
             return self._cancel_queued_action(
                 action_id, "control_blocked:" + ",".join(safety.control_blockers)
             )
-        checked_at = now + dt.timedelta(seconds=time.monotonic() - started)
-        if lease_lost.is_set():
-            return self._cancel_queued_action(action_id, "lease_lost_before_start")
-        if checked_at >= intent.expiry:
-            return self._cancel_queued_action(action_id, "expired_before_start")
-        with self.store.session() as session:
-            latest = session.execute(
-                select(Run).order_by(Run.ts.desc()).limit(1)
-            ).scalar_one_or_none()
-        if (
-            self._planning_in_progress or latest is None
-            or latest.run_id != intent.source_run_id or latest.status != "ok"
-        ):
+        if latest.status != "ok":
             return self._cancel_queued_action(action_id, "source_plan_superseded")
         if plan_age + (checked_at - now).total_seconds() > (
             self.settings.battery_control_max_plan_age_seconds
@@ -1951,12 +1969,32 @@ class BatteryMixin:
 
         started = time.monotonic()
         watchdog_healthy, watchdog_reason = await self._watchdog_health(now)
+        s = self.settings
+        blockers: list[str] = list(self.capability_control_blockers)
+        ev_states: dict[str, HaState | None] = {}
+        if s.ev_control_enabled:
+            if self._ev_control_lock.locked():
+                blockers.append("ev_control_transaction_in_progress")
+            else:
+                # The last persisted EV sample may still say OFF after a verified ON.
+                # HA supplies the relay edge and power source times in one read.
+                try:
+                    async with HaClient(s.ha_url, s.ha_token, verify_ssl=s.ha_verify_ssl) as ha:
+                        ev_states = await ha.get_states([
+                            s.ev_switch_entity, s.ev_power_entity, ENTITY_CONSUMED_POWER,
+                            ENTITY_GRID_IMPORT_POWER, ENTITY_GRID_EXPORT_POWER,
+                        ])
+                except HaError:
+                    blockers.append("ev_relay_state_unavailable")
+                else:
+                    blockers.extend(self._ev_entry_blockers(
+                        ev_states, now + dt.timedelta(seconds=time.monotonic() - started)
+                    ))
+                if self._ev_control_lock.locked():
+                    blockers.append("ev_control_transaction_in_progress")
         elapsed = time.monotonic() - started
         now += dt.timedelta(seconds=elapsed)
         plan_age += elapsed
-        blockers: list[str] = []
-        blockers.extend(self.capability_control_blockers)
-        s = self.settings
         if intent.grid_charge:
             from .charge_strategy import charge_mode, charge_strategy_blocker
 
@@ -1986,28 +2024,6 @@ class BatteryMixin:
         telemetry_stale, _ = self._telemetry_stale(now)
         if telemetry_stale:
             blockers.append("telemetry_stale")
-        if s.ev_control_enabled:
-            if self._ev_control_lock.locked():
-                blockers.append("ev_control_transaction_in_progress")
-            ev = self._latest_ev_telemetry()
-            if ev is not None and ev.switch_on:
-                with self.store.session() as session:
-                    site_ts = session.execute(
-                        select(Telemetry.ts).order_by(Telemetry.ts.desc()).limit(1)
-                    ).scalar_one_or_none()
-                if ev.switch_changed is not None and (
-                    site_ts is None or _aware(site_ts) < _aware(ev.switch_changed)
-                ):
-                    blockers.append("ev_start_waiting_for_site_measurement")
-                if ev.stale or (now - _aware(ev.ts)).total_seconds() > 120:
-                    blockers.append("active_ev_telemetry_stale")
-                elif (
-                    ev.switch_changed is not None
-                    and (now - _aware(ev.switch_changed)).total_seconds()
-                    < s.ev_power_start_grace_minutes * 60
-                    and (ev.power_kw is None or ev.power_kw < s.ev_min_charging_power_kw)
-                ):
-                    blockers.append("ev_start_waiting_for_measured_load")
         soc_pct, soc_age = self._latest_soc_with_age(now)
         if soc_pct is None:
             blockers.append("soc_unavailable")
@@ -2021,18 +2037,22 @@ class BatteryMixin:
             intent.cutoff_soc_pct + s.battery_control_discharge_cutoff_margin_pct
         ):
             blockers.append("export_soc_cutoff")
-        if (intent.grid_charge or intent.export) and not telemetry_stale:
+        if ((intent.grid_charge or intent.export) and not telemetry_stale
+                and "ev_start_waiting_for_site_measurement" not in blockers):
             with self.store.session() as session:
                 telemetry = session.execute(
                     select(Telemetry).order_by(Telemetry.ts.desc()).limit(1)
                 ).scalar_one_or_none()
+            load_kw = telemetry.load_kw if telemetry else None
+            if ev_states:
+                load_kw = _float_state(ev_states.get(ENTITY_CONSUMED_POWER))
             if telemetry is None or any(
                 value is None or not math.isfinite(value) or value < 0.0
-                for value in (telemetry.load_kw, telemetry.pv_kw)
+                for value in (load_kw, telemetry.pv_kw)
             ):
                 blockers.append("live_meter_effect_unavailable")
             else:
-                assert telemetry.load_kw is not None and telemetry.pv_kw is not None
+                assert load_kw is not None and telemetry.pv_kw is not None
                 pv_kw = telemetry.pv_kw or 0.0
                 minimum_effect = s.battery_control_min_actionable_meter_effect_kw
                 capabilities = self.effective_capabilities
@@ -2043,7 +2063,7 @@ class BatteryMixin:
                     bounded_power_kw = export_command_limit_kw(
                         intent.requested_power_kw,
                         capabilities,
-                        house_demand_kw=telemetry.load_kw,
+                        house_demand_kw=load_kw,
                         pv_power_kw=pv_contribution_kw,
                         eta_discharge=s.eta_discharge,
                         meter_limit_kw=intent.expected_grid_kw_max
@@ -2053,7 +2073,7 @@ class BatteryMixin:
                     expected_export_kw = (
                         bounded_power_kw * s.eta_discharge
                         + pv_contribution_kw
-                        - telemetry.load_kw
+                        - load_kw
                     )
                     if expected_export_kw < minimum_effect:
                         blockers.append("live_export_below_actionable_meter_effect")
@@ -2063,13 +2083,13 @@ class BatteryMixin:
                     bounded_power_kw = charge_command_limit_kw(
                         intent.requested_power_kw,
                         capabilities,
-                        house_demand_kw=telemetry.load_kw,
+                        house_demand_kw=load_kw,
                         pv_power_kw=pv_kw,
                         eta_charge=s.eta_charge,
                     )
                     expected_import_kw = (
                         bounded_power_kw / s.eta_charge
-                        + telemetry.load_kw
+                        + load_kw
                         - pv_kw
                     )
                     if expected_import_kw < minimum_effect:
@@ -2103,6 +2123,40 @@ class BatteryMixin:
             ),
             evidence,
         )
+
+
+    def _ev_entry_blockers(
+        self, states: dict[str, HaState | None], now: dt.datetime,
+    ) -> list[str]:
+        s = self.settings
+        relay = states.get(s.ev_switch_entity)
+        if not relay or relay.state not in {"on", "off"} or relay.last_changed is None:
+            return ["ev_relay_state_unavailable"]
+        edge = _aware(relay.last_changed)
+
+        def reported_after_switch(entity: str, max_age: float) -> bool:
+            state = states.get(entity)
+            report = (state.last_reported or state.last_updated) if state else None
+            return bool(report and edge < _aware(report) <= now
+                        and (now - _aware(report)).total_seconds() <= max_age
+                        and _float_state(state) is not None)
+
+        blockers = []
+        if not all(reported_after_switch(entity, s.battery_control_max_telemetry_age_seconds)
+                   for entity in (ENTITY_CONSUMED_POWER, ENTITY_GRID_IMPORT_POWER,
+                                  ENTITY_GRID_EXPORT_POWER)):
+            blockers.append("ev_start_waiting_for_site_measurement")
+        if relay.state == "on":
+            ev = self._latest_ev_telemetry()
+            if ev is None or ev.stale or (now - _aware(ev.ts)).total_seconds() > 120:
+                blockers.append("active_ev_telemetry_stale")
+            watts = _float_state(states.get(s.ev_power_entity))
+            if (not reported_after_switch(s.ev_power_entity, 120)
+                    or watts is None or watts < 0
+                    or ((now - edge).total_seconds() < s.ev_power_start_grace_minutes * 60
+                        and watts < 1000 * s.ev_min_charging_power_kw)):
+                blockers.append("ev_start_waiting_for_measured_load")
+        return blockers
 
 
 def _aware(value: dt.datetime) -> dt.datetime:

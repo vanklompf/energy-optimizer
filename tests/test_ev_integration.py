@@ -1,6 +1,7 @@
 """Policy, physical dispatch and whole-horizon regressions for joint EV planning."""
 import datetime as dt
 import json
+from contextlib import nullcontext
 from dataclasses import replace
 from zoneinfo import ZoneInfo
 
@@ -403,13 +404,28 @@ def test_realistic_quarter_hour_horizon_finishes_with_optimal_plan(target, minim
 
 @pytest.mark.parametrize("export", [False, True])
 async def test_unplugged_ev_shortfall_preserves_real_battery_authorization(monkeypatch, export):
+    from energy_optimizer.ha_client import (
+        ENTITY_CONSUMED_POWER,
+        ENTITY_GRID_EXPORT_POWER,
+        ENTITY_GRID_IMPORT_POWER,
+        HaState,
+    )
     from energy_optimizer.store import EvTelemetry, Price, Run, Telemetry
+    from ha_emulator import EmulatedHa
     from test_battery_control_loop import _service, _settings
 
     service = _service(_settings(
         mode="control", battery_control_enabled=True, ev_control_enabled=True,
     ))
     now = dt.datetime(2026, 9, 12, 14, tzinfo=dt.UTC)
+    switch = service.settings.ev_switch_entity
+    ha = EmulatedHa(states={
+        switch: HaState(switch, "off", now, {}, last_changed=now - dt.timedelta(hours=2)),
+        ENTITY_CONSUMED_POWER: HaState(ENTITY_CONSUMED_POWER, "1", now, {}),
+        ENTITY_GRID_IMPORT_POWER: HaState(ENTITY_GRID_IMPORT_POWER, "1", now, {}),
+        ENTITY_GRID_EXPORT_POWER: HaState(ENTITY_GRID_EXPORT_POWER, "0", now, {}),
+    })
+    monkeypatch.setattr("energy_optimizer.battery_loop.HaClient", lambda *a, **k: nullcontext(ha))
     monkeypatch.setattr("energy_optimizer.service.utcnow", lambda: now)
     with service.store.session() as session:
         session.add(Telemetry(ts=now, soc_pct=90 if export else 20, pv_kw=0, load_kw=1,

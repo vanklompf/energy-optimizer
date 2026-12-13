@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import json
+from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import select
@@ -32,6 +34,7 @@ from energy_optimizer.store import (
     BatteryCommandEvent,
     BatteryNotificationPeriod,
     ControllerStateRow,
+    EvTelemetry,
     PlanStep,
     Price,
     Run,
@@ -80,6 +83,7 @@ def _seed_plan(
     service: Service,
     now: dt.datetime,
     *,
+    run_id: str = "run-1",
     pv_to_battery: float = 0.0,
     battery_to_load: float = 0.0,
     grid_to_battery: float = 0.0,
@@ -89,7 +93,7 @@ def _seed_plan(
     with service.store.session() as session:
         session.add(
             Run(
-                run_id="run-1",
+                run_id=run_id,
                 ts=now,
                 mode=service.settings.mode,
                 horizon_hours=8,
@@ -99,7 +103,7 @@ def _seed_plan(
         )
         session.add(
             PlanStep(
-                run_id="run-1",
+                run_id=run_id,
                 interval_start=start,
                 dt_hours=0.25,
                 planner_mode=(
@@ -323,7 +327,7 @@ async def test_latest_low_confidence_plan_remains_available_as_dry_run_shadow() 
     assert intent.direction is ControlDirection.CHARGE
 
 
-async def test_queued_action_is_cancelled_when_source_plan_is_superseded() -> None:
+async def test_queued_claim_is_released_when_source_plan_is_superseded() -> None:
     now = dt.datetime(2026, 8, 27, 12, 5, tzinfo=dt.UTC)
     service = _service()
     action_id = _seed_active_action(
@@ -353,8 +357,10 @@ async def test_queued_action_is_cancelled_when_source_plan_is_superseded() -> No
 
     result = await service._resume_action(action_id, now, asyncio.Event())
 
-    assert result["result"] == "cancelled"
+    assert result["result"] == "deferred"
     assert result["reason"] == "source_plan_superseded"
+    with service.store.session() as session:
+        assert session.get(BatteryActionRow, action_id) is None
 
 
 async def test_dry_run_reports_exception_without_persisting_action() -> None:
@@ -1119,11 +1125,13 @@ async def test_export_below_actionable_meter_effect_is_cancelled_before_entry(
     )
 
 
+@pytest.mark.parametrize("ev_switching", [False, True])
 async def test_grid_charge_without_live_import_headroom_is_cancelled_before_entry(
-    monkeypatch,
+    monkeypatch, ev_switching,
 ) -> None:
     base = _settings().model_dump()
-    base.update(mode="control", battery_control_enabled=True, ha_token="token")
+    base.update(mode="control", battery_control_enabled=True, ha_token="token",
+                ev_control_enabled=ev_switching)
     service = _service(Settings.model_construct(**base))
     now = dt.datetime(2026, 8, 27, 12, 5, tzinfo=dt.UTC)
     _seed_plan(service, now, grid_to_battery=1.0)
@@ -1157,10 +1165,174 @@ async def test_grid_charge_without_live_import_headroom_is_cancelled_before_entr
 
     monkeypatch.setattr(service, "_watchdog_health", healthy_watchdog)
 
-    result = await service.control_battery(now=now)
+    if ev_switching:
+        async with service._ev_control_lock:
+            result = await service.control_battery(now=now)
+    else:
+        result = await service.control_battery(now=now)
 
     assert result["result"] == "cancelled"
-    assert result["reason"] == "control_blocked:live_grid_charge_headroom_exceeded"
+    assert str(result["reason"]).endswith("live_grid_charge_headroom_exceeded")
+
+
+@pytest.mark.parametrize("next_plan", ["unchanged", "new_charge", "local", "expired"])
+async def test_ev_start_defers_battery_until_it_can_use_the_latest_plan(
+    monkeypatch, next_plan,
+) -> None:
+    base = _settings().model_dump()
+    base.update(mode="control", battery_control_enabled=True, ev_control_enabled=True,
+                ha_token="token")
+    service = _service(Settings.model_construct(**base))
+    now = dt.datetime(2026, 8, 27, 12, 0, 5, tzinfo=dt.UTC)
+    _seed_plan(service, now, grid_to_battery=1.5)
+
+    def seed_measurements(at, *, ev_power_kw=None):
+        with service.store.session() as session:
+            session.add(Telemetry(
+                ts=at, soc_pct=40.0, batt_charge_kw=0.0, batt_discharge_kw=0.0,
+                pv_kw=0.0, load_kw=0.5 + (ev_power_kw or 0.0),
+                grid_import_kw=0.5 + (ev_power_kw or 0.0), grid_export_kw=0.0,
+                ems_mode="Maximum Self Consumption", stale=False,
+            ))
+            if ev_power_kw is not None:
+                session.add(EvTelemetry(
+                    ts=at, switch_on=True, switch_changed=now, power_kw=ev_power_kw,
+                ))
+
+    with service.store.session() as session:
+        session.add(Price(
+            interval_start=now.replace(second=0), buy_gross=0.2,
+            full_price=0.2, sell_gross=0.1, source="api",
+        ))
+    seed_measurements(now - dt.timedelta(seconds=1))
+    monkeypatch.setattr(service, "_watchdog_health", AsyncMock(return_value=(True, "ok")))
+    apply_intent = AsyncMock(return_value=_controller_outcome(control=SimpleNamespace(
+        failure_reason=None, physical_verified=True, observed_state=None,
+        entity_readback={}, commanded_power_kw=None,
+    )))
+    old = now - dt.timedelta(seconds=1)
+    s = service.settings
+    states = {
+        s.ev_switch_entity: HaState(s.ev_switch_entity, "on", now, {}, last_changed=now),
+        s.ev_power_entity: _state(s.ev_power_entity, "1800", old),
+        ENTITY_CONSUMED_POWER: _state(ENTITY_CONSUMED_POWER, "2.3", old),
+        ENTITY_GRID_IMPORT_POWER: _state(ENTITY_GRID_IMPORT_POWER, "2.3", old),
+        ENTITY_GRID_EXPORT_POWER: _state(ENTITY_GRID_EXPORT_POWER, "0", old),
+    }
+    ha = SimpleNamespace(get_states=AsyncMock(return_value=states))
+    monkeypatch.setattr("energy_optimizer.battery_loop.HaClient", lambda *a, **k: nullcontext(ha))
+    monkeypatch.setattr(
+        "energy_optimizer.sigenergy_control.SigenergyController",
+        lambda *a, **k: SimpleNamespace(apply_intent=apply_intent),
+    )
+
+    async with service._ev_control_lock:
+        result = await service.control_battery(now)
+    assert result == {"result": "deferred", "reason": "ev_control_transaction_in_progress"}
+
+    waiting_at = now + dt.timedelta(seconds=10)
+    with service.store.session() as session:
+        # A recently collected sample still describes the state before the relay switched.
+        session.add(EvTelemetry(ts=old, switch_on=False, power_kw=0.0))
+    result = await service.control_battery(waiting_at)
+    assert result["result"] == "deferred"
+    assert str(result["reason"]).split(",") == [
+        "ev_start_waiting_for_site_measurement", "ev_start_waiting_for_measured_load",
+    ]
+    apply_intent.assert_not_awaited()
+    with service.store.session() as session:
+        assert session.scalars(select(BatteryActionRow)).all() == []
+        events = session.scalars(select(BatteryCommandEvent)).all()
+        assert [event.phase for event in events] == ["DEFER", "DEFER"]
+        assert all(json.loads(event.physical_json)["ha_writes"] == 0 for event in events)
+
+    # EV and site report independently. Re-reading a cached site value is not enough.
+    states[s.ev_power_entity].last_reported = waiting_at
+    result = await service.control_battery(waiting_at)
+    assert result == {"result": "deferred", "reason": "ev_start_waiting_for_site_measurement"}
+    for entity in (ENTITY_CONSUMED_POWER, ENTITY_GRID_IMPORT_POWER, ENTITY_GRID_EXPORT_POWER):
+        states[entity].last_reported = waiting_at
+    states[s.ev_power_entity].last_reported = now  # At the edge, not after it.
+    result = await service.control_battery(waiting_at)
+    assert result == {"result": "deferred", "reason": "ev_start_waiting_for_measured_load"}
+    apply_intent.assert_not_awaited()
+
+    retry_at = now + dt.timedelta(minutes=1)
+    if next_plan in {"new_charge", "local"}:
+        _seed_plan(service, retry_at, run_id="run-2",
+                   grid_to_battery=1.0 if next_plan == "new_charge" else 0.0)
+    if next_plan == "expired":
+        retry_at = now.replace(minute=15, second=0)
+    seed_measurements(retry_at, ev_power_kw=1.8)
+    for state in states.values():
+        state.last_reported = retry_at
+    result = await service.control_battery(retry_at)
+    if next_plan in {"local", "expired"}:
+        assert result["result"] == "local_steady"
+        apply_intent.assert_not_awaited()
+        return
+
+    assert result["result"] == "active"
+    monkeypatch.setattr(service, "_monitor_action", AsyncMock(return_value={"result": "active"}))
+    await service.control_battery(retry_at + dt.timedelta(seconds=30))
+    apply_intent.assert_awaited_once()
+    with service.store.session() as session:
+        action = session.scalars(select(BatteryActionRow)).one()
+        assert action.attempt_count == 1
+        assert action.source_run_id == ("run-2" if next_plan == "new_charge" else "run-1")
+        power_kw = 4.0 if next_plan == "new_charge" else 6.0
+        assert action.requested_power_kw == power_kw
+        assert action.target_energy_kwh == pytest.approx(power_kw * (13 * 60 + 55) / 3600,
+                                                         abs=0.001)
+
+
+@pytest.mark.parametrize("wait_for", ["cooldown", "replan_charge", "replan_local"])
+async def test_prewrite_wait_keeps_slot_for_fresh_authorization(monkeypatch, wait_for):
+    from energy_optimizer.control_store import set_lockout
+
+    settings = _settings().model_copy(update={"mode": "control", "battery_control_enabled": True})
+    service = _service(settings)
+    now = dt.datetime(2026, 8, 27, 12, 0, tzinfo=dt.UTC)
+    _seed_plan(service, now, grid_to_battery=1.0)
+    with service.store.session() as session:
+        session.add(Price(interval_start=now, buy_gross=0.2, sell_gross=0.1, source="api"))
+        session.add(Telemetry(ts=now, soc_pct=40, batt_charge_kw=0, batt_discharge_kw=0,
+                              pv_kw=0, load_kw=1, grid_import_kw=1, grid_export_kw=0, stale=False))
+        if wait_for == "cooldown":
+            set_lockout(session, reason="previous_slot_fault", duration_seconds=20, now=now)
+
+    async def watchdog(_now):
+        if wait_for.startswith("replan"):
+            _seed_plan(service, now + dt.timedelta(seconds=1), run_id="run-2",
+                       grid_to_battery=0.5 if wait_for == "replan_charge" else 0.0)
+        return True, "ok"
+
+    monkeypatch.setattr(service, "_watchdog_health", watchdog)
+    monkeypatch.setattr("energy_optimizer.battery_loop.HaClient", lambda *a, **k: nullcontext())
+    apply = AsyncMock(return_value=_controller_outcome(control=SimpleNamespace(
+        failure_reason=None, physical_verified=True, observed_state=None, entity_readback={},
+        commanded_power_kw=None,
+    )))
+    monkeypatch.setattr("energy_optimizer.sigenergy_control.SigenergyController",
+                        lambda *a, **k: SimpleNamespace(apply_intent=apply))
+    result = await service.control_battery(now)
+    reason = "control_backoff_active" if wait_for == "cooldown" else "source_plan_superseded"
+    assert result == {"result": "deferred", "reason": reason}
+    apply.assert_not_awaited()
+    monkeypatch.setattr(service, "_watchdog_health", AsyncMock(return_value=(True, "ok")))
+    if wait_for == "cooldown":
+        assert await service.control_battery(now + dt.timedelta(seconds=19)) == result
+        apply.assert_not_awaited()
+    retry = await service.control_battery(now + dt.timedelta(seconds=30))
+    if wait_for == "replan_local":
+        assert retry["result"] == "local_steady"
+        apply.assert_not_awaited()
+        return
+    assert retry["result"] == "active"
+    apply.assert_awaited_once()
+    with service.store.session() as session:
+        action = session.scalars(select(BatteryActionRow)).one()
+        assert action.source_run_id == ("run-2" if wait_for == "replan_charge" else "run-1")
 
 
 @pytest.mark.parametrize("house,pv,stale,authorized", [

@@ -198,6 +198,14 @@ use each step's actual `dt_hours`; hourly forecast persistence normalizes partia
 coverage back to hourly average energy. EV and battery selectors use actual end-exclusive
 step coverage. Battery actions retain one identity per aligned slot, independently of
 the model's partial start, so a replan cannot restart a terminal same-slot action.
+Before the first write, a replacement plan, an active fault cooldown, or an EV
+relay transition can defer entry without spending the slot. The next control
+cycle uses the current plan and remaining duration. When EV control is enabled,
+entry reads HA's relay state and power reports together: the site meter must
+have reported after the relay changed, and an ON relay also needs a post-change
+EV power report. A poll timestamp alone does not establish either observation.
+Relay verification, inverter entry and physical response verification remain
+ordered because the battery power limit depends on the resulting site load.
 Successful publication checks current coverage, plan age and plant freshness. Run
 timestamps remain attempt-start timestamps; model/publication and source times are
 recorded separately. Each interval selects `LOCAL_MSC`, `PV_EXPORT`, `GRID_CHARGE`, or `EXPORT`, plus an

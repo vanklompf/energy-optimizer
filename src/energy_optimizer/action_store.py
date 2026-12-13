@@ -8,7 +8,7 @@ import uuid
 from dataclasses import asdict, is_dataclass
 from typing import cast
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
@@ -26,7 +26,7 @@ from .store import BatteryActionRow, BatteryCommandEvent, utcnow
 
 
 def create_for_interval(session: Session, spec: ActionSpec) -> tuple[BatteryActionRow, bool]:
-    """Claim an interval once. A replan can never replace its durable action."""
+    """Claim an interval; an action that has started or ended keeps its claim."""
     action_id = str(uuid.uuid4())
     stmt = sqlite_insert(BatteryActionRow).values(
         action_id=action_id,
@@ -50,6 +50,18 @@ def create_for_interval(session: Session, spec: ActionSpec) -> tuple[BatteryActi
         select(BatteryActionRow).where(BatteryActionRow.interval_start == spec.interval_start)
     ).scalar_one()
     return row, result.rowcount == 1
+
+
+def release_unattempted_claim(session: Session, action_id: str) -> bool:
+    """Release a provisional slot claim before any command attempt."""
+    result = cast(CursorResult, session.execute(
+        delete(BatteryActionRow).where(
+            BatteryActionRow.action_id == action_id,
+            BatteryActionRow.status == ActionStatus.QUEUED.value,
+            BatteryActionRow.attempt_count == 0,
+        )
+    ))
+    return result.rowcount == 1
 
 
 def get_in_flight(session: Session) -> BatteryActionRow | None:
