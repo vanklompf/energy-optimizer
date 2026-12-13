@@ -142,6 +142,7 @@ class Service(BatteryMixin, PlanningMixin):
         self._battery_lease_healthy = False
         self._last_battery_cycle_at: dt.datetime | None = None
         self._battery_economic_shortfall: tuple[str, dt.datetime, dt.datetime] | None = None
+        self._charge_source_mismatch: tuple[str, dt.datetime] | None = None
         self.discovered_capabilities: EquipmentCapabilities | None = None
         self.accepted_capabilities = self._load_accepted_capabilities()
         self.capability_discovery_error: str | None = None

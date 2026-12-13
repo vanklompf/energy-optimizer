@@ -83,6 +83,8 @@ logger = logging.getLogger(__name__)
 # A replacement solve normally publishes a few seconds after the slot boundary.
 # This is an absolute extension of the old slot, never a sliding timeout.
 BOUNDARY_PLAN_GRACE_SECONDS = 10.0
+# Match the regular control job's misfire allowance when bounding confirmation.
+MONITOR_SCHEDULING_SLACK_SECONDS = 2.0
 NEAR_FULL_SOC_PCT = 95.0
 
 
@@ -97,6 +99,7 @@ class BatteryMixin:
     _battery_lease_healthy: bool
     _last_battery_cycle_at: dt.datetime | None
     _battery_economic_shortfall: tuple[str, dt.datetime, dt.datetime] | None
+    _charge_source_mismatch: tuple[str, dt.datetime] | None
     _mqtt: MqttPublisher | None
     _planning_in_progress: bool
     _watchdog_observation: tuple[dt.datetime, WatchdogHealth] | None = None
@@ -366,6 +369,14 @@ class BatteryMixin:
     async def _finish_expired_action(
         self, action: BatteryActionRow, now: dt.datetime, lease_lost: asyncio.Event,
     ) -> dict[str, object]:
+        pending = self._charge_source_mismatch
+        if pending is not None and pending[0] == action.action_id:
+            self._continuation_diagnostic(
+                action, "continuation_rejected", "charge_source_unconfirmed",
+            )
+            return await self._restore_action(
+                action.action_id, ActionStatus.COMPLETED, "interval_expired", lease_lost,
+            )
         started = time.monotonic()
         deadline = started + max(0.0, (
             _aware(action.interval_end) + dt.timedelta(seconds=BOUNDARY_PLAN_GRACE_SECONDS) - now
@@ -823,6 +834,16 @@ class BatteryMixin:
             )
         if now >= interval_end and boundary_deadline is None:
             return await self._finish_expired_action(action, now, lease_lost)
+        pending = self._charge_source_mismatch
+        mismatch_at = pending[1] if pending is not None and pending[0] == action_id else None
+        confirmation_end = None
+        read_deadline = boundary_deadline
+        if mismatch_at is not None:
+            cadence = max(1, int(self.settings.battery_control_cadence_seconds))
+            confirmation_end = min(interval_end, mismatch_at + dt.timedelta(
+                seconds=cadence + MONITOR_SCHEDULING_SLACK_SECONDS,
+            ))
+            read_deadline = time.monotonic() + (confirmation_end - utcnow()).total_seconds()
         try:
             async with HaClient(
                 self.settings.ha_url,
@@ -830,8 +851,8 @@ class BatteryMixin:
                 verify_ssl=self.settings.ha_verify_ssl,
             ) as ha:
                 async with asyncio.timeout(
-                    max(0.0, boundary_deadline - time.monotonic())
-                    if boundary_deadline is not None else None
+                    max(0.0, read_deadline - time.monotonic())
+                    if read_deadline is not None else None
                 ):
                     states = await ha.get_states(
                         self._pv_export_entities() if kind is ActionKind.PV_EXPORT else
@@ -851,6 +872,17 @@ class BatteryMixin:
                         ]
                     )
         except TimeoutError:
+            if mismatch_at is not None:
+                if lease_lost.is_set():
+                    return await self._restore_action(
+                        action_id, ActionStatus.FAILED, "lease_lost_during_monitor",
+                        asyncio.Event(),
+                    )
+                if utcnow() >= interval_end:
+                    return await self._finish_expired_action(action, utcnow(), lease_lost)
+                return await self._restore_action(
+                    action_id, ActionStatus.FAILED, "charge_source_inconsistent", lease_lost,
+                )
             if boundary_deadline is not None:
                 self._continuation_diagnostic(
                     action, "continuation_rejected", "boundary_plan_grace_expired",
@@ -1053,6 +1085,8 @@ class BatteryMixin:
                 <= self.settings.battery_control_max_telemetry_age_seconds
             )
         )
+        charge_source_grace_pending = False
+        charge_source_confirmed = False
         if kind is ActionKind.GRID_CHARGE:
             from .charge_strategy import charge_observation_reason, charge_strategy_blocker
 
@@ -1087,10 +1121,47 @@ class BatteryMixin:
                 battery_kw=batt, load_kw=load, pv_kw=pv, grid_import_kw=grid_import,
                 grid_export_kw=grid_export, site_limit_kw=capabilities.grid_import_limit_kw,
             )
-            if charge_reason is None:
-                charge_reason = charge_strategy_blocker(
-                    self.settings, checked_at, pv_kw=pv, requested_kw=action.requested_power_kw
+            strategy_reason = None
+            if charge_reason in {None, "charge_source_inconsistent"}:
+                strategy_reason = charge_strategy_blocker(
+                    self.settings, checked_at, pv_kw=pv, requested_kw=action.requested_power_kw,
                 )
+            if self.settings.battery_control_charge_strategy == "pv_first":
+                report_times = [
+                    _aware(at)
+                    for state in (
+                        battery_state, load_state, pv_state,
+                        states.get(ENTITY_GRID_IMPORT_POWER), grid_export_state,
+                    )
+                    if state is not None
+                    and (at := state.last_reported or state.last_updated) is not None
+                ]
+                if mismatch_at is not None and charge_reason in {None, "solar_now_sufficient"}:
+                    charge_source_confirmed = (
+                        len(report_times) == 5
+                        and all(mismatch_at < at <= checked_at for at in report_times)
+                        and confirmation_end is not None
+                        and checked_at <= confirmation_end
+                    )
+                    if charge_source_confirmed:
+                        self._charge_source_mismatch = None
+                    else:
+                        charge_reason = "charge_source_inconsistent"
+                elif (
+                    charge_reason == "charge_source_inconsistent"
+                    and mismatch_at is None
+                    and boundary_deadline is None
+                    and not battery_effect_missing
+                    and not meter_effect_missing
+                    and len(report_times) == 5
+                    and all(at <= checked_at for at in report_times)
+                    and strategy_reason is None
+                ):
+                    self._charge_source_mismatch = (action_id, checked_at)
+                    charge_source_grace_pending = True
+                    charge_reason = None
+            if charge_reason is None:
+                charge_reason = strategy_reason
             if charge_reason:
                 # One durable action per interval prevents solar-driven re-entry/flapping.
                 economic_exit = charge_reason in {
@@ -1213,6 +1284,10 @@ class BatteryMixin:
             if economic_exit
             else "monitor_grid_flow_invalid"
             if flow_invalid
+            else "charge_source_confirmation_pending"
+            if charge_source_grace_pending
+            else "charge_source_confirmed"
+            if charge_source_confirmed
             else "active_monitor_ok"
         )
         if flow_invalid and not economic_exit:
@@ -1352,6 +1427,9 @@ class BatteryMixin:
         from .control_store import ensure_controller_state
         from .sigenergy_control import SigenergyController
 
+        pending = self._charge_source_mismatch
+        if pending is not None and pending[0] == action_id:
+            self._charge_source_mismatch = None
         with self.store.session() as session:
             action = session.get(BatteryActionRow, action_id)
             if action is None:

@@ -168,6 +168,12 @@ remain active. Permanent charge-context events freeze forecasts and preceding
 telemetry; active/rejected snapshots include model-labelled source-balance evidence
 for later production review. See [PV-first charging](PV_FIRST_CHARGING.md).
 
+During verified PV-first charging, an isolated source-balance mismatch gets one
+existing monitor cycle (~30 seconds) for fresh power reports to confirm that the
+balance recovered. Hard faults still restore immediately, and an unresolved
+mismatch cannot carry the charge across the slot boundary. A persistent or
+unconfirmed mismatch uses normal fault recovery and cooldown.
+
 Economic power commands are rounded down to the Sigen register's **0.001 kW**
 resolution after every clamp. Planner and entry admission require **20 W above**
 the configured battery monitoring deadband (normally **0.140 vs 0.120 kW**).
