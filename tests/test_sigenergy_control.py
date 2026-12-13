@@ -250,20 +250,8 @@ def _intent(
 
 
 @pytest.mark.asyncio
-async def test_unverified_pv_first_cannot_issue_any_entry_write():
+async def test_pv_first_selects_exact_persisted_mode_with_zero_pv():
     s = _settings(battery_control_charge_strategy="pv_first")
-    ha = _armed_ha(s)
-    controller = _controller(ha, FakePhysical([_phys(0.0)]), s)
-    result = await controller.apply_intent(_intent())
-    assert result.control.failure_reason == "pv_first_unverified"
-    assert ha.calls == []
-
-
-@pytest.mark.asyncio
-async def test_verified_pv_first_selects_exact_persisted_mode():
-    s = _settings(battery_control_charge_strategy="pv_first",
-                  battery_control_pv_first_verified=True,
-                  battery_control_pv_first_night_verified=True)
     ha = _armed_ha(s)
     physical = FakePhysical([_phys(0), _phys(0), _phys(0),
                              _phys(0.5, grid_in=0.7, ems_mode="Command Charging (PV First)")])
@@ -280,9 +268,7 @@ async def test_verified_pv_first_selects_exact_persisted_mode():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("selected", [None, "Command Charging (Grid First)", "Unknown"])
 async def test_charge_metadata_mismatch_cannot_enable_remote(selected):
-    s = _settings(battery_control_charge_strategy="pv_first",
-                  battery_control_pv_first_verified=True,
-                  battery_control_pv_first_night_verified=True)
+    s = _settings(battery_control_charge_strategy="pv_first")
     ha = _armed_ha(s)
     controller = _controller(ha, FakePhysical([_phys(0)]), s)
     result = await controller.apply_intent(replace(_intent(), charge_mode=selected))
@@ -292,9 +278,7 @@ async def test_charge_metadata_mismatch_cannot_enable_remote(selected):
 
 @pytest.mark.asyncio
 async def test_charge_region_rechecked_after_live_power_clamp(monkeypatch):
-    s = _settings(battery_control_charge_strategy="pv_first",
-                  battery_control_pv_first_verified=True,
-                  battery_control_pv_first_night_verified=True, site_import_limit_kw=11)
+    s = _settings(battery_control_charge_strategy="pv_first", site_import_limit_kw=11)
     ha = _armed_ha(s)
     c = _controller(ha, FakePhysical([_phys(0, load_kw=10, pv_kw=3)]), s)
     failures = []
@@ -311,10 +295,7 @@ async def test_charge_region_rechecked_after_live_power_clamp(monkeypatch):
 @pytest.mark.parametrize("pv_kw", [0, 1, 3])
 async def test_final_charge_write_keeps_normal_limit_with_pv(monkeypatch, pv_kw):
     expected = 6.261
-    s = _settings(battery_control_charge_strategy="pv_first",
-                  battery_control_pv_first_verified=True,
-                  battery_control_pv_first_night_verified=True,
-                  inverter_limit_kw=6.6)
+    s = _settings(battery_control_charge_strategy="pv_first", inverter_limit_kw=6.6)
     ha = _armed_ha(s)
     c = _controller(ha, FakePhysical([_phys(0, load_kw=0.3, pv_kw=pv_kw)]), s)
 
@@ -336,8 +317,7 @@ async def test_final_charge_write_keeps_normal_limit_with_pv(monkeypatch, pv_kw)
     (1, 6, "charge_source_inconsistent"), (3.12, 0, "solar_now_sufficient"),
 ])
 def test_initial_pv_first_verification_checks_source_balance(pv, grid, expected):
-    s = _settings(battery_control_charge_strategy="pv_first",
-                  battery_control_pv_first_verified=True)
+    s = _settings(battery_control_charge_strategy="pv_first")
     c = _controller(_armed_ha(s), FakePhysical([]), s)
     now = dt.datetime.now(dt.UTC)
     mode = "Command Charging (PV First)"
@@ -725,9 +705,7 @@ async def test_final_charge_write_uses_independent_live_bounds(
     monkeypatch, house, pv, ac_bound,
 ) -> None:
     settings = _settings(site_import_limit_kw=14.0, inverter_limit_kw=6.6,
-                         battery_control_charge_strategy="pv_first",
-                         battery_control_pv_first_verified=True,
-                         battery_control_pv_first_night_verified=True)
+                         battery_control_charge_strategy="pv_first")
     ha = _armed_ha(settings)
     controller = _stepping_controller(
         ha, FakePhysical([_phys(0.0, load_kw=house, pv_kw=pv)]), settings,

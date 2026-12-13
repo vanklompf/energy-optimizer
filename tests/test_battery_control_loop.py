@@ -190,13 +190,10 @@ async def test_action_retains_exact_charge_mode_across_configuration_change():
     assert json.loads(action.intent_json)["charge_mode"] == restored.charge_mode
 
 
-def test_service_planner_copies_physical_verification_gate():
+def test_service_planner_uses_configured_charge_strategy():
     service = _service(_settings(battery_control_charge_strategy="pv_first"))
     p = service.optimiser_params()
     assert p.charge_strategy == "pv_first"
-    assert not p.pv_first_verified
-    service.settings.battery_control_pv_first_verified = True
-    assert service.optimiser_params().pv_first_verified
 
 
 @pytest.mark.parametrize("metadata, expected", [

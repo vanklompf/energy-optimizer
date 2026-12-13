@@ -1328,8 +1328,6 @@ class Service(BatteryMixin, PlanningMixin):
         capabilities = self.effective_capabilities
         return ModeOptimiserParams(
             charge_strategy=s.battery_control_charge_strategy,
-            pv_first_verified=s.battery_control_pv_first_verified,
-            pv_first_night_verified=s.battery_control_pv_first_night_verified,
             pv_lat=s.pv_lat,
             pv_lon=s.pv_lon,
             battery_capacity_kwh=capabilities.battery_capacity_kwh,

@@ -151,8 +151,6 @@ async def _battery_control_status(request: Request, now: dt.datetime) -> dict:
         "export_enabled": settings.battery_export_enabled,
         "grid_charge_enabled": settings.battery_control_grid_charge_enabled,
         "charge_strategy": settings.battery_control_charge_strategy,
-        "pv_first_verified": settings.battery_control_pv_first_verified,
-        "pv_first_night_verified": settings.battery_control_pv_first_night_verified,
         "reserve_policy": {
             "operating_reserve_pct": settings.battery_soc_min_pct,
             "native_discharge_cutoff_pct": 0.0,

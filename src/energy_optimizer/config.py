@@ -231,8 +231,6 @@ class Settings(BaseSettings):
     battery_control_grid_charge_enabled: bool = False
     # Field authorization is independent of selecting a strategy. Never auto-promote.
     battery_control_charge_strategy: Literal["legacy_grid_first", "pv_first"] = "legacy_grid_first"
-    battery_control_pv_first_verified: bool = False
-    battery_control_pv_first_night_verified: bool = False
     battery_export_enabled: bool = False
 
     battery_control_remote_ems_switch_entity: str = (

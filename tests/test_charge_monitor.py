@@ -69,7 +69,7 @@ async def test_monitor_accepts_only_exact_persisted_pv_first(monkeypatch):
     now = dt.datetime(2026, 9, 26, 12, 5, tzinfo=dt.UTC)
     monkeypatch.setattr("energy_optimizer.battery_loop.utcnow", lambda: now)
     s = _settings(
-        battery_control_charge_strategy="pv_first", battery_control_pv_first_verified=True
+        battery_control_charge_strategy="pv_first"
     )
     service = _service(s)
     action_id = _seed_active_action(service, now, kind=ActionKind.GRID_CHARGE)

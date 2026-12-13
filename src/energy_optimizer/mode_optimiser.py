@@ -99,8 +99,6 @@ class ModeOptimiserParams:
     ev_cheap_price_pln_kwh: float = 0.60
     ev_force_charge: bool = False
     charge_strategy: str = "legacy_grid_first"
-    pv_first_verified: bool = False
-    pv_first_night_verified: bool = False
     pv_lat: float = 51.9194
     pv_lon: float = 19.1451
 
@@ -220,13 +218,9 @@ def predict_transition(
             max(0.0, min(import_cap - load, inverter_cap))
             * params.eta_charge,
         )
-        if params.charge_strategy == "pv_first" and (
-            not params.pv_first_verified
-            or bounded_charge + 1e-6 < (
-                pv_energy_kwh + params.minimum_meter_effect_power_kw * dt_hours
-            ) * params.eta_charge
-            or (pv_energy_kwh <= 0.01 * dt_hours and not params.pv_first_night_verified)
-        ):
+        if params.charge_strategy == "pv_first" and bounded_charge + 1e-6 < (
+            pv_energy_kwh + params.minimum_meter_effect_power_kw * dt_hours
+        ) * params.eta_charge:
             return predict_transition(
                 soc_start_kwh=soc_start_kwh, net_demand_kwh=net_demand_kwh,
                 pv_energy_kwh=pv_energy_kwh, dt_hours=dt_hours, mode=Mode.LOCAL_MSC,
@@ -538,8 +532,7 @@ def optimise_modes(
         strategy_allowed = (
             not daylight and interval.pv_energy_kwh <= 0.01 * dt_h
             if params.charge_strategy == "legacy_grid_first"
-            else params.charge_strategy == "pv_first" and params.pv_first_verified
-            and (interval.pv_energy_kwh > 0.01 * dt_h or params.pv_first_night_verified)
+            else params.charge_strategy == "pv_first"
         )
         can_grid_charge = (
             strategy_allowed

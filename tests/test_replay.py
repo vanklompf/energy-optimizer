@@ -96,7 +96,7 @@ def test_zero_export_command_falls_back_to_native_even_with_pv_clipping() -> Non
 
 def test_replay_and_milp_agree_with_shared_inverter() -> None:
     p = params(
-        charge_strategy="pv_first", pv_first_verified=True, pv_first_night_verified=True,
+        charge_strategy="pv_first",
         inverter_limit_kw=6.6, site_export_limit_kw=6.6,
         max_charge_kw=8.8, max_discharge_kw=9.6,
     )

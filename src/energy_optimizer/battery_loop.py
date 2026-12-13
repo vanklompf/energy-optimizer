@@ -456,15 +456,13 @@ class BatteryMixin:
             from .charge_strategy import charge_mode, charge_strategy_blocker
 
             selected = self._intent_from_action(action).charge_mode
-            blocker = (
-                "charge_strategy_missing_or_changed"
-                if selected != charge_mode(self.settings)
-                else charge_strategy_blocker(
+            blocker = None
+            if selected != charge_mode(self.settings):
+                blocker = "charge_strategy_missing_or_changed"
+            elif self.settings.battery_control_charge_strategy == "legacy_grid_first":
+                blocker = charge_strategy_blocker(
                     self.settings, now, pv_kw=0.0, requested_kw=action.requested_power_kw
-                ) if self.settings.battery_control_charge_strategy == "legacy_grid_first"
-                else "pv_first_unverified" if not self.settings.battery_control_pv_first_verified
-                else None
-            )
+                )
             if blocker:
                 if status is ActionStatus.QUEUED:
                     return self._cancel_queued_action(action_id, blocker)
@@ -1892,8 +1890,6 @@ class BatteryMixin:
                 )
                 if strategy_reason:
                     blockers.append(strategy_reason)
-            elif not s.battery_control_pv_first_verified:
-                blockers.append("pv_first_unverified")
         if s.mode != "control":
             blockers.append("mode_not_control")
         if not s.battery_control_enabled:

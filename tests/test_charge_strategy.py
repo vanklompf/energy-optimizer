@@ -7,11 +7,9 @@ import pytest
 from energy_optimizer.config import Settings
 
 
-def test_pv_first_defaults_unverified():
+def test_charge_strategy_defaults_to_legacy_grid_first():
     s = Settings(_env_file=None)
     assert s.battery_control_charge_strategy == "legacy_grid_first"
-    assert s.battery_control_pv_first_verified is False
-    assert s.battery_control_pv_first_night_verified is False
 
 
 def test_legacy_requires_independent_darkness_even_with_zero_pv():
@@ -30,23 +28,18 @@ def test_legacy_requires_independent_darkness_even_with_zero_pv():
     )
 
 
-def test_pv_first_gate_and_safe_region():
+def test_pv_first_supports_mixed_and_zero_pv_below_target():
     from energy_optimizer.charge_strategy import charge_strategy_blocker
 
     noon = dt.datetime(2026, 9, 26, 10, tzinfo=dt.UTC)
     s = Settings(_env_file=None, battery_control_charge_strategy="pv_first")
-    assert charge_strategy_blocker(s, noon, pv_kw=1, requested_kw=2) == "pv_first_unverified"
-    s.battery_control_pv_first_verified = True
     assert charge_strategy_blocker(s, noon, pv_kw=1, requested_kw=2) is None
-    assert charge_strategy_blocker(s, noon, pv_kw=0, requested_kw=2) == "pv_first_night_unverified"
+    assert charge_strategy_blocker(s, noon, pv_kw=0, requested_kw=2) is None
     assert (
         charge_strategy_blocker(s, noon, pv_kw=4, requested_kw=2)
         == "pv_first_outside_verified_region"
     )
-    assert (
-        charge_strategy_blocker(s, noon.replace(hour=22), pv_kw=0, requested_kw=2)
-        == "pv_first_night_unverified"
-    )
+    assert charge_strategy_blocker(s, noon.replace(hour=22), pv_kw=0, requested_kw=2) is None
 
 
 def test_live_headroom_survives_total_pv_loss():
@@ -60,11 +53,7 @@ def test_live_headroom_survives_total_pv_loss():
 def test_charge_source_consistency_and_native_solar_exit():
     from energy_optimizer.charge_strategy import charge_observation_reason
 
-    s = Settings(
-        _env_file=None,
-        battery_control_charge_strategy="pv_first",
-        battery_control_pv_first_verified=True,
-    )
+    s = Settings(_env_file=None, battery_control_charge_strategy="pv_first")
     common = dict(
         settings=s, requested_kw=2, battery_kw=2, load_kw=1, grid_export_kw=0, site_limit_kw=7
     )

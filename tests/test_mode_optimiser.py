@@ -73,8 +73,8 @@ def test_legacy_transition_does_not_credit_suppressed_pv():
     assert result.pv_clipped_kwh == pytest.approx(1)
 
 
-def test_verified_pv_first_mixed_sources_obey_conservative_import_headroom():
-    p = params(charge_strategy="pv_first", pv_first_verified=True,
+def test_pv_first_mixed_sources_obey_conservative_import_headroom():
+    p = params(charge_strategy="pv_first",
                site_import_limit_kw=5, inverter_limit_kw=4, export_enabled=False)
     result = optimise_modes([
         interval(12, pv_energy_kwh=2, load_energy_kwh=1, buy_price=-1),
@@ -96,8 +96,7 @@ def test_normal_charge_ceiling_matches_planner_and_replay_with_pv(pv_kw):
     expected_kw = 6.6 * math.sqrt(0.9)
     p = params(
         battery_capacity_kwh=18.08, soc_max_kwh=18.08, max_charge_kw=8.8,
-        inverter_limit_kw=6.6, charge_strategy="pv_first", pv_first_verified=True,
-        pv_first_night_verified=True, export_enabled=False,
+        inverter_limit_kw=6.6, charge_strategy="pv_first", export_enabled=False,
     )
     first = interval(12, dt_hours=0.25, pv_energy_kwh=pv_kw * 0.25,
                      load_energy_kwh=0.3 * 0.25, buy_price=-1)
@@ -121,9 +120,9 @@ def test_normal_charge_ceiling_matches_planner_and_replay_with_pv(pv_kw):
     assert native.battery_charge_kwh > 4.5
 
 
-@pytest.mark.parametrize("verified,soc,pv", [(False, 2, 1), (True, 9.7, 2), (True, 2, 8)])
-def test_pv_first_replay_uses_native_outside_verified_region(verified, soc, pv):
-    p = params(charge_strategy="pv_first", pv_first_verified=verified)
+@pytest.mark.parametrize("soc,pv", [(9.7, 2), (2, 8)])
+def test_pv_first_replay_uses_native_when_pv_can_cover_bounded_charge(soc, pv):
+    p = params(charge_strategy="pv_first")
     actual = predict_transition(soc_start_kwh=soc, net_demand_kwh=1-pv,
                                 pv_energy_kwh=pv, dt_hours=1, mode=Mode.GRID_CHARGE,
                                 commanded_battery_kwh=2, params=p)
@@ -661,7 +660,7 @@ def test_independent_limits_native_matches_simulation(soc_start, load, pv, sell)
                                                   (10.0, 2.0, 4.0), (2.0, 2.0, 6.6)])
 def test_grid_charge_has_independent_site_and_inverter_headroom(load, pv, expected_ac) -> None:
     p = params(
-        charge_strategy="pv_first", pv_first_verified=True, pv_first_night_verified=True,
+        charge_strategy="pv_first",
         battery_capacity_kwh=30.0, soc_max_kwh=30.0, max_charge_kw=20.0,
         site_import_limit_kw=14.0, site_export_limit_kw=6.6, inverter_limit_kw=6.6,
     )

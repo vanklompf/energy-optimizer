@@ -1,7 +1,7 @@
 """One fail-closed charging contract shared by model and physical control.
 
-PV First authorization covers only PV below total charging input (no surplus
-routing assumption). Nighttime behavior requires separate characterization.
+PV First supports zero PV and PV below total charging input; it makes no
+assumption about surplus routing.
 """
 
 from __future__ import annotations
@@ -45,13 +45,9 @@ def charge_strategy_blocker(
     pv_kw: float,
     requested_kw: float,
 ) -> str | None:
-    possible = solar_possible(now, settings.pv_lat, settings.pv_lon) or pv_kw > 0.01
     if settings.battery_control_charge_strategy == "legacy_grid_first":
+        possible = solar_possible(now, settings.pv_lat, settings.pv_lon) or pv_kw > 0.01
         return "solar_possible_legacy_blocked" if possible else None
-    if not settings.battery_control_pv_first_verified:
-        return "pv_first_unverified"
-    if pv_kw <= 0.01 and not settings.battery_control_pv_first_night_verified:
-        return "pv_first_night_unverified"
     if pv_kw * settings.eta_charge >= requested_kw:
         return "pv_first_outside_verified_region"
     return None

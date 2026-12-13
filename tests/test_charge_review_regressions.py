@@ -110,8 +110,6 @@ async def test_monitor_source_freshness_contract(monkeypatch, case):
         s.pv_lon = ((180 - now.hour * 15 + 180) % 360) - 180
     if case == "pv_first_stale_zero":
         s.battery_control_charge_strategy = "pv_first"
-        s.battery_control_pv_first_verified = True
-        s.battery_control_pv_first_night_verified = True
     service = _service(s)
     action_id = _seed_active_action(service, now, kind=ActionKind.GRID_CHARGE)
     plant = _plant(monkeypatch, s, now)
